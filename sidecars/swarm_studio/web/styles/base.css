@@ -1883,12 +1883,102 @@ button, input, select, textarea {
 /* --- Luminous Orb Constellation & Integrated Scrubber (Prism Bento) --- */
 .orb-constellation-wrap {
   position: relative;
-  height: 158px;
+  height: 178px;
   width: 100%;
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
   cursor: pointer;
+}
+.orb-live-pill-bar {
+  position: absolute;
+  top: 2px;
+  left: 0;
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: calc(100% - 8px);
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  background: rgba(15, 23, 36, 0.72);
+  border: 1px solid rgba(45, 212, 191, 0.28);
+  color: var(--ss-text);
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+:root[data-scheme="light"] .orb-live-pill-bar {
+  background: rgba(255, 255, 255, 0.88);
+  border-color: rgba(13, 148, 136, 0.3);
+}
+.orb-live-pill-bar:hover { border-color: #2dd4bf; }
+.orb-flow-recip { color: #c4b5fd; font-family: var(--ss-font-mono); font-size: 10px; }
+:root[data-scheme="light"] .orb-flow-recip { color: #6d28d9; }
+
+.orb-label {
+  font-family: var(--ss-font-mono);
+  font-size: 9px;
+  fill: var(--ss-text-2);
+  pointer-events: none;
+}
+.orb-label.hot { fill: var(--ss-text); font-weight: 600; }
+
+.live-beam-flow {
+  stroke-dasharray: 6 6;
+  animation: beam-flow 0.9s linear infinite;
+}
+@keyframes beam-flow {
+  to { stroke-dashoffset: -24; }
+}
+.orb-pulse-ring {
+  fill: none;
+  stroke-width: 1.5;
+  animation: orb-pulse 1.8s ease-out infinite;
+}
+@keyframes orb-pulse {
+  0% { opacity: 0.9; stroke-width: 2; }
+  100% { opacity: 0.12; stroke-width: 0.8; }
+}
+.graph-node-halo {
+  fill: none;
+  stroke-width: 1.8;
+  stroke-opacity: 0.65;
+  stroke-dasharray: 4 3;
+  animation: beam-flow 1.4s linear infinite;
+}
+
+.graph-live-strip {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  margin-bottom: 8px;
+  border-radius: var(--ss-radius-md);
+  background: var(--ss-surface-2);
+  border: 1px solid rgba(45, 212, 191, 0.24);
+  font-size: 11.5px;
+}
+.graph-live-snip {
+  color: var(--ss-text-2);
+  max-width: 380px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.graph-step-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .live-beam-flow, .orb-pulse-ring, .graph-node-halo { animation: none; }
 }
 .orb-svg {
   width: 100%;

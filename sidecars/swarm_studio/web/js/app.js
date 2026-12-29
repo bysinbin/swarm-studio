@@ -552,6 +552,7 @@
         state.replayIndex = Number(e.target.value) || 0;
         const liveBtn = container.querySelector('#prism-rp-live');
         if (liveBtn) liveBtn.classList.add('paused');
+        renderOrbConstellation($('ov-graph-slot'), { onAction: handleAction });
       });
       container.querySelector('#prism-rp-live')?.addEventListener('click', () => {
         state.replayLive = true;
