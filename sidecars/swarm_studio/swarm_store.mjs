@@ -27,6 +27,7 @@ const V1_ACTOR_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}(?:@[A-Za-z0-9][A-Za-z0-9_.
 const V1_LEAF_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const NAME_RUNE = /[\p{L}\p{Nd}_-]/u;
 const ROLE_WORKER_RE = /^(?:narrator|monitor)(?:-\d+)?$/;
+const DONE_TAG_RE = /\[\s*done\s*\]/i;
 const DONE_RE = /\[\s*done\s*\]|\b(?:100%\s+PASS|ALL\s+PASS|verified\s+complete|ready\s+to\s+ship|completed\s+successfully)\b/i;
 const BLOCKED_RE = /\[\s*blocked\s*\]|\b(?:BLOCKED|FATAL)\s*:|\bfailed\s+twice\b|\bcannot\s+proceed\b/i;
 const QUOTA_RE = /RESOURCE_EXHAUSTED|quota|\b429\b|exhausted your capacity|rate.?limit/i;
@@ -943,45 +944,54 @@ function buildPlanThreads(plan, rosterTitle, members, doneAgents, postedAgents, 
         const mem = memberByName.get(name);
         let pct = 0;
         let state = 'queued';
+        let done = false;
         if (archived || mem?.status === 'killed') {
           pct = 100;
           state = 'done';
+          done = true;
         } else if (mem?.failure) {
-          pct = 45;
+          pct = 35;
           state = 'blocked';
         } else if (mem?.status === 'working') {
-          pct = 65;
+          pct = 55;
           state = 'active';
         } else if (doneAgents.has(name)) {
           pct = 100;
           state = 'done';
+          done = true;
         } else if (postedAgents.has(name)) {
-          pct = 55;
-          state = 'active';
+          pct = 70;
+          state = 'review';
         } else if ((mem?.steps || 0) > 0) {
-          pct = 30;
-          state = 'waiting';
+          pct = 25;
+          state = 'active';
         }
         return {
           name,
           label: typeof plan?.tasks?.[name] === 'string' ? plan.tasks[name] : '',
           state,
           pct,
+          done,
           status: mem?.status || 'unknown',
         };
       });
-      const progressPct = tasks.length
-        ? Math.round(tasks.reduce((sum, x) => sum + x.pct, 0) / tasks.length)
+      const totalTasks = tasks.length;
+      const doneCount = tasks.filter((x) => x.done).length;
+      const progressPct = totalTasks
+        ? Math.round(tasks.reduce((sum, x) => sum + x.pct, 0) / totalTasks)
         : (archived ? 100 : 0);
       let status = 'waiting';
-      if (archived || (tasks.length && tasks.every((x) => x.state === 'done'))) status = 'done';
+      if (archived || (totalTasks > 0 && doneCount === totalTasks)) status = 'done';
       else if (tasks.some((x) => x.state === 'blocked')) status = 'blocked';
       else if (tasks.some((x) => x.state === 'active')) status = 'active';
+      else if (tasks.some((x) => x.state === 'review')) status = 'review';
       return {
         id: typeof t.id === 'string' ? t.id : `thread-${idx}`,
         title: typeof t.title === 'string' ? t.title : `Thread ${idx + 1}`,
         goal: typeof t.goal === 'string' ? t.goal : '',
         progressPct,
+        doneCount,
+        totalTasks,
         status,
         tasks,
       };
@@ -1186,7 +1196,6 @@ export function getSwarmSnapshot(swarmId, viewerConvId = '', { tail = 250, etag:
     postsByAgent.set(m.agent, (postsByAgent.get(m.agent) || 0) + 1);
     lastPostByAgent.set(m.agent, m);
     postedAgents.add(m.agent);
-    if (isDone) doneAgents.add(m.agent);
     channelCounts.set(m.channel, (channelCounts.get(m.channel) || 0) + 1);
 
     if (kind !== 'control') {
@@ -1211,6 +1220,11 @@ export function getSwarmSnapshot(swarmId, viewerConvId = '', { tail = 250, etag:
         }
       }
     }
+  }
+
+  // Derive worker completion strictly from each worker's LATEST post (matches native hive.js)
+  for (const [agent, lp] of lastPostByAgent.entries()) {
+    if (DONE_TAG_RE.test(lp?.text || '')) doneAgents.add(agent);
   }
 
   // Build thread lookup for member badges.

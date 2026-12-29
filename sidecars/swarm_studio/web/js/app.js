@@ -183,24 +183,108 @@
     )).join('')}</div>`;
   }
 
+  const DONE_TAG_RE = /\[\s*done\s*\]/i;
+
+  function computeLiveThreads() {
+    const rawThreads = state.snap?.plan?.threads || [];
+    if (!rawThreads.length) return [];
+    const memberMap = new Map((state.snap?.members || []).map((m) => [m.name, m]));
+    const lastPostByAgent = new Map();
+    for (const m of state.allMessages || []) {
+      if (m.kind === 'control') continue;
+      const prev = lastPostByAgent.get(m.agent);
+      if (!prev || m.seq >= prev.seq) lastPostByAgent.set(m.agent, m);
+    }
+    const archived = Boolean(state.snap?.archived);
+
+    return rawThreads.slice(0, 12).map((t) => {
+      const rawTasks = Array.isArray(t.tasks) ? t.tasks : [];
+      if (!rawTasks.length) {
+        return {
+          ...t,
+          doneCount: t.status === 'done' ? 1 : 0,
+          totalTasks: 1,
+        };
+      }
+      const tasks = rawTasks.map((tk) => {
+        const name = typeof tk === 'string' ? tk : tk.name;
+        const mem = memberMap.get(name);
+        const lp = lastPostByAgent.get(name);
+        const latestIsDone = Boolean(lp && DONE_TAG_RE.test(lp.text || ''));
+        const hasPosted = Boolean(lp || (mem?.posts || 0) > 0);
+        let pct = 0;
+        let st = 'queued';
+        let done = false;
+        if (archived || mem?.status === 'killed') {
+          pct = 100; st = 'done'; done = true;
+        } else if (mem?.failure) {
+          pct = 35; st = 'blocked';
+        } else if (mem?.status === 'working') {
+          pct = 55; st = 'active';
+        } else if (latestIsDone) {
+          pct = 100; st = 'done'; done = true;
+        } else if (hasPosted) {
+          pct = 70; st = 'review';
+        } else if ((mem?.steps || 0) > 0) {
+          pct = 25; st = 'active';
+        }
+        return { name, state: st, pct, done, status: mem?.status || 'unknown' };
+      });
+      const totalTasks = tasks.length;
+      const doneCount = tasks.filter((x) => x.done).length;
+      const progressPct = Math.round(tasks.reduce((sum, x) => sum + x.pct, 0) / totalTasks);
+      let status = 'waiting';
+      if (archived || doneCount === totalTasks) status = 'done';
+      else if (tasks.some((x) => x.state === 'blocked')) status = 'blocked';
+      else if (tasks.some((x) => x.state === 'active')) status = 'active';
+      else if (tasks.some((x) => x.state === 'review')) status = 'review';
+      return {
+        ...t,
+        tasks,
+        totalTasks,
+        doneCount,
+        progressPct,
+        status,
+      };
+    });
+  }
+
   function buildThreadsHtml(mode = 'bars') {
-    const threads = state.snap?.plan?.threads || [];
+    const threads = computeLiveThreads();
+    const statusColor = {
+      done: '#2dd4bf',
+      review: '#8b5cf6',
+      active: '#f59e0b',
+      blocked: '#ef4444',
+      waiting: '#64748b',
+    };
+    const labelMap = {
+      done: 'Complete',
+      review: 'In Review',
+      active: 'Active',
+      waiting: 'Pending',
+      blocked: 'Blocked',
+    };
+
     if (mode === 'rings') {
-      const ringColors = ['#2dd4bf', '#8b5cf6', '#f59e0b', '#38bdf8'];
-      const r = 42;
+      const many = threads.length >= 5;
+      const size = many ? 76 : 84;
+      const r = many ? 31 : 35;
+      const stroke = many ? 6.5 : 7.5;
       const circ = 2 * Math.PI * r;
-      return `<div class="rings-row">${threads.slice(0, 4).map((t, i) => {
+      const c = size / 2;
+      return `<div class="rings-row ${many ? 'many' : ''}">${threads.map((t) => {
         const pct = Math.max(0, Math.min(100, t.progressPct || 0));
         const offset = circ * (1 - pct / 100);
-        const col = t.status === 'blocked' ? 'var(--ss-danger)' : ringColors[i % ringColors.length];
+        const col = statusColor[t.status] || '#38bdf8';
         return (
-          `<div class="ring-item">` +
+          `<div class="ring-item" title="${esc(t.title)} — ${t.doneCount}/${t.totalTasks} done (${labelMap[t.status] || t.status})">` +
           `<div class="ring-wrap">` +
-          `<svg class="ring-svg" viewBox="0 0 102 102">` +
-          `<circle class="ring-bg" cx="51" cy="51" r="${r}"/>` +
-          `<circle class="ring-fg" cx="51" cy="51" r="${r}" stroke="${col}" stroke-dasharray="${circ.toFixed(1)}" stroke-dashoffset="${offset.toFixed(1)}" style="filter:drop-shadow(0 0 7px ${col}66)"/>` +
+          `<svg class="ring-svg" viewBox="0 0 ${size} ${size}">` +
+          `<circle class="ring-bg" cx="${c}" cy="${c}" r="${r}" style="stroke-width:${stroke}"/>` +
+          `<circle class="ring-fg" cx="${c}" cy="${c}" r="${r}" stroke="${col}" stroke-dasharray="${circ.toFixed(1)}" stroke-dashoffset="${offset.toFixed(1)}" style="stroke-width:${stroke};filter:drop-shadow(0 0 7px ${col}66)"/>` +
           `</svg>` +
-          `<span class="ring-label">${pct}%</span>` +
+          `<span class="ring-label"><span>${pct}%</span><span class="ring-sub">${t.doneCount}/${t.totalTasks}</span></span>` +
           `</div>` +
           `<span class="ring-title">${esc(t.title)}</span>` +
           `</div>`
@@ -208,14 +292,13 @@
       }).join('')}</div>`;
     }
     if (mode === 'checklist') {
-      const labelMap = { done: 'Complete', active: 'In Progress', waiting: 'Pending', blocked: 'Blocked' };
       return `<div class="thread-list">${threads.map((t) => (
         `<div class="pulse-goal-row">` +
         `<div class="pulse-goal-left">` +
         `<span class="state-dot ${t.status === 'done' ? 'working' : t.status === 'blocked' ? 'killed' : 'waiting'}"></span>` +
         `<span class="pulse-goal-name" title="${esc(t.title)}">${esc(t.title)}</span>` +
         `</div>` +
-        `<span class="pulse-status-pill ${esc(t.status)}">${labelMap[t.status] || t.status}</span>` +
+        `<span class="pulse-status-pill ${esc(t.status)}">${labelMap[t.status] || t.status} · ${t.doneCount}/${t.totalTasks}</span>` +
         `</div>`
       )).join('')}</div>`;
     }
@@ -223,7 +306,7 @@
       `<div class="thread-card">` +
       `<div class="thread-top">` +
       `<span class="thread-name"><span class="thread-dot ${esc(t.status)}"></span>${esc(t.title)}</span>` +
-      `<span class="thread-pct">${t.progressPct}%</span>` +
+      `<span class="thread-pct">${t.doneCount}/${t.totalTasks} · ${t.progressPct}%</span>` +
       `</div>` +
       `<div class="progress-track"><div class="progress-fill ${esc(t.status)}" style="width:${t.progressPct}%"></div></div>` +
       (t.goal ? `<div class="thread-goal">${esc(t.goal)}</div>` : '') +
@@ -365,12 +448,15 @@
         );
       }).join('');
 
+      const liveThreads = computeLiveThreads();
+      const threadsDone = liveThreads.filter((t) => t.status === 'done').length;
+
       container.innerHTML =
         attn +
         `<div class="ov-bento">` +
         `<div class="ov-bento-row">` +
         `<div class="card">` +
-        `<div class="card-head"><div><div class="card-title" style="font-size:14px">Swarm Goal &amp; Threads</div>${goalTitle ? `<div class="card-subtitle">${esc(goalTitle)}</div>` : ''}</div></div>` +
+        `<div class="card-head"><div><div class="card-title" style="font-size:14px">Swarm Goal &amp; Threads</div>${goalTitle ? `<div class="card-subtitle">${esc(goalTitle)}</div>` : ''}</div><span class="badge mono">${threadsDone}/${liveThreads.length} done</span></div>` +
         buildThreadsHtml('rings') +
         `</div>` +
         `<div class="card">` +

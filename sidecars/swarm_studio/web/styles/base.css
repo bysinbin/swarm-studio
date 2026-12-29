@@ -1674,6 +1674,10 @@ button, input, select, textarea {
   padding: 6px 2px 2px;
   gap: 10px;
 }
+:root[data-style="prism"] .rings-row.many {
+  grid-template-columns: repeat(auto-fit, minmax(76px, 1fr));
+  gap: 6px;
+}
 :root[data-style="prism"] .ring-item {
   min-width: 0;
   max-width: 140px;
@@ -1685,6 +1689,11 @@ button, input, select, textarea {
   width: 84px;
   height: 84px;
 }
+:root[data-style="prism"] .rings-row.many .ring-wrap,
+:root[data-style="prism"] .rings-row.many .ring-svg {
+  width: 72px;
+  height: 72px;
+}
 :root[data-style="prism"] .ring-bg { stroke-width: 7.5; stroke: rgba(255, 255, 255, 0.08); }
 :root[data-style="prism"][data-scheme="light"] .ring-bg { stroke: rgba(15, 23, 42, 0.09); }
 :root[data-style="prism"] .ring-fg {
@@ -1692,17 +1701,34 @@ button, input, select, textarea {
   filter: drop-shadow(0 0 8px rgba(56, 189, 248, 0.28));
 }
 :root[data-style="prism"] .ring-label {
-  font-size: 16.5px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0;
+  font-size: 16px;
   font-weight: 700;
+  line-height: 1.05;
   letter-spacing: -0.02em;
   color: var(--ss-text);
 }
+:root[data-style="prism"] .rings-row.many .ring-label { font-size: 14px; }
+.ring-sub {
+  font-family: var(--ss-font-mono);
+  font-size: 9.5px;
+  font-weight: 500;
+  color: var(--ss-text-muted);
+  margin-top: 2px;
+}
 :root[data-style="prism"] .ring-title {
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 500;
   color: var(--ss-text-2);
-  line-height: 1.25;
+  line-height: 1.22;
 }
+.thread-dot.review { background: #8b5cf6; }
+.progress-fill.review { background: linear-gradient(90deg, #8b5cf6, #a78bfa); }
+.pulse-status-pill.review { background: rgba(139, 92, 246, 0.16); color: #c4b5fd; }
 
 /* --- Crisp Big KPIs + Smooth Sculptural Wave Sparkline --- */
 :root[data-style="prism"] .big-kpis {
