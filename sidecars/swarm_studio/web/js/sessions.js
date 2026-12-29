@@ -508,6 +508,9 @@
         : '') +
       `</div>` +
       `<div style="display:flex;align-items:center;gap:5px;flex-shrink:0">` +
+      (snap.isSwarm
+        ? `<button type="button" class="btn-ghost sm" data-open-swarm="${esc(snap.sessionId)}" title="Open Swarm Board &amp; Agents">Swarm View</button>`
+        : '') +
       (state.runtimeInfo?.agyPty
         ? `<button type="button" class="btn-ghost sm" data-open-agy="${esc(snap.workspacePath || '')}" title="Open interactive agy PTY (/btw) in this project">agy PTY</button>`
         : '') +
@@ -885,6 +888,11 @@
           container.__ssSessAction?.({ type: 'openUsage' });
           return;
         }
+        const openSwarmBtn = e.target.closest('[data-open-swarm]');
+        if (openSwarmBtn) {
+          container.__ssSessAction?.({ type: 'switchToSwarm', id: openSwarmBtn.dataset.openSwarm });
+          return;
+        }
         const openAgyBtn = e.target.closest('[data-open-agy]');
         if (openAgyBtn) {
           container.__ssSessAction?.({ type: 'openAgyPty', cwd: openAgyBtn.dataset.openAgy || '' });
@@ -912,6 +920,11 @@
         if (openUsageBtn) {
           e.stopPropagation();
           container.__ssSessAction?.({ type: 'openUsage' });
+          return;
+        }
+        const openSwarmBtn = e.target.closest('[data-open-swarm]');
+        if (openSwarmBtn) {
+          container.__ssSessAction?.({ type: 'switchToSwarm', id: openSwarmBtn.dataset.openSwarm });
           return;
         }
         const openAgyBtn = e.target.closest('[data-open-agy]');
@@ -1035,5 +1048,13 @@
     renderSessionStepsSlot(container);
   }
 
-  Object.assign(SS, { renderSessionsTab, loadEarlierSessionSteps });
+  Object.assign(SS, {
+    renderSessionsTab,
+    loadEarlierSessionSteps,
+    renderLiveChecklistCard,
+    renderChecklistItemsHtml,
+    statusLabel,
+    statusDotClass,
+    fmtBytes,
+  });
 })();

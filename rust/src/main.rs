@@ -2,11 +2,13 @@
 
 mod agy_pty;
 mod brain;
+mod bridge_client;
 mod session_engine;
 mod swarm_engine;
 mod tray;
 
 use agy_pty::{open_login_console, AgyManager};
+use bridge_client::BridgeClient;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -48,6 +50,7 @@ const ASSET_BOARD_JS: &str = include_str!("../../sidecars/swarm_studio/web/js/bo
 const ASSET_GRAPH_JS: &str = include_str!("../../sidecars/swarm_studio/web/js/graph.js");
 const ASSET_TIMELINE_JS: &str = include_str!("../../sidecars/swarm_studio/web/js/timeline.js");
 const ASSET_SESSIONS_JS: &str = include_str!("../../sidecars/swarm_studio/web/js/sessions.js");
+const ASSET_SESSION_VIEWS_JS: &str = include_str!("../../sidecars/swarm_studio/web/js/session_views.js");
 const ASSET_AGY_JS: &str = include_str!("../../sidecars/swarm_studio/web/js/agy.js");
 const ASSET_APP_JS: &str = include_str!("../../sidecars/swarm_studio/web/js/app.js");
 const ASSET_LOGO_SVG: &str = include_str!("../../assets/logo.svg");
@@ -77,7 +80,9 @@ const STANDALONE_PRELOAD: &str = r#"(() => {
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok || data.ok === false) {
-          throw new Error(data.error || 'Direct messaging requires live Antigravity connection.');
+          const err = new Error(data.error || 'Direct messaging requires live Antigravity connection.');
+          err.needsBridge = Boolean(data.needsBridge);
+          throw err;
         }
         return data;
       },
@@ -100,6 +105,7 @@ struct AppState {
     lan_urls: Vec<String>,
     web_dir: Option<PathBuf>,
     agy: AgyManager,
+    bridge: BridgeClient,
 }
 
 impl AppState {
@@ -261,17 +267,21 @@ fn json_status(code: u16, val: Value) -> Response {
 }
 
 async fn h_health(State(st): State<Arc<AppState>>) -> Json<Value> {
-    let ls_connected = !std::env::var("ANTIGRAVITY_LS_ADDRESS").unwrap_or_default().is_empty()
+    let env_ls = !std::env::var("ANTIGRAVITY_LS_ADDRESS").unwrap_or_default().is_empty()
         && !std::env::var("ANTIGRAVITY_CSRF_TOKEN").unwrap_or_default().is_empty();
+    let bridge_connected = st.bridge.is_connected();
     let agy_bin = find_agy_binary();
     Json(json!({
         "ok": true,
         "engine": "rust",
         "mode": "web",
-        "lsConnected": ls_connected,
-        "canSend": ls_connected,
-        "canCreate": ls_connected,
+        "lsConnected": env_ls || bridge_connected,
+        "canSend": env_ls || bridge_connected || agy_bin.is_some(),
+        "canCreate": env_ls || bridge_connected,
         "bridgeSupported": false,
+        "bridgeClientSupported": true,
+        "bridgeConnected": bridge_connected,
+        "bridgeUrl": st.bridge.display_url(),
         "agyPty": true,
         "agyInstalled": agy_bin.is_some(),
         "agyBinary": agy_bin.map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
@@ -398,14 +408,29 @@ async fn h_session_task(Query(q): Query<HashMap<String, String>>) -> Response {
     }
 }
 
-async fn h_create_session(Json(body): Json<Value>) -> Response {
-    let (code, val) = create_session(&body).await;
+async fn h_create_session(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
+    let (code, val) = create_session(&body, &st.bridge).await;
     json_status(code, val)
 }
 
-async fn h_send_message(Json(body): Json<Value>) -> Response {
-    let (code, val) = send_session_message(&body).await;
+async fn h_send_message(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
+    let (code, val) = send_session_message(&body, &st.bridge).await;
     json_status(code, val)
+}
+
+async fn h_bridge_status(State(st): State<Arc<AppState>>) -> Json<Value> {
+    Json(st.bridge.status())
+}
+
+async fn h_bridge_connect(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
+    let url = body.get("url").and_then(|v| v.as_str()).unwrap_or("");
+    let tok = body.get("token").and_then(|v| v.as_str()).unwrap_or("");
+    let (code, val) = st.bridge.connect(url, tok).await;
+    json_status(code, val)
+}
+
+async fn h_bridge_disconnect(State(st): State<Arc<AppState>>) -> Json<Value> {
+    Json(st.bridge.disconnect())
 }
 
 async fn h_slash_commands() -> Json<Value> {
@@ -532,6 +557,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/js/graph.js", get({ let s = state.clone(); move || { let s = s.clone(); async move { text_resp("application/javascript; charset=utf-8", s.read_asset("js/graph.js", ASSET_GRAPH_JS)) } } }))
         .route("/js/timeline.js", get({ let s = state.clone(); move || { let s = s.clone(); async move { text_resp("application/javascript; charset=utf-8", s.read_asset("js/timeline.js", ASSET_TIMELINE_JS)) } } }))
         .route("/js/sessions.js", get({ let s = state.clone(); move || { let s = s.clone(); async move { text_resp("application/javascript; charset=utf-8", s.read_asset("js/sessions.js", ASSET_SESSIONS_JS)) } } }))
+        .route("/js/session_views.js", get({ let s = state.clone(); move || { let s = s.clone(); async move { text_resp("application/javascript; charset=utf-8", s.read_asset("js/session_views.js", ASSET_SESSION_VIEWS_JS)) } } }))
         .route("/js/agy.js", get({ let s = state.clone(); move || { let s = s.clone(); async move { text_resp("application/javascript; charset=utf-8", s.read_asset("js/agy.js", ASSET_AGY_JS)) } } }))
         .route("/js/app.js", get({ let s = state.clone(); move || { let s = s.clone(); async move { text_resp("application/javascript; charset=utf-8", s.read_asset("js/app.js", ASSET_APP_JS)) } } }))
         .route("/api/health", get(h_health))
@@ -547,6 +573,9 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/session/task", get(h_session_task))
         .route("/api/sessions/create", post(h_create_session))
         .route("/api/sessions/send", post(h_send_message))
+        .route("/api/bridge/status", get(h_bridge_status))
+        .route("/api/bridge/connect", post(h_bridge_connect))
+        .route("/api/bridge/disconnect", post(h_bridge_disconnect))
         .route("/api/slash-commands", get(h_slash_commands))
         .route("/api/usage", get(h_usage))
         .route("/api/uploads", post(h_upload))
@@ -612,6 +641,7 @@ fn main() {
     );
 
     let agy = AgyManager::new();
+    let bridge = BridgeClient::default();
     let state = Arc::new(AppState {
         host: args.host.clone(),
         port: args.port,
@@ -619,6 +649,7 @@ fn main() {
         lan_urls: lan_urls.clone(),
         web_dir: args.web_dir,
         agy: agy.clone(),
+        bridge,
     });
 
     let bind_addr: SocketAddr = format!("{}:{}", args.host, args.port)

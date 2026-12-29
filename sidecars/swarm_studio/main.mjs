@@ -56,6 +56,7 @@ const STATIC_FILES = {
   '/js/graph.js': ['js/graph.js', 'application/javascript; charset=utf-8'],
   '/js/timeline.js': ['js/timeline.js', 'application/javascript; charset=utf-8'],
   '/js/sessions.js': ['js/sessions.js', 'application/javascript; charset=utf-8'],
+  '/js/session_views.js': ['js/session_views.js', 'application/javascript; charset=utf-8'],
   '/js/agy.js': ['js/agy.js', 'application/javascript; charset=utf-8'],
   '/js/app.js': ['js/app.js', 'application/javascript; charset=utf-8'],
 };
@@ -94,7 +95,9 @@ const STANDALONE_PRELOAD = `(() => {
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok || data.ok === false) {
-          throw new Error(data.error || 'Direct messaging requires live Antigravity connection.');
+          const err = new Error(data.error || 'Direct messaging requires live Antigravity connection.');
+          err.needsBridge = Boolean(data.needsBridge);
+          throw err;
         }
         return data;
       },
@@ -247,6 +250,8 @@ function createHandlers(defaultConvFn, meta = {}) {
         canSend: meta.mode === 'sidecar' || lsConnected,
         canCreate: lsConnected,
         bridgeSupported: meta.mode === 'sidecar',
+        bridgeClientSupported: false,
+        bridgeConnected: false,
         agyPty: false,
         agyInstalled: Boolean(agyBin),
         agyBinary: agyBin || '',
@@ -462,7 +467,7 @@ async function startSidecar() {
     const tokQ = bridgeState.token ? `/?access=${encodeURIComponent(bridgeState.token)}` : '';
     return {
       running,
-      port: running ? bridgeState.port : 4789,
+      port: running ? bridgeState.port : 4790,
       host: bridgeState.host,
       lan: bridgeState.lan,
       authRequired: Boolean(bridgeState.token),
@@ -473,7 +478,7 @@ async function startSidecar() {
   };
   app.api('/api/bridge/status', () => bridgeStatusPayload(), 'GET');
   app.api('/api/bridge/start', async (data) => {
-    const reqPort = Math.max(1024, Math.min(65535, Number(data?.port) || 4789));
+    const reqPort = Math.max(1024, Math.min(65535, Number(data?.port) || 4790));
     const reqLan = Boolean(data?.lan);
     const reqHost = reqLan ? '0.0.0.0' : '127.0.0.1';
     if (bridgeState.server) {

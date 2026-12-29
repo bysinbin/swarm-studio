@@ -24,7 +24,7 @@
   let agyCmdHistory = [];
   let agyHistIdx = -1;
   let agyAttachments = [];
-  let agyCallbacks = { onProjectsChanged: null };
+  let agyCallbacks = { onProjectsChanged: null, onBridgeChanged: null };
   let usageData = null;
   let usageLoading = false;
   let usageLastFetch = 0;
@@ -153,7 +153,7 @@
           `<div class="popover-head" style="padding:2px 2px 4px">` +
           `<span class="popover-title muted" style="font-size:11.5px;font-weight:500">Context Window</span>` +
           `</div>` +
-          `<p class="muted" style="font-size:11px;margin:2px 2px 4px">Open a conversation in <strong>Steps</strong> to see its live context breakdown.</p>`;
+          `<p class="muted" style="font-size:11px;margin:2px 2px 4px">Select a conversation (or open <strong>Workspace</strong>) to see its live context breakdown.</p>`;
       }
     }
 
@@ -931,17 +931,43 @@
 
   async function refreshBridgeStatus() {
     const badge = document.getElementById('bridge-status-badge');
+    const titleEl = document.getElementById('bridge-menu-title');
+    const hostPane = document.getElementById('bridge-host-pane');
+    const clientPane = document.getElementById('bridge-client-pane');
+    const bridgeBtn = document.getElementById('bridge-btn');
     const toggleBtn = document.getElementById('bridge-toggle-btn');
     const urlBox = document.getElementById('bridge-url-box');
     const portInp = document.getElementById('bridge-port');
     const lanTick = document.getElementById('bridge-lan');
+    const connUrlInp = document.getElementById('bridge-connect-url');
+    const connBtn = document.getElementById('bridge-connect-btn');
+    const discBtn = document.getElementById('bridge-disconnect-btn');
     try {
       const st = await apiGet('/api/bridge/status');
+      const isClient = st?.mode === 'client' || Boolean(state.runtimeInfo?.bridgeClientSupported && !state.runtimeInfo?.bridgeSupported);
+      if (hostPane) hostPane.classList.toggle('hidden', isClient);
+      if (clientPane) clientPane.classList.toggle('hidden', !isClient);
+      if (titleEl) titleEl.textContent = isClient ? 'Connect Desktop Bridge' : 'Web / LAN Bridge';
+
+      if (isClient) {
+        const connected = Boolean(st?.connected);
+        if (badge) {
+          badge.textContent = connected ? 'Connected' : 'Disconnected';
+          badge.className = `badge ${connected ? 'done' : ''}`;
+        }
+        if (bridgeBtn) bridgeBtn.classList.toggle('active', connected);
+        if (connUrlInp && connected && st?.url) connUrlInp.value = st.url;
+        if (connBtn) connBtn.textContent = connected ? 'Reconnect' : 'Connect';
+        if (discBtn) discBtn.classList.toggle('hidden', !connected);
+        return;
+      }
+
       const running = Boolean(st?.running);
       if (badge) {
         badge.textContent = running ? `Live :${st.port}` : 'Stopped';
         badge.className = `badge ${running ? 'done' : ''}`;
       }
+      if (bridgeBtn) bridgeBtn.classList.toggle('active', running);
       if (toggleBtn) {
         toggleBtn.textContent = running ? 'Stop Bridge' : 'Start Bridge';
         toggleBtn.dataset.running = running ? '1' : '0';
@@ -973,6 +999,16 @@
     }
   }
 
+  function openBridgePopover() {
+    const btn = document.getElementById('bridge-btn');
+    const menu = document.getElementById('bridge-menu');
+    if (!btn || !menu) return;
+    document.querySelectorAll('.popover').forEach((p) => { if (p !== menu) p.classList.add('hidden'); });
+    menu.classList.remove('hidden');
+    btn.setAttribute('aria-expanded', 'true');
+    refreshBridgeStatus();
+  }
+
   function initBridgePopover() {
     const btn = document.getElementById('bridge-btn');
     const menu = document.getElementById('bridge-menu');
@@ -980,10 +1016,11 @@
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
       const willOpen = menu.classList.contains('hidden');
-      document.querySelectorAll('.popover').forEach((p) => p.classList.add('hidden'));
-      menu.classList.toggle('hidden', !willOpen);
-      btn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
-      if (willOpen) refreshBridgeStatus();
+      if (willOpen) openBridgePopover();
+      else {
+        menu.classList.add('hidden');
+        btn.setAttribute('aria-expanded', 'false');
+      }
     });
     document.getElementById('bridge-toggle-btn')?.addEventListener('click', async () => {
       const tb = document.getElementById('bridge-toggle-btn');
@@ -993,20 +1030,56 @@
           await apiPost('/api/bridge/stop', {});
           showToast('Web bridge stopped', 'ok');
         } else {
-          const port = Number(document.getElementById('bridge-port')?.value) || 4789;
+          const port = Number(document.getElementById('bridge-port')?.value) || 4790;
           const lan = Boolean(document.getElementById('bridge-lan')?.checked);
           const res = await apiPost('/api/bridge/start', { port, lan });
           showToast(res?.ok ? `Web bridge live on :${res.port}` : (res?.error || 'Failed to start bridge'), res?.ok ? 'ok' : 'error');
         }
         await refreshBridgeStatus();
+        agyCallbacks.onBridgeChanged?.();
       } catch (err) {
         showToast(err?.message || 'Bridge toggle failed', 'error');
       }
     });
+    document.getElementById('bridge-connect-btn')?.addEventListener('click', async () => {
+      const url = (document.getElementById('bridge-connect-url')?.value || '').trim();
+      if (!url) {
+        showToast('Paste the Sidecar Bridge URL first', 'error');
+        document.getElementById('bridge-connect-url')?.focus();
+        return;
+      }
+      const cbtn = document.getElementById('bridge-connect-btn');
+      if (cbtn) { cbtn.disabled = true; cbtn.textContent = 'Connecting…'; }
+      try {
+        const res = await apiPost('/api/bridge/connect', { url });
+        if (res?.ok) {
+          showToast(`Connected to Desktop Bridge (${res.url})`, 'ok');
+        } else {
+          showToast(res?.error || 'Connection failed', 'error');
+        }
+        await refreshBridgeStatus();
+        agyCallbacks.onBridgeChanged?.();
+      } catch (err) {
+        showToast(err?.message || 'Could not connect to bridge', 'error');
+      } finally {
+        if (cbtn) cbtn.disabled = false;
+      }
+    });
+    document.getElementById('bridge-disconnect-btn')?.addEventListener('click', async () => {
+      try {
+        await apiPost('/api/bridge/disconnect', {});
+        showToast('Disconnected from Desktop Bridge', 'ok');
+        await refreshBridgeStatus();
+        agyCallbacks.onBridgeChanged?.();
+      } catch (err) {
+        showToast(err?.message || 'Disconnect failed', 'error');
+      }
+    });
   }
 
-  function initAgyExtras({ onProjectsChanged } = {}) {
+  function initAgyExtras({ onProjectsChanged, onBridgeChanged } = {}) {
     agyCallbacks.onProjectsChanged = onProjectsChanged || null;
+    agyCallbacks.onBridgeChanged = onBridgeChanged || null;
     wireAgyModalEvents();
     wireNewProjectModalEvents();
     initBridgePopover();
@@ -1025,6 +1098,7 @@
     isAgyModalOpen,
     loadSlashCommands,
     openAgyModal,
+    openBridgePopover,
     openNewProjectModal,
     openUsagePopover,
     refreshBridgeStatus,

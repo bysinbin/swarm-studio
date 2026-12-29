@@ -93,6 +93,7 @@
     tab: ['overview', 'hierarchy', 'board', 'graph', 'timeline', 'sessions'].includes(urlParams.get('tab'))
       ? urlParams.get('tab')
       : 'overview',
+    activeKind: urlParams.get('sessionId') ? 'session' : (urlParams.get('swarmId') ? 'swarm' : 'auto'),
     swarmId: urlParams.get('swarmId') || '',
     swarms: [],
     currentSwarmId: null,

@@ -27,6 +27,7 @@
     loadEarlierSessionSteps,
     loadSlashCommands,
     openAgyModal,
+    openBridgePopover,
     openNewProjectModal,
     openUsagePopover,
     rebuildAllMessages,
@@ -42,7 +43,12 @@
     renderMiniGraph,
     renderOrbConstellation,
     renderOrgDiagram,
+    renderSessionChat,
+    renderSessionGraph,
+    renderSessionHierarchy,
+    renderSessionOverview,
     renderSessionsTab,
+    renderSessionTimeline,
     renderTimelineTab,
     renderUsageWidget,
     setIncludeConversations,
@@ -145,6 +151,10 @@
     }
   }
 
+  function isViewingSession() {
+    return state.tab === 'sessions' || state.activeKind === 'session';
+  }
+
   function renderSwarmMenu(filter = '') {
     const list = $('swarm-menu-list');
     const countEl = $('swarm-menu-count');
@@ -173,7 +183,7 @@
 
     const swarmsHtml = filteredSwarms.length
       ? filteredSwarms.map((s) => (
-        `<button type="button" class="swarm-item ${state.tab !== 'sessions' && s.id === state.swarmId ? 'selected' : ''}" data-pick-swarm="${esc(s.id)}">` +
+        `<button type="button" class="swarm-item ${state.activeKind === 'swarm' && s.id === state.swarmId ? 'selected' : ''}" data-pick-swarm="${esc(s.id)}">` +
         `<div class="swarm-item-top">` +
         `<span class="swarm-item-name">${esc(s.title)}</span>` +
         `<span class="status-pill ${s.archived ? 'archived' : 'live'}" style="height:18px;font-size:9.5px;padding:0 6px">` +
@@ -194,9 +204,9 @@
     if (state.includeConversations) {
       const sessHtml = filteredSessions.length
         ? filteredSessions.map((s) => (
-          `<button type="button" class="swarm-item ${state.tab === 'sessions' && s.id === state.selectedSessionId ? 'selected' : ''}" data-pick-session="${esc(s.id)}">` +
+          `<button type="button" class="swarm-item ${state.activeKind === 'session' && s.id === state.selectedSessionId ? 'selected' : ''}" data-pick-session="${esc(s.id)}">` +
           `<div class="swarm-item-top">` +
-          `<span class="swarm-item-name"><span class="state-dot ${s.status === 'working' ? 'working' : s.status === 'error' ? 'error' : 'waiting'}" style="display:inline-block;margin-right:5px;vertical-align:middle"></span>${s.isBtw ? `<span class="badge btw" style="padding:0 4px;font-size:9px;margin-right:4px">BTW</span>` : ''}${esc(s.title)}</span>` +
+          `<span class="swarm-item-name"><span class="state-dot ${s.status === 'working' ? 'working' : s.status === 'error' ? 'error' : 'waiting'}" style="display:inline-block;margin-right:5px;vertical-align:middle"></span>${s.isBtw ? `<span class="badge btw" style="padding:0 4px;font-size:9px;margin-right:4px">BTW</span>` : ''}${s.source === 'cli' ? `<span class="badge role" style="padding:0 4px;font-size:8.8px;margin-right:4px">CLI</span>` : ''}${esc(s.title)}</span>` +
           `<span class="status-pill ${s.status === 'working' ? 'live' : s.status === 'error' ? 'err' : 'archived'}" style="height:18px;font-size:9.5px;padding:0 6px">` +
           `<span class="status-dot"></span>${s.status === 'working' ? 'Running' : s.status === 'error' ? 'Error' : 'Idle'}` +
           `</span>` +
@@ -222,6 +232,7 @@
         closeAllPopovers();
         const id = btn.dataset.pickSwarm;
         if (state.tab === 'sessions') {
+          state.activeKind = 'swarm';
           state.swarmId = id;
           setLastSwarmId(id);
           selectSession(id);
@@ -233,16 +244,18 @@
     list.querySelectorAll('[data-pick-session]').forEach((btn) => {
       btn.addEventListener('click', () => {
         closeAllPopovers();
+        state.activeKind = 'session';
         selectSession(btn.dataset.pickSession);
-        switchTab('sessions');
       });
     });
   }
 
   async function selectSwarm(id) {
-    if (!id || id === state.swarmId) return;
+    if (!id) return;
+    if (id === state.swarmId && state.activeKind === 'swarm' && state.snap) return;
     stopReplayTimer();
     clearMarkdownCache();
+    state.activeKind = 'swarm';
     state.swarmId = id;
     setLastSwarmId(id);
     state.etag = '';
@@ -744,7 +757,7 @@
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-selected', String(active));
     });
-    if (tab === 'sessions') {
+    if (tab === 'sessions' || state.activeKind === 'session') {
       if (!state.sessions.length && !state.sessionsApiUnavailable) {
         fetchSessionsList().then(() => {
           if (state.selectedSessionId && !state.sessionSnap) fetchSession(true);
@@ -752,6 +765,8 @@
       } else if (state.selectedSessionId && (!state.sessionSnap || state.sessionSnap.sessionId !== state.selectedSessionId)) {
         fetchSession(true);
       }
+    } else if (state.swarmId && !state.snap) {
+      fetchSwarm(true);
     }
     renderAll({ force: true });
   }
@@ -831,6 +846,28 @@
       openNewProjectModal();
     } else if (evt.type === 'openAgyPty') {
       openAgyModal({ cwd: evt.cwd || '', autoStart: false });
+    } else if (evt.type === 'switchToSwarm') {
+      state.activeKind = 'swarm';
+      if (state.tab === 'sessions') state.tab = 'overview';
+      document.querySelectorAll('.tab-btn').forEach((btn) => {
+        const active = btn.dataset.tab === state.tab;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-selected', String(active));
+      });
+      selectSwarm(evt.id);
+    } else if (evt.type === 'filterWorkspaceTool') {
+      state.sessionStepSearch = evt.tool || '';
+      state.sessionStepType = 'all';
+      state.sessionRenderLimit = 80;
+      switchTab('sessions');
+    } else if (evt.type === 'sendInlineSessionMessage') {
+      const inp = $('composer-input');
+      if (inp) inp.value = evt.text || '';
+      if ($('composer-target') && evt.targetId) {
+        state.composerTarget = evt.targetId;
+        $('composer-target').value = evt.targetId;
+      }
+      sendDirectMessage();
     } else if (evt.type === 'openUsage') {
       openUsagePopover();
     }
@@ -840,14 +877,15 @@
     const host = $('topbar-center-tabs');
     if (!host) return;
     let dock = host.querySelector('.pill-dock');
+    const boardLabel = state.activeKind === 'session' ? 'Chat' : 'Board';
     if (!dock) {
       const tabs = [
         ['overview', 'Overview'],
         ['hierarchy', 'Hierarchy'],
-        ['board', 'Board'],
+        ['board', boardLabel],
         ['graph', 'Graph'],
         ['timeline', 'Timeline'],
-        ['sessions', 'Steps'],
+        ['sessions', 'Workspace'],
       ];
       host.innerHTML = `<div class="pill-dock" role="tablist" aria-label="Primary views">${tabs.map(([id, label]) => (
         `<button type="button" role="tab" class="tab-btn" data-center-tab="${id}" aria-selected="false">${label}</button>`
@@ -857,6 +895,10 @@
         const btn = e.target.closest('[data-center-tab]');
         if (btn) switchTab(btn.dataset.centerTab);
       });
+    }
+    const centerBoardBtn = dock?.querySelector('[data-center-tab="board"]');
+    if (centerBoardBtn && centerBoardBtn.textContent !== boardLabel) {
+      centerBoardBtn.textContent = boardLabel;
     }
     dock?.querySelectorAll('[data-center-tab]').forEach((btn) => {
       const active = btn.dataset.centerTab === state.tab;
@@ -868,20 +910,25 @@
   function renderChrome() {
     const s = state.snap;
     const sess = state.sessionSnap;
-    const inSessions = state.tab === 'sessions';
+    const inSessions = isViewingSession();
     const titleEl = $('swarm-title');
     const countBadge = $('swarm-count-badge');
     const livePill = $('live-pill');
     const liveLabel = $('live-label');
     const shell = $('app');
+    const boardLblEl = $('tab-label-board');
+    if (boardLblEl) boardLblEl.textContent = state.activeKind === 'session' ? 'Chat' : 'Board';
 
     if (shell) {
-      shell.classList.toggle('prism-inline-composer', state.theme === 'prism' && state.tab === 'overview' && Boolean(s));
+      shell.classList.toggle(
+        'prism-inline-composer',
+        state.theme === 'prism' && state.tab === 'overview' && (inSessions ? Boolean(sess) : Boolean(s))
+      );
     }
     renderPrismCenterTabs();
 
     if (inSessions) {
-      if (titleEl) titleEl.textContent = sess ? sess.title : (state.sessions.length ? 'Select conversation' : 'Steps');
+      if (titleEl) titleEl.textContent = sess ? sess.title : (state.sessions.length ? 'Select conversation' : 'Workspace');
       if (countBadge) {
         const cnt = state.sessions.length;
         countBadge.textContent = String(cnt);
@@ -911,14 +958,16 @@
       $('kpi-waiting').textContent = String(Math.max(0, state.sessions.length - state.sessionsRunningCount));
       $('kpi-steps').textContent = fmtNum(sess.stats?.totalSteps || 0);
       $('kpi-head').textContent = `${sess.stats?.toolCalls || 0}t`;
+      $('tab-count-hierarchy').textContent = String(1 + (sess.subagents?.length || 0) + (sess.btwThreads?.length || 0));
+      $('tab-count-board').textContent = String((sess.stats?.userTurns || 0) + (sess.stats?.plannerTurns || 0));
     } else {
       $('kpi-active').textContent = String(wc.active);
       $('kpi-waiting').textContent = String(wc.waiting);
       $('kpi-steps').textContent = fmtNum(wc.steps);
       $('kpi-head').textContent = `#${s?.head ?? 0}`;
+      $('tab-count-hierarchy').textContent = String(wc.total);
+      $('tab-count-board').textContent = String(s?.totalMessages ?? 0);
     }
-    $('tab-count-hierarchy').textContent = String(wc.total);
-    $('tab-count-board').textContent = String(s?.totalMessages ?? 0);
     const sessTabCount = $('tab-count-sessions');
     if (sessTabCount) {
       sessTabCount.textContent = state.sessionsRunningCount > 0
@@ -1000,6 +1049,36 @@
       if (!force && lastTabSig.tab === 'sessions' && lastTabSig.sig === sig) return;
       renderSessionsTab(panels.sessions, handleAction);
       lastTabSig = { tab: 'sessions', sig };
+      return;
+    }
+
+    if (state.tab !== 'sessions' && state.activeKind === 'session') {
+      loadingEl.classList.add('hidden');
+      emptyEl.classList.add('hidden');
+      for (const [key, el] of Object.entries(panels)) {
+        const active = key === state.tab;
+        el.classList.toggle('hidden', !active);
+        el.classList.toggle('active', active);
+      }
+      const activePanel = panels[state.tab];
+      const sess = state.sessionSnap;
+      if (!sess) {
+        if (state.selectedSessionId) {
+          activePanel.innerHTML = `<div class="center-state"><div class="spinner"></div><p>Loading conversation…</p></div>`;
+        } else {
+          activePanel.innerHTML = `<div class="center-state"><div class="empty-card"><h3>No conversation selected</h3><p class="muted">Pick a conversation from the switcher above or open Workspace.</p><button type="button" class="btn-ghost" id="sv-open-ws-btn" style="margin-top:8px">Open Workspace</button></div></div>`;
+          activePanel.querySelector('#sv-open-ws-btn')?.addEventListener('click', () => switchTab('sessions'));
+        }
+        return;
+      }
+      const sig = `sess:${state.tab}:${sess.sessionId}:${sess.etag || ''}:${state.sessionAllSteps.length}:${state.theme}:${state.runtimeInfo?.bridgeConnected ? 1 : 0}`;
+      if (!force && lastTabSig.tab === `sess:${state.tab}` && lastTabSig.sig === sig) return;
+      if (state.tab === 'overview') renderSessionOverview(activePanel, handleAction);
+      else if (state.tab === 'hierarchy') renderSessionHierarchy(activePanel, handleAction);
+      else if (state.tab === 'board') renderSessionChat(activePanel, handleAction);
+      else if (state.tab === 'graph') renderSessionGraph(activePanel, handleAction);
+      else if (state.tab === 'timeline') renderSessionTimeline(activePanel, handleAction);
+      lastTabSig = { tab: `sess:${state.tab}`, sig };
       return;
     }
 
@@ -1180,6 +1259,7 @@
     } else if (!pushParent) {
       state.sessionParentStack = [];
     }
+    state.activeKind = 'session';
     state.selectedSessionId = id;
     state.sessionEtag = '';
     state.sessionSnap = null;
@@ -1215,7 +1295,7 @@
     pollTimer = setInterval(async () => {
       if (document.hidden && Date.now() - state.lastPollAt < 14000) return;
       pollTick++;
-      if (state.tab === 'sessions') {
+      if (isViewingSession()) {
         await fetchSession(false);
         if (pollTick % 2 === 0) await fetchSessionsList();
       } else {
@@ -1318,15 +1398,20 @@
         if (info.mode === 'web') {
           pill.classList.remove('hidden');
           const prefix = info.engine === 'rust' ? 'Rust' : 'Web';
-          pill.textContent = `${prefix} · ${info.lsConnected ? 'Live' : 'Disk'}`;
-          pill.title = info.lsConnected
+          const live = Boolean(info.lsConnected || info.bridgeConnected);
+          pill.textContent = `${prefix} · ${live ? 'Live' : 'Disk'}`;
+          pill.classList.toggle('live', live);
+          pill.title = info.bridgeConnected
+            ? `Connected to Desktop Sidecar Bridge (${info.bridgeUrl || ''})`
+            : info.lsConnected
             ? `Running via ${prefix} runtime (connected to Antigravity)`
             : `Running via ${prefix} runtime (disk read${info.agyPty ? ' + live agy ConPTY' : ''})`;
         } else {
           pill.classList.add('hidden');
         }
       }
-      $('bridge-wrap')?.classList.toggle('hidden', !info.bridgeSupported);
+      $('bridge-wrap')?.classList.toggle('hidden', !Boolean(info.bridgeSupported || info.bridgeClientSupported));
+      $('bridge-btn')?.classList.toggle('active', Boolean(info.bridgeConnected));
       $('agy-pty-btn')?.classList.toggle('hidden', !(info.agyPty || info.agyInstalled));
     } catch {
       // Ignore health probe errors.
@@ -1416,7 +1501,7 @@
   }
 
   async function openRawModal() {
-    if (state.tab === 'sessions' && state.selectedSessionId) {
+    if (isViewingSession() && state.selectedSessionId) {
       $('raw-modal').classList.remove('hidden');
       $('raw-modal-title').textContent = 'Raw Transcript (transcript.jsonl)';
       $('raw-tabs')?.classList.add('hidden');
@@ -1461,21 +1546,25 @@
       ? `${text}\n\n${attPaths.map((p) => `[Attached file: ${p}]`).join('\n')}`.trim()
       : text;
 
-    if (state.tab === 'sessions' && state.sessionSnap) {
+    if (isViewingSession() && state.sessionSnap) {
       const targetId = $('composer-target')?.value || state.sessionSnap.sessionId;
       btn.disabled = true;
       try {
         if (window.sidecar.standalone) {
-          await window.sidecar.agent.sendMessage(text, targetId, { attachments: attPaths });
+          const res = await window.sidecar.agent.sendMessage(text, targetId, { attachments: attPaths });
+          showToast(res?.mode === 'agy-cli' ? 'Sent via agy CLI' : 'Sent to conversation', 'ok');
         } else {
           await window.sidecar.agent.sendMessage(fullTextForNative, targetId);
+          showToast('Sent to conversation', 'ok');
         }
         input.value = '';
         composerAttachments = [];
         renderAttachmentChips($('composer-attachments'), composerAttachments, removeComposerAttachment);
-        showToast('Sent to conversation', 'ok');
       } catch (err) {
         showToast(err?.message || 'Message failed', 'error');
+        if (err?.needsBridge && state.runtimeInfo?.bridgeClientSupported && typeof openBridgePopover === 'function') {
+          openBridgePopover();
+        }
       } finally {
         btn.disabled = false;
       }
@@ -1503,6 +1592,9 @@
       showToast(`Sent to @${target.name}`, 'ok');
     } catch (err) {
       showToast(err?.message || 'Message failed', 'error');
+      if (err?.needsBridge && state.runtimeInfo?.bridgeClientSupported && typeof openBridgePopover === 'function') {
+        openBridgePopover();
+      }
     } finally {
       btn.disabled = false;
     }
@@ -1639,6 +1731,10 @@
         if (proj?.id) state.sessionProjectFilter = proj.id;
         renderAll({ force: true });
       },
+      onBridgeChanged: async () => {
+        await fetchRuntimeInfo();
+        renderAll({ force: true });
+      },
     });
 
     $('preview-close')?.addEventListener('click', closePreviewModal);
@@ -1747,12 +1843,20 @@
       loadSlashCommands();
       fetchModelUsage(false);
       await fetchSwarmsList();
-      if (state.includeConversations || state.tab === 'sessions') {
-        fetchSessionsList().then(() => {
-          if (state.tab === 'sessions' && state.selectedSessionId) fetchSession(true);
-        });
+      if (state.includeConversations || state.tab === 'sessions' || state.activeKind === 'session') {
+        await fetchSessionsList();
       }
-      await fetchSwarm(true);
+      if (state.activeKind === 'auto') {
+        const hasLiveSwarm = Boolean(state.currentSwarmId) || state.swarms.some((s) => !s.archived);
+        state.activeKind = hasLiveSwarm ? 'swarm' : (state.sessions.length > 0 ? 'session' : 'swarm');
+      }
+      if (state.selectedSessionId && (state.activeKind === 'session' || state.tab === 'sessions')) {
+        await fetchSession(true);
+      }
+      if (state.swarmId) {
+        await fetchSwarm(true);
+      }
+      renderAll({ force: true });
       startPolling();
     } catch (err) {
       showFatal(err);

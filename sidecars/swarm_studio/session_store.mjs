@@ -8,7 +8,7 @@
  * blocks, errors, and token usage — both inside Antigravity and in standalone
  * Web App mode.
  */
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -769,6 +769,7 @@ export async function listSessions({
       isSwarmWorker,
       isSubagent,
       isBtw,
+      source: disk?.appData && String(disk.appData).toLowerCase().includes('cli') ? 'cli' : 'desktop',
       parentId,
       createdAt: lsMeta?.metadata?.createTime ? Date.parse(lsMeta.metadata.createTime) || head.createdAt : head.createdAt,
       updatedAt: effUpdatedAt,
@@ -1527,6 +1528,7 @@ export async function getSessionSnapshot(convId, {
     isCurrent: safeId === currentConvId,
     isSwarm: swarmIds.has(safeId),
     isBtw,
+    source: appData && String(appData).toLowerCase().includes('cli') ? 'cli' : 'desktop',
     forkStepIndex: isBtw ? parsed.firstStepIndex : 0,
     parentConversationId: lsConv?.metadata?.parentConversationId || '',
     pinned: Boolean(lsConv?.annotations?.pinned),
@@ -2028,7 +2030,26 @@ export async function sendSessionMessage({ conversationId = '', message = '', mo
     return { ok: false, status: 400, error: 'Unsupported model selection.' };
   }
   if (!process.env.ANTIGRAVITY_LS_ADDRESS || !process.env.ANTIGRAVITY_CSRF_TOKEN) {
-    return { ok: false, status: 503, error: 'Live Antigravity connection not available in this Web session.' };
+    const loc = locateConversationAppData(safeId);
+    const isCli = Boolean(loc?.appData && String(loc.appData).toLowerCase().includes('cli'));
+    const agyBin = isCli ? findAgyBinary() : null;
+    if (isCli && agyBin) {
+      const cliArgs = ['--conversation', safeId, '-p', cleanMsg];
+      if (cleanModel) cliArgs.push('--model', cleanModel);
+      try {
+        const child = spawn(agyBin, cliArgs, { detached: true, stdio: 'ignore', windowsHide: true });
+        child.unref();
+        return { ok: true, status: 200, mode: 'agy-cli' };
+      } catch (err) {
+        return { ok: false, status: 502, error: err?.message || 'Failed to launch agy CLI.' };
+      }
+    }
+    return {
+      ok: false,
+      status: 503,
+      needsBridge: true,
+      error: 'Desktop conversation needs Antigravity Sidecar Bridge (click 🌐 in topbar to connect) or open agy PTY.',
+    };
   }
   const exe = process.env.ANTIGRAVITY_AGENTAPI_EXE;
   const file = exe || 'agentapi';

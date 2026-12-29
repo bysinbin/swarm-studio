@@ -6,6 +6,7 @@ use crate::brain::{
     summarize_checklist, summarize_transcript, thinking_heading, transcript_path, value_str,
     within_dir, ChecklistItem, TranscriptSummary,
 };
+use crate::bridge_client::BridgeClient;
 use crate::swarm_engine::get_swarm_registry_sets;
 use regex::Regex;
 use serde_json::{json, Value};
@@ -85,6 +86,23 @@ fn resolve_session_status(tr: Option<&TranscriptSummary>, now: i64) -> &'static 
         }
     }
     "waiting"
+}
+
+fn source_of_app_data(app_data: &Path) -> &'static str {
+    let name = app_data
+        .file_name()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if name.contains("cli") {
+        "cli"
+    } else {
+        "desktop"
+    }
+}
+
+pub fn conversation_source(conv_id: &str) -> Option<&'static str> {
+    let (app_data, _) = locate_conv_app_data(conv_id)?;
+    Some(source_of_app_data(&app_data))
 }
 
 fn locate_conv_app_data(conv_id: &str) -> Option<(PathBuf, PathBuf)> {
@@ -464,6 +482,7 @@ pub fn list_sessions(
             "isSwarmWorker": is_swarm_worker,
             "isSubagent": is_known_sub,
             "isBtw": is_btw,
+            "source": source_of_app_data(&app_data),
             "parentId": "",
             "createdAt": head.created_at,
             "updatedAt": eff_updated_at,
@@ -1263,6 +1282,7 @@ pub fn get_session_snapshot(conv_id: &str, tail: usize, before: usize, client_et
         "isCurrent": !current_conv_id.is_empty() && conv_id == current_conv_id,
         "isSwarm": swarm_ids.contains(conv_id),
         "isBtw": is_btw,
+        "source": source_of_app_data(&app_data),
         "forkStepIndex": if is_btw { first_idx } else { 0 },
         "parentConversationId": "",
         "pinned": false,
@@ -1433,11 +1453,18 @@ pub fn read_session_task_log(conv_id: &str, file_name: &str) -> Result<Value, (u
     }))
 }
 
-pub async fn create_session(payload: &Value) -> (u16, Value) {
+pub async fn create_session(payload: &Value, bridge: &BridgeClient) -> (u16, Value) {
     let addr = std::env::var("ANTIGRAVITY_LS_ADDRESS").unwrap_or_default();
     let token = std::env::var("ANTIGRAVITY_CSRF_TOKEN").unwrap_or_default();
     if addr.is_empty() || token.is_empty() {
-        return (503, json!({ "ok": false, "error": "Desktop ConversationService not connected in standalone mode. Use 'agy PTY' to start interactive CLI conversations!" }));
+        if let Some(resp) = bridge.forward_post("/api/sessions/create", payload).await {
+            return resp;
+        }
+        return (503, json!({
+            "ok": false,
+            "needsBridge": true,
+            "error": "Connect Antigravity Sidecar Bridge (🌐 in topbar) to create Desktop chats, or use 'agy PTY' for CLI sessions."
+        }));
     }
     let attachments: Vec<String> = payload
         .get("attachments")
@@ -1475,7 +1502,7 @@ pub async fn create_session(payload: &Value) -> (u16, Value) {
     }
 }
 
-pub async fn send_session_message(payload: &Value) -> (u16, Value) {
+pub async fn send_session_message(payload: &Value, bridge: &BridgeClient) -> (u16, Value) {
     let conv_id = payload.get("conversationId").and_then(|v| v.as_str()).unwrap_or("").trim();
     let msg = payload.get("message").and_then(|v| v.as_str()).unwrap_or("").trim();
     let model = payload.get("model").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -1494,7 +1521,36 @@ pub async fn send_session_message(payload: &Value) -> (u16, Value) {
     if std::env::var("ANTIGRAVITY_LS_ADDRESS").unwrap_or_default().is_empty()
         || std::env::var("ANTIGRAVITY_CSRF_TOKEN").unwrap_or_default().is_empty()
     {
-        return (503, json!({ "ok": false, "error": "Live Desktop Antigravity connection not in env. Use 'agy PTY' for interactive messaging & /btw!" }));
+        if let Some(resp) = bridge.forward_post("/api/sessions/send", payload).await {
+            return resp;
+        }
+        if conversation_source(conv_id) == Some("cli") {
+            if let Some(agy_bin) = crate::brain::find_agy_binary() {
+                let mut cmd = std::process::Command::new(&agy_bin);
+                cmd.arg("--conversation").arg(conv_id).arg("-p").arg(&full_msg);
+                if matches!(model, "flash_lite" | "flash" | "pro") {
+                    cmd.arg("--model").arg(model);
+                }
+                cmd.stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    const CREATE_NO_WINDOW: u32 = 0x08000000;
+                    cmd.creation_flags(CREATE_NO_WINDOW);
+                }
+                return match cmd.spawn() {
+                    Ok(_) => (200, json!({ "ok": true, "mode": "agy-cli" })),
+                    Err(e) => (502, json!({ "ok": false, "error": format!("Failed to invoke agy CLI: {}", e) })),
+                };
+            }
+        }
+        return (503, json!({
+            "ok": false,
+            "needsBridge": true,
+            "error": "Desktop conversation needs Antigravity Sidecar Bridge (click 🌐 in topbar to connect) or open 'agy PTY' for CLI chats."
+        }));
     }
     let exe = std::env::var("ANTIGRAVITY_AGENTAPI_EXE").unwrap_or_default();
     let mut cmd = if exe.is_empty() {

@@ -112,28 +112,41 @@
           </div>
 
           <div class="bridge-wrap hidden" id="bridge-wrap">
-            <button id="bridge-btn" type="button" class="icon-btn" aria-haspopup="dialog" aria-expanded="false" title="Share live Web / LAN bridge" aria-label="Web bridge">
+            <button id="bridge-btn" type="button" class="icon-btn bridge-btn" aria-haspopup="dialog" aria-expanded="false" title="Desktop Bridge / Web &amp; LAN Bridge" aria-label="Web bridge">
               <svg class="icon-sm" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M2.2 8h11.6M8 2a9 9 0 0 1 0 12M8 2a9 9 0 0 0 0 12"/></svg>
             </button>
-            <div id="bridge-menu" class="popover bridge-menu hidden" role="dialog" aria-label="Sidecar Web / LAN Bridge">
+            <div id="bridge-menu" class="popover bridge-menu hidden" role="dialog" aria-label="Desktop Bridge">
               <div class="popover-head">
-                <span class="popover-title">Web / LAN Bridge</span>
+                <span id="bridge-menu-title" class="popover-title">Web / LAN Bridge</span>
                 <span id="bridge-status-badge" class="badge">Stopped</span>
               </div>
-              <div class="bridge-controls">
-                <label class="nc-field" style="flex:1">
-                  <span>Port</span>
-                  <input id="bridge-port" type="number" min="1024" max="65535" value="4789">
-                </label>
-                <label class="nc-check" style="padding-top:16px">
-                  <input id="bridge-lan" type="checkbox">
-                  <span>LAN (with token)</span>
-                </label>
+              <div id="bridge-host-pane">
+                <div class="bridge-controls">
+                  <label class="nc-field" style="flex:1">
+                    <span>Port</span>
+                    <input id="bridge-port" type="number" min="1024" max="65535" value="4790">
+                  </label>
+                  <label class="nc-check" style="padding-top:16px">
+                    <input id="bridge-lan" type="checkbox">
+                    <span>LAN (with token)</span>
+                  </label>
+                </div>
+                <div style="display:flex;gap:6px;margin-top:8px">
+                  <button id="bridge-toggle-btn" type="button" class="send-btn" style="flex:1;height:28px;font-size:11.5px">Start Bridge</button>
+                </div>
+                <div id="bridge-url-box" class="bridge-url-box hidden"></div>
               </div>
-              <div style="display:flex;gap:6px;margin-top:8px">
-                <button id="bridge-toggle-btn" type="button" class="send-btn" style="flex:1;height:28px;font-size:11.5px">Start Bridge</button>
+              <div id="bridge-client-pane" class="hidden">
+                <p class="muted" style="font-size:11px;margin:2px 0 8px;line-height:1.45">In Antigravity → Swarm Studio → click 🌐 → Start Bridge → paste URL here to send live messages to Desktop chats.</p>
+                <label class="nc-field">
+                  <span>Sidecar Bridge URL</span>
+                  <input id="bridge-connect-url" type="url" placeholder="http://127.0.0.1:4790" autocomplete="off">
+                </label>
+                <div style="display:flex;gap:6px;margin-top:8px">
+                  <button id="bridge-connect-btn" type="button" class="send-btn" style="flex:1;height:28px;font-size:11.5px">Connect</button>
+                  <button id="bridge-disconnect-btn" type="button" class="btn-ghost sm hidden" style="height:28px;padding:0 10px">Disconnect</button>
+                </div>
               </div>
-              <div id="bridge-url-box" class="bridge-url-box hidden"></div>
             </div>
           </div>
 
@@ -208,7 +221,7 @@
         </button>
         <button type="button" role="tab" class="tab-btn" data-tab="board" aria-selected="false">
           <svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 3.5h11a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H6.5L3 14v-2.5H2.5a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1Z"/></svg>
-          <span>Board</span>
+          <span id="tab-label-board">Board</span>
           <span id="tab-count-board" class="tab-count">0</span>
         </button>
         <button type="button" role="tab" class="tab-btn" data-tab="graph" aria-selected="false">
@@ -219,9 +232,9 @@
           <svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4h6M5 8h9M3 12h7"/></svg>
           <span>Timeline</span>
         </button>
-        <button type="button" role="tab" class="tab-btn" data-tab="sessions" aria-selected="false" title="Normal Conversations & Step Tracker (6)">
+        <button type="button" role="tab" class="tab-btn" data-tab="sessions" aria-selected="false" title="Workspace: Projects, Conversations, /btw &amp; Step Trace (6)">
           <svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 3.5h11M2.5 8h7M2.5 12.5h9"/><circle cx="12.8" cy="8" r="1.6" class="fill"/></svg>
-          <span>Steps</span>
+          <span>Workspace</span>
           <span id="tab-count-sessions" class="tab-count">0</span>
         </button>
       </div>
@@ -497,6 +510,7 @@
   <script src="/js/graph.js"></script>
   <script src="/js/timeline.js"></script>
   <script src="/js/sessions.js"></script>
+  <script src="/js/session_views.js"></script>
   <script src="/js/agy.js"></script>
   <script src="/js/app.js"></script>
 </body>

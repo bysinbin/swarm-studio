@@ -1,0 +1,327 @@
+use serde_json::{json, Value};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+#[derive(Debug, Clone)]
+struct BridgeTarget {
+    base_url: String,
+    host_port: String,
+    token: String,
+}
+
+#[derive(Clone, Default)]
+pub struct BridgeClient {
+    inner: Arc<RwLock<Option<BridgeTarget>>>,
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        if bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_bridge_url(raw: &str) -> Result<BridgeTarget, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Bridge URL is required (e.g. http://127.0.0.1:4790).".into());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("Bridge URL must not contain whitespace or control characters.".into());
+    }
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("HTTP://"))
+        .ok_or_else(|| "Bridge URL must start with http:// (local or LAN Sidecar bridge).".to_string())?;
+    if rest.contains('@') {
+        return Err("Bridge URL must not contain embedded user credentials.".into());
+    }
+
+    let (authority_and_path, query) = match rest.split_once('?') {
+        Some((a, q)) => (a, q),
+        None => (rest, ""),
+    };
+    let authority = authority_and_path.split('/').next().unwrap_or("").trim();
+    if authority.is_empty() {
+        return Err("Bridge URL is missing host:port.".into());
+    }
+
+    // Validate host and optional port (supports IPv4, hostname, and bracketed IPv6).
+    let (host_str, port_num): (&str, u16) = if authority.starts_with('[') {
+        let close = authority.find(']').ok_or_else(|| "Invalid IPv6 host in bridge URL.".to_string())?;
+        let host = &authority[..=close];
+        let after = &authority[close + 1..];
+        if after.is_empty() {
+            (host, 80)
+        } else if let Some(p_str) = after.strip_prefix(':') {
+            let p: u16 = p_str.parse().map_err(|_| "Invalid port in bridge URL.".to_string())?;
+            if p == 0 {
+                return Err("Port must be between 1 and 65535.".into());
+            }
+            (host, p)
+        } else {
+            return Err("Invalid host:port syntax in bridge URL.".into());
+        }
+    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        let p: u16 = p_str.parse().map_err(|_| "Invalid port in bridge URL.".to_string())?;
+        if p == 0 {
+            return Err("Port must be between 1 and 65535.".into());
+        }
+        (h, p)
+    } else {
+        (authority, 80)
+    };
+
+    if host_str.is_empty() {
+        return Err("Bridge URL host cannot be empty.".into());
+    }
+
+    let mut token = String::new();
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "access" || k == "token" {
+                let decoded = percent_decode(v);
+                if !decoded.is_empty() {
+                    token = decoded;
+                    break;
+                }
+            }
+        }
+    }
+
+    let host_port = format!("{}:{}", host_str, port_num);
+    let base_url = format!("http://{}", host_port);
+    Ok(BridgeTarget { base_url, host_port, token })
+}
+
+fn decode_chunked(mut src: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(src.len());
+    loop {
+        let Some(crlf_pos) = src.windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_line = String::from_utf8_lossy(&src[..crlf_pos]);
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(chunk_len) = usize::from_str_radix(size_hex, 16) else {
+            break;
+        };
+        src = &src[crlf_pos + 2..];
+        if chunk_len == 0 {
+            break;
+        }
+        if src.len() < chunk_len {
+            out.extend_from_slice(src);
+            break;
+        }
+        out.extend_from_slice(&src[..chunk_len]);
+        src = &src[chunk_len..];
+        if src.starts_with(b"\r\n") {
+            src = &src[2..];
+        }
+    }
+    out
+}
+
+async fn http_json_request(
+    host_port: &str,
+    method: &str,
+    path: &str,
+    token: &str,
+    body_opt: Option<&str>,
+) -> Result<(u16, Value), String> {
+    let fut = async {
+        let mut stream = TcpStream::connect(host_port)
+            .await
+            .map_err(|e| format!("Could not connect to {}: {}", host_port, e))?;
+
+        let mut req = format!(
+            "{} {} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n",
+            method, path, host_port
+        );
+        if !token.is_empty() {
+            req.push_str(&format!("x-swarm-token: {}\r\n", token));
+        }
+        if let Some(body) = body_opt {
+            req.push_str(&format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                body.len()
+            ));
+            req.push_str("\r\n");
+            req.push_str(body);
+        } else {
+            req.push_str("\r\n");
+        }
+
+        stream.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.map_err(|e| e.to_string())?;
+
+        let split_pos = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or_else(|| "Malformed HTTP response from bridge.".to_string())?;
+        let head_str = String::from_utf8_lossy(&raw[..split_pos]);
+        let mut body_bytes = &raw[split_pos + 4..];
+
+        let status_code = head_str
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(502);
+
+        let is_chunked = head_str.lines().any(|l| {
+            let lower = l.to_ascii_lowercase();
+            lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+        });
+
+        let owned_body;
+        if is_chunked {
+            owned_body = decode_chunked(body_bytes);
+            body_bytes = &owned_body;
+        }
+
+        let val = serde_json::from_slice::<Value>(body_bytes).unwrap_or_else(|_| {
+            let txt = String::from_utf8_lossy(body_bytes).trim().to_string();
+            json!({ "error": if txt.is_empty() { format!("HTTP {}", status_code) } else { txt } })
+        });
+        Ok((status_code, val))
+    };
+
+    tokio::time::timeout(Duration::from_secs(12), fut)
+        .await
+        .map_err(|_| format!("Timed out waiting for bridge at {}", host_port))?
+}
+
+impl BridgeClient {
+    pub fn is_connected(&self) -> bool {
+        self.inner.read().map(|g| g.is_some()).unwrap_or(false)
+    }
+
+    pub fn display_url(&self) -> String {
+        self.inner
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|t| t.base_url.clone()))
+            .unwrap_or_default()
+    }
+
+    pub fn status(&self) -> Value {
+        let guard = self.inner.read().ok();
+        let target = guard.as_deref().and_then(|o| o.as_ref());
+        match target {
+            Some(t) => json!({
+                "mode": "client",
+                "connected": true,
+                "url": t.base_url,
+                "hasToken": !t.token.is_empty(),
+            }),
+            None => json!({
+                "mode": "client",
+                "connected": false,
+                "url": "",
+                "hasToken": false,
+            }),
+        }
+    }
+
+    pub async fn connect(&self, raw_url: &str, explicit_token: &str) -> (u16, Value) {
+        let mut target = match parse_bridge_url(raw_url) {
+            Ok(t) => t,
+            Err(e) => return (400, json!({ "ok": false, "error": e })),
+        };
+        let clean_tok = explicit_token.trim();
+        if !clean_tok.is_empty() {
+            if clean_tok.chars().any(|c| c.is_control()) {
+                return (400, json!({ "ok": false, "error": "Invalid characters in access token." }));
+            }
+            target.token = clean_tok.to_string();
+        }
+
+        let (code, val) = match http_json_request(&target.host_port, "GET", "/api/health", &target.token, None).await {
+            Ok(r) => r,
+            Err(e) => return (502, json!({ "ok": false, "error": e })),
+        };
+
+        if code == 401 || code == 403 {
+            return (401, json!({ "ok": false, "error": "Access token rejected by bridge. Include ?access=... in the URL." }));
+        }
+        if code != 200 || val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            let msg = val
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Target URL did not respond like a Swarm Studio bridge.");
+            return (400, json!({ "ok": false, "error": msg }));
+        }
+
+        let ls_ok = val.get("lsConnected").and_then(|v| v.as_bool()).unwrap_or(false)
+            || val.get("canSend").and_then(|v| v.as_bool()).unwrap_or(false);
+        if !ls_ok {
+            return (
+                400,
+                json!({
+                    "ok": false,
+                    "error": "Target is reachable, but not connected to a live Antigravity Desktop session. Start the bridge inside Antigravity → Swarm Studio → 🌐."
+                }),
+            );
+        }
+
+        let url_out = target.base_url.clone();
+        let has_tok = !target.token.is_empty();
+        if let Ok(mut g) = self.inner.write() {
+            *g = Some(target);
+        }
+        (
+            200,
+            json!({
+                "ok": true,
+                "connected": true,
+                "url": url_out,
+                "hasToken": has_tok,
+                "lsConnected": true,
+            }),
+        )
+    }
+
+    pub fn disconnect(&self) -> Value {
+        if let Ok(mut g) = self.inner.write() {
+            *g = None;
+        }
+        json!({ "ok": true, "connected": false, "url": "" })
+    }
+
+    pub async fn forward_post(&self, path: &str, payload: &Value) -> Option<(u16, Value)> {
+        let target = self.inner.read().ok()?.clone()?;
+        let body = serde_json::to_string(payload).unwrap_or_else(|_| "{}".into());
+        match http_json_request(&target.host_port, "POST", path, &target.token, Some(&body)).await {
+            Ok((code, val)) => Some((code, val)),
+            Err(e) => Some((
+                502,
+                json!({
+                    "ok": false,
+                    "needsBridge": true,
+                    "error": format!("Desktop bridge unreachable ({}). Reconnect via 🌐 in topbar.", e),
+                }),
+            )),
+        }
+    }
+}
