@@ -1726,6 +1726,20 @@ button, input, select, textarea {
   color: var(--ss-text-2);
   line-height: 1.22;
 }
+.pulse-live-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  padding: 2px 4px 4px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pulse-live-line .activity-shimmer {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .thread-dot.review { background: #8b5cf6; }
 .progress-fill.review { background: linear-gradient(90deg, #8b5cf6, #a78bfa); }
 .pulse-status-pill.review { background: rgba(139, 92, 246, 0.16); color: #c4b5fd; }

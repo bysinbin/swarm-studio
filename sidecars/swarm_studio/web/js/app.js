@@ -184,6 +184,39 @@
   }
 
   const DONE_TAG_RE = /\[\s*done\s*\]/i;
+  const ROLE_WORKER_NAME_RE = /^(?:narrator|monitor)(?:-\d+)?$/i;
+
+  function isTaskWorker(m) {
+    if (!m) return false;
+    if (m.role === 'coordinator' || m.role === 'monitor' || m.role === 'narrator') return false;
+    if (ROLE_WORKER_NAME_RE.test(String(m.name || ''))) return false;
+    return !m.role || m.role === 'worker';
+  }
+
+  function getWorkerCounts() {
+    const s = state.snap;
+    const base = s?.counts || { active: 0, waiting: 0, killed: 0, total: 0, steps: 0, stuck: 0, errors: 0 };
+    const members = s?.members || [];
+    if (!members.length) return base;
+    let active = 0;
+    let waiting = 0;
+    let killed = 0;
+    for (const m of members) {
+      if (!isTaskWorker(m)) continue;
+      if (m.status === 'working') active++;
+      else if (m.status === 'killed') killed++;
+      else waiting++;
+    }
+    return {
+      ...base,
+      active,
+      waiting,
+      killed,
+      workerTotal: active + waiting + killed,
+      stuck: base.stuck || 0,
+      errors: base.errors || 0,
+    };
+  }
 
   function computeLiveThreads() {
     const rawThreads = state.snap?.plan?.threads || [];
@@ -369,10 +402,11 @@
       container.innerHTML = '';
       return;
     }
-    const c = state.snap.counts;
+    const c = getWorkerCounts();
     const attn = buildAttentionHtml();
     const goalTitle = state.snap.plan?.title || state.snap.title;
     const goalLine = state.snap.plan?.line || '';
+    const activeWorker = (state.snap.members || []).find((m) => isTaskWorker(m) && m.status === 'working' && m.activity);
 
     if (state.theme === 'aegis') {
       container.innerHTML =
@@ -466,6 +500,9 @@
         `<div class="big-kpi"><div class="val">${c.waiting}</div><div class="lbl">Waiting</div></div>` +
         `<div class="big-kpi"><div class="val">${c.stuck + c.errors}</div><div class="lbl">Stuck</div></div>` +
         `</div>` +
+        (activeWorker
+          ? `<div class="pulse-live-line"><span class="state-dot working"></span><strong>@${esc(activeWorker.name)}</strong><span class="muted">·</span><span class="activity-shimmer">${esc(activeWorker.activity)}</span></div>`
+          : '') +
         buildSparklineSvg() +
         `</div>` +
         `</div>` +
@@ -668,11 +705,12 @@
       liveLabel.textContent = isArchived ? 'Archived' : 'Live';
     }
 
-    $('kpi-active').textContent = String(s?.counts?.active ?? 0);
-    $('kpi-waiting').textContent = String(s?.counts?.waiting ?? 0);
-    $('kpi-steps').textContent = fmtNum(s?.counts?.steps ?? 0);
+    const wc = getWorkerCounts();
+    $('kpi-active').textContent = String(wc.active);
+    $('kpi-waiting').textContent = String(wc.waiting);
+    $('kpi-steps').textContent = fmtNum(wc.steps);
     $('kpi-head').textContent = `#${s?.head ?? 0}`;
-    $('tab-count-hierarchy').textContent = String(s?.counts?.total ?? 0);
+    $('tab-count-hierarchy').textContent = String(wc.total);
     $('tab-count-board').textContent = String(s?.totalMessages ?? 0);
 
     const strip = $('pulse-status-strip');

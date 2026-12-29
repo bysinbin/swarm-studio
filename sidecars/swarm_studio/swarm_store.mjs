@@ -1241,6 +1241,8 @@ export function getSwarmSnapshot(swarmId, viewerConvId = '', { tail = 250, etag:
   let activeCount = 0;
   let waitingCount = 0;
   let killedCount = 0;
+  let totalKilledAll = 0;
+  let workerTotal = 0;
   const attention = [];
 
   const members = memberEntries.map(([name, m]) => {
@@ -1254,9 +1256,14 @@ export function getSwarmSnapshot(swarmId, viewerConvId = '', { tail = 250, etag:
     const model = typeof m.model === 'string' ? m.model : (typeof m.applied_model === 'string' ? m.applied_model : '');
     const steps = tr.steps || 0;
     totalSteps += steps;
-    if (status === 'working') activeCount++;
-    else if (status === 'killed') killedCount++;
-    else waitingCount++;
+    if (status === 'killed') totalKilledAll++;
+    const isTaskWorker = role === 'worker' && !isRoleWorker(name, m);
+    if (isTaskWorker) {
+      workerTotal++;
+      if (status === 'working') activeCount++;
+      else if (status === 'killed') killedCount++;
+      else waitingCount++;
+    }
 
     if (failure) {
       attention.push({
@@ -1305,7 +1312,7 @@ export function getSwarmSnapshot(swarmId, viewerConvId = '', { tail = 250, etag:
     return sr !== 0 ? sr : a.name.localeCompare(b.name);
   });
 
-  const archived = members.length > 0 && killedCount === members.length;
+  const archived = members.length > 0 && totalKilledAll === members.length;
   const hierarchy = buildHierarchy(members);
   const planData = buildPlanThreads(plan, roster.title || '', members, doneAgents, postedAgents, archived);
   const timeline = buildTimeline(members, enrichedMsgs);
@@ -1341,6 +1348,7 @@ export function getSwarmSnapshot(swarmId, viewerConvId = '', { tail = 250, etag:
       active: activeCount,
       waiting: waitingCount,
       killed: killedCount,
+      workerTotal,
       total: members.length,
       steps: totalSteps,
       stuck: attention.filter((a) => a.kind === 'stuck').length,
