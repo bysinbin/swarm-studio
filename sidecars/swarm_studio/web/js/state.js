@@ -1,0 +1,286 @@
+/**
+ * Swarm Studio reactive state, theme registry, host scheme detection,
+ * safe storage (iframe-proof), formatting helpers, and API client.
+ * Loaded as a classic script onto window.SwarmStudio so it works inside
+ * Antigravity's plugin:/sandboxed sidecar iframes.
+ */
+(() => {
+  const SS = (window.SwarmStudio = window.SwarmStudio || {});
+
+  const memStore = new Map();
+  function safeGet(key) {
+    try {
+      const v = window.localStorage?.getItem(key);
+      if (v != null) return v;
+    } catch {
+      // Sandboxed iframe may block localStorage.
+    }
+    return memStore.has(key) ? memStore.get(key) : null;
+  }
+  function safeSet(key, val) {
+    memStore.set(key, val);
+    try {
+      window.localStorage?.setItem(key, val);
+    } catch {
+      // Ignore storage quota / SecurityError in sandboxed frames.
+    }
+  }
+
+  const THEMES = [
+    {
+      id: 'obsidian',
+      name: 'Obsidian Linear',
+      desc: 'Minimal dark studio',
+      dot: '#8b5cf6',
+      swatchBg: '#0b0c0f',
+      swatchCard: '#181b22',
+      swatchAccent: '#8b5cf6',
+      swatchSecondary: '#22c55e',
+    },
+    {
+      id: 'aegis',
+      name: 'Aegis Control',
+      desc: 'Pro telemetry cockpit',
+      dot: '#06b6d4',
+      swatchBg: '#080c14',
+      swatchCard: '#162033',
+      swatchAccent: '#06b6d4',
+      swatchSecondary: '#10b981',
+    },
+    {
+      id: 'pulse',
+      name: 'Pulse Stream',
+      desc: 'Feed & code first',
+      dot: '#6366f1',
+      swatchBg: '#131316',
+      swatchCard: '#24242b',
+      swatchAccent: '#6366f1',
+      swatchSecondary: '#fb923c',
+    },
+    {
+      id: 'prism',
+      name: 'Prism Bento',
+      desc: 'Frosted glass grid',
+      dot: '#38bdf8',
+      swatchBg: 'linear-gradient(135deg,#0d1017 0%,#151e2f 60%,#1c1630 100%)',
+      swatchCard: 'rgba(255,255,255,0.12)',
+      swatchAccent: '#38bdf8',
+      swatchSecondary: '#8b5cf6',
+    },
+  ];
+
+  const LS_THEME = 'swarm-studio.theme';
+  const LS_SCHEME = 'swarm-studio.scheme';
+  const LS_SWARM = 'swarm-studio.lastSwarm';
+
+  const VALID_THEMES = new Set(THEMES.map((t) => t.id));
+  const VALID_SCHEMES = new Set(['dark', 'light', 'auto']);
+
+  const rawSearch =
+    (typeof window.__ANTIGRAVITY_SIDECAR_SEARCH__ === 'string' &&
+      window.__ANTIGRAVITY_SIDECAR_SEARCH__) ||
+    location.search ||
+    '';
+  const urlParams = new URLSearchParams(rawSearch);
+  const savedTheme = urlParams.get('theme') || safeGet(LS_THEME) || 'obsidian';
+  const savedScheme = urlParams.get('scheme') || safeGet(LS_SCHEME) || 'dark';
+
+  const state = {
+    theme: VALID_THEMES.has(savedTheme) ? savedTheme : 'obsidian',
+    scheme: VALID_SCHEMES.has(savedScheme) ? savedScheme : 'dark',
+    tab: ['overview', 'hierarchy', 'board', 'graph', 'timeline'].includes(urlParams.get('tab'))
+      ? urlParams.get('tab')
+      : 'overview',
+    swarmId: urlParams.get('swarmId') || '',
+    swarms: [],
+    currentSwarmId: null,
+    snap: null,
+    etag: '',
+    loading: true,
+    lastPollAt: 0,
+
+    // Messages & paging (merged older + tail)
+    extraMessages: [],
+    messagesOffset: 0,
+    allMessages: [],
+
+    // Filters & view state
+    showKilled: null,
+    hierarchySearch: '',
+    hierarchyStatus: 'all',
+    collapsedNodes: new Set(),
+
+    boardChannel: '',
+    boardSearch: '',
+    boardFrom: '',
+    boardTo: '',
+    boardKind: '',
+    boardFollow: true,
+    expandedMsgs: new Set(),
+    highlightSeq: 0,
+
+    graphMode: 'mentions',
+    graphHideInactive: false,
+    graphExpandAll: false,
+    graphSelected: '',
+
+    // Unified replay state
+    replayLive: true,
+    replayIndex: 0,
+    replayPlaying: false,
+    replaySpeed: 1,
+
+    composerTarget: '',
+  };
+
+  const listeners = new Set();
+  function subscribe(fn) {
+    listeners.add(fn);
+    return () => listeners.delete(fn);
+  }
+  function emit(reason = 'update') {
+    for (const fn of listeners) fn(reason);
+  }
+
+  // Keep reading host --background (NOT --ss-bg) for Auto polarity mode!
+  function detectHostScheme() {
+    const probe = document.createElement('span');
+    probe.style.cssText = 'position:absolute;visibility:hidden;color:var(--background, #0b0c0f)';
+    document.documentElement.appendChild(probe);
+    const c = getComputedStyle(probe).color;
+    probe.remove();
+    const nums = (c.match(/[\d.]+/g) || []).map(Number);
+    if (nums.length >= 3) {
+      const scale = c.startsWith('color(') ? 1 : 255;
+      const [r, g, b] = nums.slice(0, 3).map((v) => v / scale);
+      const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      return lum < 0.5 ? 'dark' : 'light';
+    }
+    return window.matchMedia?.('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+  }
+
+  function applyTheme(theme = state.theme, scheme = state.scheme) {
+    if (VALID_THEMES.has(theme)) state.theme = theme;
+    if (VALID_SCHEMES.has(scheme)) state.scheme = scheme;
+    safeSet(LS_THEME, state.theme);
+    safeSet(LS_SCHEME, state.scheme);
+
+    const effectiveScheme = state.scheme === 'auto' ? detectHostScheme() : state.scheme;
+    document.documentElement.dataset.style = state.theme;
+    document.documentElement.dataset.scheme = effectiveScheme;
+
+    const dot = document.getElementById('theme-active-dot');
+    const meta = THEMES.find((t) => t.id === state.theme);
+    if (dot && meta) dot.style.background = meta.dot;
+    emit('theme');
+  }
+
+  function getLastSwarmId() {
+    return safeGet(LS_SWARM) || '';
+  }
+  function setLastSwarmId(id) {
+    if (id) safeSet(LS_SWARM, id);
+  }
+
+  async function apiGet(path) {
+    const f = window.sidecar?.fetch ? window.sidecar.fetch.bind(window.sidecar) : fetch;
+    const res = await f(path, { method: 'GET' });
+    if (!res.ok) throw new Error(`${path} -> HTTP ${res.status}`);
+    return res.json();
+  }
+
+  function getCurrentConvId() {
+    return window.sidecar?.conversationId || urlParams.get('conversationId') || '';
+  }
+
+  function rebuildAllMessages() {
+    const snapMsgs = state.snap?.messages || [];
+    if (!state.extraMessages.length) {
+      state.allMessages = snapMsgs;
+      state.messagesOffset = state.snap?.messagesOffset || 0;
+      return;
+    }
+    const seen = new Set();
+    const merged = [];
+    for (const m of [...state.extraMessages, ...snapMsgs]) {
+      if (seen.has(m.seq)) continue;
+      seen.add(m.seq);
+      merged.push(m);
+    }
+    merged.sort((a, b) => a.seq - b.seq);
+    state.allMessages = merged;
+  }
+
+  function getEffectiveShowKilled() {
+    if (state.showKilled !== null) return state.showKilled;
+    return Boolean(state.snap?.archived);
+  }
+
+  function getMemberMap() {
+    const map = new Map();
+    for (const m of state.snap?.members || []) map.set(m.name, m);
+    return map;
+  }
+
+  const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (ch) => ESC_MAP[ch]);
+
+  const timeFmt = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hour12: false });
+  const dayTimeFmt = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
+  const fullFmt = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
+
+  function fmtTime(ts) {
+    if (!Number.isFinite(ts) || ts <= 0) return '';
+    const d = new Date(ts);
+    const now = new Date();
+    const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+    return sameDay ? timeFmt.format(d) : dayTimeFmt.format(d);
+  }
+
+  function fmtClockOnly(ts) {
+    if (!Number.isFinite(ts) || ts <= 0) return '';
+    return timeFmt.format(new Date(ts));
+  }
+
+  function fmtFull(ts) {
+    if (!Number.isFinite(ts) || ts <= 0) return '';
+    return fullFmt.format(new Date(ts));
+  }
+
+  function fmtRel(ts) {
+    if (!Number.isFinite(ts) || ts <= 0) return '';
+    const diff = Math.max(0, Date.now() - ts);
+    const s = Math.floor(diff / 1000);
+    if (s < 45) return 'just now';
+    const m = Math.floor(s / 60);
+    if (m < 60) return `${m}m ago`;
+    const h = Math.floor(m / 60);
+    if (h < 48) return `${h}h ago`;
+    return `${Math.floor(h / 24)}d ago`;
+  }
+
+  function fmtNum(n) {
+    return Number(n || 0).toLocaleString();
+  }
+
+  Object.assign(SS, {
+    THEMES,
+    state,
+    subscribe,
+    emit,
+    applyTheme,
+    getLastSwarmId,
+    setLastSwarmId,
+    apiGet,
+    getCurrentConvId,
+    rebuildAllMessages,
+    getEffectiveShowKilled,
+    getMemberMap,
+    esc,
+    fmtTime,
+    fmtClockOnly,
+    fmtFull,
+    fmtRel,
+    fmtNum,
+  });
+})();

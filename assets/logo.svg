@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="ss-grad" x1="18" y1="18" x2="110" y2="110" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6366F1"/>
+      <stop offset="52%" stop-color="#8B5CF6"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+    <linearGradient id="ss-accent" x1="28" y1="96" x2="100" y2="30" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22C55E"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+  </defs>
+  <!-- Outer subtle hex frame with ~10% empty margin -->
+  <path d="M64 16L104 39V89L64 112L24 89V39L64 16Z"
+        stroke="url(#ss-grad)" stroke-width="5" stroke-linejoin="round" opacity="0.9"/>
+  <!-- Connecting constellation edges -->
+  <path d="M64 38L41 58M64 38L87 58M41 58L87 58M41 58L64 88M87 58L64 88M64 38V88"
+        stroke="url(#ss-grad)" stroke-width="3.2" stroke-linecap="round" opacity="0.72"/>
+  <!-- Outer active nodes -->
+  <circle cx="64" cy="38" r="9" fill="url(#ss-grad)" stroke="#0B0C0F" stroke-opacity="0.35" stroke-width="2"/>
+  <circle cx="41" cy="58" r="8" fill="#8B5CF6" stroke="#0B0C0F" stroke-opacity="0.35" stroke-width="2"/>
+  <circle cx="87" cy="58" r="8" fill="#06B6D4" stroke="#0B0C0F" stroke-opacity="0.35" stroke-width="2"/>
+  <circle cx="64" cy="88" r="8.5" fill="url(#ss-accent)" stroke="#0B0C0F" stroke-opacity="0.35" stroke-width="2"/>
+  <!-- Inner bright cores -->
+  <circle cx="64" cy="38" r="3" fill="#FFFFFF"/>
+  <circle cx="41" cy="58" r="2.6" fill="#FFFFFF"/>
+  <circle cx="87" cy="58" r="2.6" fill="#FFFFFF"/>
+  <circle cx="64" cy="88" r="2.8" fill="#FFFFFF"/>
+</svg>

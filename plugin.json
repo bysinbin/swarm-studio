@@ -1,0 +1,15 @@
+{
+  "name": "swarm-studio",
+  "displayName": "Swarm Studio",
+  "description": "Multi-theme Antigravity Swarm command center with 4 switchable themes (Obsidian Linear, Aegis Control, Pulse Stream, Prism Bento), Multi-Swarm Switcher, Agent Hierarchy Tree, Rich Board, Interactive Graph, Swimlane Timeline, and Direct Messaging.",
+  "version": "1.0.0",
+  "author": "bysinbin",
+  "homepage": "https://github.com/bysinbin/swarm-studio",
+  "repository": "https://github.com/bysinbin/swarm-studio",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open Swarm Studio to inspect active and past agent swarms",
+    "Review the agent hierarchy and mention graph for the current swarm",
+    "Check workstream progress and board activity across swarm workers"
+  ]
+}

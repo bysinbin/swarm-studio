@@ -1,0 +1,6 @@
+{
+  "name": "swarm_studio",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Swarm Studio Antigravity UI sidecar"
+}

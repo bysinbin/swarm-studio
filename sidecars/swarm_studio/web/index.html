@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="en" data-style="obsidian" data-scheme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Swarm Studio</title>
+  <script src="/preload.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap">
+  <link rel="stylesheet" href="/styles/themes.css">
+  <link rel="stylesheet" href="/styles/base.css">
+</head>
+<body>
+  <div class="aurora-layer" aria-hidden="true"></div>
+
+  <div id="app" class="app-shell">
+    <!-- Sticky Header -->
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="topbar-left">
+          <div class="brand-mark" aria-hidden="true" title="Swarm Studio">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
+              <path d="M12 2.5L20 7.2V16.8L12 21.5L4 16.8V7.2L12 2.5Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+              <path d="M12 7.5L7.8 11.4M12 7.5L16.2 11.4M7.8 11.4L16.2 11.4M12 7.5V16.5M7.8 11.4L12 16.5M16.2 11.4L12 16.5" stroke="currentColor" stroke-width="1.2" opacity="0.65"/>
+              <circle cx="12" cy="7.5" r="2" fill="currentColor"/>
+              <circle cx="7.8" cy="11.4" r="1.7" fill="currentColor"/>
+              <circle cx="16.2" cy="11.4" r="1.7" fill="currentColor"/>
+              <circle cx="12" cy="16.5" r="1.9" fill="currentColor"/>
+            </svg>
+          </div>
+
+          <div class="switcher-wrap">
+            <button id="swarm-switcher-btn" type="button" class="swarm-switcher" aria-haspopup="listbox" aria-expanded="false" title="Switch swarm">
+              <span id="swarm-title" class="swarm-title">Loading swarms…</span>
+              <span id="swarm-count-badge" class="pill-count hidden">0</span>
+              <svg class="icon-xs chevron" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>
+            </button>
+            <div id="swarm-switcher-menu" class="popover swarm-menu hidden" role="listbox" aria-label="Select swarm">
+              <div class="popover-head">
+                <span class="popover-title">Swarms</span>
+                <span id="swarm-menu-count" class="muted mono"></span>
+              </div>
+              <div class="menu-search-wrap">
+                <svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.2"/><path d="M10.4 10.4L13.5 13.5"/></svg>
+                <input id="swarm-search" type="search" placeholder="Search swarms…" autocomplete="off">
+              </div>
+              <div id="swarm-menu-list" class="swarm-menu-list"></div>
+            </div>
+          </div>
+
+          <span id="live-pill" class="status-pill live" title="Live polling">
+            <span class="status-dot"></span>
+            <span id="live-label">Live</span>
+          </span>
+        </div>
+
+        <div class="topbar-center" id="topbar-center-tabs"></div>
+
+        <div class="topbar-right">
+          <div id="header-kpis" class="header-kpis" aria-label="Swarm metrics">
+            <span class="kpi-chip active" title="Active workers"><span class="dot"></span><strong id="kpi-active">0</strong><span class="lbl">Active</span></span>
+            <span class="kpi-chip waiting" title="Waiting workers"><span class="dot"></span><strong id="kpi-waiting">0</strong><span class="lbl">Waiting</span></span>
+            <span class="kpi-chip steps" title="Total steps"><strong id="kpi-steps">0</strong><span class="lbl">Steps</span></span>
+            <span class="kpi-chip head mono" title="Latest board sequence"><strong id="kpi-head">#0</strong></span>
+          </div>
+
+          <div id="prism-scheme-toggle" class="prism-scheme-pill hidden" role="group" aria-label="Quick color mode">
+            <button type="button" class="seg-btn" data-scheme-opt="dark" title="Dark mode">
+              <svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M13 10.1A5.5 5.5 0 0 1 5.9 3a5.5 5.5 0 1 0 7.1 7.1Z"/></svg>
+              <span>Dark</span>
+            </button>
+            <button type="button" class="seg-btn" data-scheme-opt="light" title="Light mode">
+              <svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M3.4 12.6l1.1-1.1M11.5 4.5l1.1-1.1"/></svg>
+              <span>Light</span>
+            </button>
+          </div>
+
+          <button id="refresh-btn" type="button" class="icon-btn" title="Refresh now" aria-label="Refresh">
+            <svg class="icon-sm" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.2 8a5.2 5.2 0 1 1-1.5-3.66M13.2 2.8v2.9h-2.9"/></svg>
+          </button>
+
+          <button id="raw-btn" type="button" class="icon-btn" title="Raw JSON inspector" aria-label="Raw files">
+            <svg class="icon-sm" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 4L2 8l3.5 4M10.5 4L14 8l-3.5 4M9 2.5L7 13.5"/></svg>
+          </button>
+
+          <!-- Dedicated Theme Icon Switcher -->
+          <div class="theme-wrap">
+            <button id="theme-btn" type="button" class="icon-btn theme-btn" aria-haspopup="dialog" aria-expanded="false" title="Switch theme (T)" aria-label="Switch theme">
+              <svg class="icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M12 3a9 9 0 1 0 0 18c1.1 0 2-.9 2-2 0-.5-.2-1-.5-1.3-.3-.4-.5-.8-.5-1.3 0-1.1.9-2 2-2h2.3A3.7 3.7 0 0 0 21 10.7C21 6.4 17 3 12 3Z"/>
+                <circle cx="7.5" cy="11" r="1.2" class="fill"/>
+                <circle cx="10.5" cy="7.5" r="1.2" class="fill"/>
+                <circle cx="15" cy="8" r="1.2" class="fill"/>
+              </svg>
+              <span class="theme-dot" id="theme-active-dot"></span>
+            </button>
+
+            <div id="theme-menu" class="popover theme-menu hidden" role="dialog" aria-label="Appearance and Themes">
+              <div class="popover-head">
+                <span class="popover-title">Themes</span>
+                <span class="muted key-hint">T</span>
+              </div>
+              <div id="theme-cards" class="theme-cards"></div>
+              <div class="scheme-row">
+                <span class="scheme-label">Mode</span>
+                <div class="segmented" role="group" aria-label="Color mode">
+                  <button type="button" class="seg-btn" data-scheme-opt="dark" title="Dark">
+                    <svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M13 10.1A5.5 5.5 0 0 1 5.9 3a5.5 5.5 0 1 0 7.1 7.1Z"/></svg>
+                    Dark
+                  </button>
+                  <button type="button" class="seg-btn" data-scheme-opt="light" title="Light">
+                    <svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M3.4 12.6l1.1-1.1M11.5 4.5l1.1-1.1"/></svg>
+                    Light
+                  </button>
+                  <button type="button" class="seg-btn" data-scheme-opt="auto" title="Follow Antigravity host">
+                    Auto
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <!-- Primary Tab Navigation -->
+    <nav class="tabbar" role="tablist" aria-label="Swarm views">
+      <div class="tabbar-inner">
+        <button type="button" role="tab" class="tab-btn active" data-tab="overview" aria-selected="true">
+          <svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/></svg>
+          <span>Overview</span>
+        </button>
+        <button type="button" role="tab" class="tab-btn" data-tab="hierarchy" aria-selected="false">
+          <svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="1.8" width="5" height="3.2" rx="0.8"/><rect x="1.5" y="11" width="4.4" height="3.2" rx="0.8"/><rect x="10.1" y="11" width="4.4" height="3.2" rx="0.8"/><path d="M8 5v3M3.7 11V8h8.6v3"/></svg>
+          <span>Hierarchy</span>
+          <span id="tab-count-hierarchy" class="tab-count">0</span>
+        </button>
+        <button type="button" role="tab" class="tab-btn" data-tab="board" aria-selected="false">
+          <svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 3.5h11a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H6.5L3 14v-2.5H2.5a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1Z"/></svg>
+          <span>Board</span>
+          <span id="tab-count-board" class="tab-count">0</span>
+        </button>
+        <button type="button" role="tab" class="tab-btn" data-tab="graph" aria-selected="false">
+          <svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><circle cx="3.2" cy="8" r="2"/><circle cx="12.5" cy="3.5" r="2"/><circle cx="12.5" cy="12.5" r="2"/><path d="M5 7.1l5.7-2.7M5 8.9l5.7 2.7"/></svg>
+          <span>Graph</span>
+        </button>
+        <button type="button" role="tab" class="tab-btn" data-tab="timeline" aria-selected="false">
+          <svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4h6M5 8h9M3 12h7"/></svg>
+          <span>Timeline</span>
+        </button>
+      </div>
+      <div id="pulse-status-strip" class="pulse-strip hidden" aria-label="Live agents"></div>
+    </nav>
+
+    <!-- Main Views -->
+    <main id="main-content" class="main-content">
+      <div id="loading-state" class="center-state">
+        <div class="spinner"></div>
+        <p>Scanning swarms…</p>
+      </div>
+
+      <div id="empty-state" class="center-state hidden">
+        <div class="empty-card">
+          <h3>No swarm selected</h3>
+          <p class="muted">Open a conversation with an active swarm or pick one below.</p>
+          <div id="empty-swarm-list" class="empty-swarm-list"></div>
+        </div>
+      </div>
+
+      <section id="panel-overview" class="tab-panel active hidden" role="tabpanel"></section>
+      <section id="panel-hierarchy" class="tab-panel hidden" role="tabpanel"></section>
+      <section id="panel-board" class="tab-panel hidden" role="tabpanel"></section>
+      <section id="panel-graph" class="tab-panel hidden" role="tabpanel"></section>
+      <section id="panel-timeline" class="tab-panel hidden" role="tabpanel"></section>
+    </main>
+
+    <!-- Pinned Direct Message Composer -->
+    <footer class="composer" id="composer">
+      <div class="composer-inner">
+        <div class="composer-target-wrap">
+          <label class="sr-only" for="composer-target">Recipient agent</label>
+          <span class="composer-to">To:</span>
+          <select id="composer-target" class="composer-target" aria-label="Recipient agent"></select>
+        </div>
+        <textarea id="composer-input" class="composer-input" rows="1" placeholder="Message @coordinator…" aria-label="Direct message text"></textarea>
+        <button id="composer-send" type="button" class="send-btn" title="Send message (Enter)">
+          <span>Send</span>
+          <svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8l12-5-3.5 10-2.7-3.6L2 8Z"/></svg>
+        </button>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Raw Files Modal -->
+  <div id="raw-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="raw-modal-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="raw-modal-title">Raw Swarm Files</h3>
+        <div class="segmented" id="raw-tabs" role="group" aria-label="File selection">
+          <button type="button" class="seg-btn active" data-raw="members">members.json</button>
+          <button type="button" class="seg-btn" data-raw="plan">plan.json</button>
+          <button type="button" class="seg-btn" data-raw="boardTail">board.jsonl</button>
+          <button type="button" class="seg-btn" data-raw="swarm">swarm.json</button>
+        </div>
+        <div class="modal-actions">
+          <button id="raw-copy" type="button" class="btn-ghost sm">Copy</button>
+          <button id="raw-close" type="button" class="icon-btn" aria-label="Close">
+            <svg class="icon-sm" viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+          </button>
+        </div>
+      </div>
+      <div id="raw-meta" class="raw-meta muted mono"></div>
+      <pre id="raw-code" class="raw-code mono"></pre>
+    </div>
+  </div>
+
+  <!-- Toast Notifications -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script src="/js/state.js"></script>
+  <script src="/js/markdown.js"></script>
+  <script src="/js/hierarchy.js"></script>
+  <script src="/js/board.js"></script>
+  <script src="/js/graph.js"></script>
+  <script src="/js/timeline.js"></script>
+  <script src="/js/app.js"></script>
+</body>
+</html>
