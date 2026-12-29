@@ -143,7 +143,7 @@
     sessionsGroupByProject: safeGet(LS_GROUP_PROJECTS) !== '0',
     projects: [],
     sessionProjectFilter: '',
-    collapsedProjects: new Set(),
+    expandedProjects: new Set(),
     sessions: [],
     sessionsRunningCount: 0,
     sessionsApiUnavailable: false,

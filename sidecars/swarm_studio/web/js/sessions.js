@@ -218,7 +218,11 @@
         return b.latest - a.latest;
       });
       slot.innerHTML = orderedGroups.map((g) => {
-        const collapsed = state.collapsedProjects.has(g.id);
+        const expanded =
+          Boolean(state.sessionSearch.trim()) ||
+          state.sessionStatusFilter === 'working' ||
+          state.expandedProjects.has(g.id);
+        const collapsed = !expanded;
         return (
           `<div class="project-group">` +
           `<div class="project-group-head" data-toggle-project="${esc(g.id)}" title="${esc(g.workspacePath || g.name)}">` +
@@ -630,8 +634,8 @@
         const toggleProjHead = e.target.closest('[data-toggle-project]');
         if (toggleProjHead) {
           const pid = toggleProjHead.dataset.toggleProject;
-          if (state.collapsedProjects.has(pid)) state.collapsedProjects.delete(pid);
-          else state.collapsedProjects.add(pid);
+          if (state.expandedProjects.has(pid)) state.expandedProjects.delete(pid);
+          else state.expandedProjects.add(pid);
           renderSessionListSlot(container);
           return;
         }

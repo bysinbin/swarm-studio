@@ -4,6 +4,26 @@
 
 *, *::before, *::after { box-sizing: border-box; }
 
+:root[data-scheme="dark"] { color-scheme: dark; }
+:root[data-scheme="light"] { color-scheme: light; }
+:root[data-scheme="dark"] select { color-scheme: dark; }
+:root[data-scheme="light"] select { color-scheme: light; }
+select option,
+select optgroup {
+  background-color: var(--ss-bg) !important;
+  color: var(--ss-text) !important;
+}
+:root[data-style="prism"][data-scheme="dark"] select option,
+:root[data-style="prism"][data-scheme="dark"] select optgroup {
+  background-color: #141926 !important;
+  color: #f1f5f9 !important;
+}
+:root[data-style="prism"][data-scheme="light"] select option,
+:root[data-style="prism"][data-scheme="light"] select optgroup {
+  background-color: #ffffff !important;
+  color: #0f172a !important;
+}
+
 html, body {
   margin: 0;
   padding: 0;
@@ -1454,7 +1474,6 @@ button, input, select, textarea {
   max-width: 140px;
   cursor: pointer;
 }
-.composer-target option { background: var(--ss-surface); color: var(--ss-text); }
 .composer-input {
   flex: 1;
   min-width: 0;
@@ -2679,7 +2698,6 @@ button, input, select, textarea {
   outline: 0;
   cursor: pointer;
 }
-.sess-project-select option { background: var(--ss-surface); color: var(--ss-text); }
 
 .project-group {
   display: flex;
@@ -2779,7 +2797,6 @@ button, input, select, textarea {
   border-color: var(--ss-accent);
   box-shadow: 0 0 0 2px var(--ss-accent-soft);
 }
-.nc-field select option { background: var(--ss-surface); color: var(--ss-text); }
 .nc-check {
   display: inline-flex;
   align-items: center;
