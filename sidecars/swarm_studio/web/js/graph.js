@@ -103,6 +103,29 @@
     return edges;
   }
 
+  function filterGraphMembers(snap, hideInactive) {
+    const allMembers = snap?.members || [];
+    if (!hideInactive) return allMembers;
+
+    const directNames = new Set();
+    for (const e of snap?.edges || []) {
+      if (e.direct > 0) {
+        directNames.add(e.from);
+        directNames.add(e.to);
+      }
+    }
+
+    const hasLiveMembers = !snap?.archived && allMembers.some((m) => m.status !== 'killed');
+    if (hasLiveMembers) {
+      return allMembers.filter(
+        (m) =>
+          m.status !== 'killed' &&
+          (m.status === 'working' || m.role === 'coordinator' || m.posts > 0 || directNames.has(m.name))
+      );
+    }
+    return allMembers.filter((m) => m.posts > 0);
+  }
+
   function buildGraphSvg(snap, {
     width = 900,
     height = 420,
@@ -113,15 +136,7 @@
     activeSeq = 0,
     mini = false,
   } = {}) {
-    const allMembers = snap?.members || [];
-    const activeNames = new Set();
-    for (const e of snap?.edges || []) {
-      activeNames.add(e.from);
-      activeNames.add(e.to);
-    }
-    const members = hideInactive
-      ? allMembers.filter((m) => m.status !== 'killed' || activeNames.has(m.name))
-      : allMembers;
+    const members = filterGraphMembers(snap, hideInactive);
     const shown = mini ? members.slice(0, 12) : members;
     const visibleSet = new Set(shown.map((m) => m.name));
 
@@ -210,19 +225,27 @@
     const vb = mini
       ? `0 0 ${width} ${height}`
       : (() => {
-        if (shown.length > 12 && viewBoxState.autoFitSwarm !== `${snap?.swarmId}:${mode}:${hideInactive}`) {
-          let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-          for (const p of positions.values()) {
-            minX = Math.min(minX, p.x - 85);
-            maxX = Math.max(maxX, p.x + 85);
-            minY = Math.min(minY, p.y - 34);
-            maxY = Math.max(maxY, p.y + 34);
+        const fitKey = `${snap?.swarmId}:${mode}:${hideInactive}`;
+        if (viewBoxState.autoFitSwarm !== fitKey) {
+          if (shown.length <= 12) {
+            viewBoxState.x = 0;
+            viewBoxState.y = 0;
+            viewBoxState.w = width;
+            viewBoxState.h = height;
+          } else {
+            let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+            for (const p of positions.values()) {
+              minX = Math.min(minX, p.x - 85);
+              maxX = Math.max(maxX, p.x + 85);
+              minY = Math.min(minY, p.y - 34);
+              maxY = Math.max(maxY, p.y + 34);
+            }
+            viewBoxState.x = minX;
+            viewBoxState.y = minY;
+            viewBoxState.w = Math.max(width, maxX - minX);
+            viewBoxState.h = Math.max(height, maxY - minY);
           }
-          viewBoxState.x = minX;
-          viewBoxState.y = minY;
-          viewBoxState.w = Math.max(width, maxX - minX);
-          viewBoxState.h = Math.max(height, maxY - minY);
-          viewBoxState.autoFitSwarm = `${snap?.swarmId}:${mode}:${hideInactive}`;
+          viewBoxState.autoFitSwarm = fitKey;
         }
         return `${viewBoxState.x} ${viewBoxState.y} ${viewBoxState.w} ${viewBoxState.h}`;
       })();
@@ -350,8 +373,25 @@
       container.innerHTML = '';
       return;
     }
+    const allMembers = state.snap.members || [];
+    const filteredMembers = filterGraphMembers(state.snap, state.graphHideInactive);
+    const activeMembersIfHidden = filterGraphMembers(state.snap, true);
+    const inactiveCount = Math.max(0, allMembers.length - activeMembersIfHidden.length);
+    const visibleSet = new Set(filteredMembers.map((m) => m.name));
+    if (state.graphSelected && !visibleSet.has(state.graphSelected)) {
+      state.graphSelected = '';
+    }
+    let visibleEdgesCount = 0;
+    if (state.graphMode === 'org') {
+      visibleEdgesCount = getOrgEdges(state.snap.hierarchy || [], visibleSet).length;
+    } else {
+      visibleEdgesCount = (state.snap.edges || []).filter(
+        (e) => visibleSet.has(e.from) && visibleSet.has(e.to) && (state.graphExpandAll || e.direct > 0)
+      ).length;
+    }
+
     const selectedMember = state.graphSelected
-      ? (state.snap.members || []).find((m) => m.name === state.graphSelected)
+      ? allMembers.find((m) => m.name === state.graphSelected)
       : null;
     const activePost = !state.replayLive && state.allMessages[state.replayIndex]
       ? state.allMessages[state.replayIndex]
@@ -365,12 +405,12 @@
       `<button type="button" class="seg-btn ${state.graphMode === 'mentions' ? 'active' : ''}" data-gmode="mentions">Mentions</button>` +
       `<button type="button" class="seg-btn ${state.graphMode === 'org' ? 'active' : ''}" data-gmode="org">Org Tree</button>` +
       `</div>` +
-      `<button type="button" class="btn-ghost sm ${state.graphHideInactive ? 'active' : ''}" id="g-hide-inactive">Hide inactive</button>` +
+      `<button type="button" class="btn-ghost sm ${state.graphHideInactive ? 'active' : ''}" id="g-hide-inactive">Hide inactive${inactiveCount > 0 ? ` (${inactiveCount})` : ''}</button>` +
       (state.graphMode === 'mentions'
         ? `<button type="button" class="btn-ghost sm ${state.graphExpandAll ? 'active' : ''}" id="g-expand-all">Expand @all</button>`
         : '') +
       `</div>` +
-      `<span class="muted mono" style="font-size:11px">${(state.snap.edges || []).length} edges · Drag to pan · Scroll to zoom</span>` +
+      `<span class="muted mono" style="font-size:11px">${filteredMembers.length}/${allMembers.length} nodes · ${visibleEdgesCount} edges · Drag to pan · Scroll to zoom</span>` +
       `</div>` +
       `<div class="graph-canvas-wrap" id="graph-canvas-wrap">` +
       buildGraphSvg(state.snap, {
