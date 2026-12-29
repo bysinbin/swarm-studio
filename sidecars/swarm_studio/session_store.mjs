@@ -1,17 +1,17 @@
 /**
- * Swarm Studio normal conversation & live step tracking engine.
+ * Swarm Studio normal conversation, `/btw` side-question & live step tracking engine.
  *
  * Combines live Antigravity `ConversationService` metadata (when available in
  * env) with read-only, realpath-contained disk `transcript.jsonl` parsing so
- * users can track regular conversations, tool calls, thinking blocks, errors,
- * token usage, artifacts, and spawned subagents alongside Swarms.
+ * users can track regular conversations, `/btw` side questions, live swarm
+ * workers, subagents, background task logs, artifacts, tool arguments, thinking
+ * blocks, errors, and token usage — both inside Antigravity and in standalone
+ * Web App mode.
  */
 import { execFile } from 'node:child_process';
-import { closeSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
-
-const execFileAsync = promisify(execFile);
 import {
   brainPath,
   describeToolCall,
@@ -31,6 +31,8 @@ import {
   withinBrain,
 } from './swarm_store.mjs';
 
+const execFileAsync = promisify(execFile);
+
 const LS_LIST_TTL_MS = 2500;
 const LS_GET_TTL_MS = 1500;
 const DISK_SCAN_TTL_MS = 4000;
@@ -39,13 +41,131 @@ const HEAD_READ_BYTES = 12 * 1024;
 const MAX_FULL_READ_BYTES = 12 * 1024 * 1024;
 const LARGE_TAIL_BYTES = 2 * 1024 * 1024;
 const RAW_TAIL_BYTES = 180 * 1024;
+const TASK_LOG_MAX_BYTES = 120 * 1024;
+const ARTIFACT_TEXT_MAX_BYTES = 512 * 1024;
+const ARTIFACT_IMG_MAX_BYTES = 8 * 1024 * 1024;
 const STEP_TEXT_CAP = 4000;
 const STEP_THINKING_CAP = 2500;
 const META_TOOLS = new Set(['update_focus', 'update_steps']);
 const ALLOWED_MODELS = new Set(['', 'flash_lite', 'flash', 'pro']);
+const TASK_LOG_RE = /^task-[A-Za-z0-9_-]+\.log$/;
+const IMG_EXT_MAP = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.svg': 'image/svg+xml',
+};
+
+const USER_REQ_RE = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i;
+const SUBAGENT_ID_RE = /"conversationId"\s*:\s*"([0-9a-f-]{8,})"/i;
+const EXIT_CODE_RE = /Command exited with code (-?\d+)/i;
+const SYS_HEADER_RE = /^The following is a <SYSTEM_MESSAGE>[\s\S]*?<SYSTEM_MESSAGE>\s*/i;
+const MSG_TITLE_RE = /^\[Message\]\s*(?:timestamp=\S+\s*)?sender=(\S+)\s*(?:priority=\S+\s*)?content=([\s\S]*)$/;
+const WS_PATH_RE = /([A-Za-z]:[\\/][^\s"'`<>|]{3,80}|\/(?:Users|home|workspace|projects)\/[^\s"'`<>|]{2,80})/;
 
 const swarmMembersCache = new Map();
+const subagentDirCache = new Map();
 const projectMetaCache = new Map();
+const persistedConvMeta = new Map(); // convId -> { title, projectId }
+let globalSubIdsCache = { at: 0, set: new Set() };
+let btwIndexCache = { at: 0, list: [] }; // cached summaries of /btw threads for parent linking
+let metaCacheHydrated = false;
+let metaSaveTimer = null;
+
+function lruSet(map, key, val, limit) {
+  map.delete(key);
+  map.set(key, val);
+  if (map.size > limit) map.delete(map.keys().next().value);
+}
+
+// ---------------------------------------------------------------------------
+// Persistent non-secret metadata cache (projects + conversation titles)
+// Never stores tokens, credentials, or secrets.
+// ---------------------------------------------------------------------------
+
+function getMetaCachePath() {
+  const dirs = findAppDataDirs();
+  if (!dirs.length) return '';
+  return join(dirs[0], 'sidecar_data', 'swarm-studio', 'meta_cache.json');
+}
+
+function hydrateMetaCache() {
+  if (metaCacheHydrated) return;
+  metaCacheHydrated = true;
+  const p = getMetaCachePath();
+  if (!p || !existsSync(p)) return;
+  try {
+    const raw = JSON.parse(readFileSync(p, 'utf-8'));
+    if (raw?.projects && typeof raw.projects === 'object') {
+      for (const [pid, info] of Object.entries(raw.projects)) {
+        if (info && typeof info.name === 'string') {
+          projectMetaCache.set(pid, {
+            name: info.name,
+            workspacePath: typeof info.workspacePath === 'string' ? info.workspacePath : '',
+          });
+        }
+      }
+    }
+    if (raw?.convs && typeof raw.convs === 'object') {
+      for (const [cid, info] of Object.entries(raw.convs)) {
+        if (info && typeof info === 'object') {
+          persistedConvMeta.set(cid, {
+            title: typeof info.title === 'string' ? info.title : '',
+            projectId: typeof info.projectId === 'string' ? info.projectId : '',
+          });
+        }
+      }
+    }
+  } catch {
+    // Ignore corrupt cache file.
+  }
+}
+
+function scheduleSaveMetaCache() {
+  if (metaSaveTimer) return;
+  metaSaveTimer = setTimeout(() => {
+    metaSaveTimer = null;
+    const p = getMetaCachePath();
+    if (!p) return;
+    try {
+      mkdirSync(dirname(p), { recursive: true });
+      const projects = {};
+      for (const [pid, info] of projectMetaCache.entries()) {
+        if (info && info.name && !info.name.startsWith('Project ')) {
+          projects[pid] = { name: info.name, workspacePath: info.workspacePath || '' };
+        }
+      }
+      const convs = {};
+      let count = 0;
+      for (const [cid, info] of persistedConvMeta.entries()) {
+        if (count++ >= 500) break;
+        if (info && (info.title || info.projectId)) {
+          convs[cid] = { title: info.title || '', projectId: info.projectId || '' };
+        }
+      }
+      writeFileSync(p, JSON.stringify({ projects, convs }, null, 2), 'utf-8');
+    } catch {
+      // Ignore read-only disk errors.
+    }
+  }, 1500);
+}
+
+function rememberConvMeta(convId, { title = '', projectId = '' } = {}) {
+  if (!convId || !isValidId(convId)) return;
+  const prev = persistedConvMeta.get(convId) || { title: '', projectId: '' };
+  const nextTitle = title || prev.title;
+  const nextProj = (projectId && projectId !== 'outside-of-project') ? projectId : prev.projectId;
+  if (nextTitle !== prev.title || nextProj !== prev.projectId) {
+    persistedConvMeta.set(convId, { title: nextTitle, projectId: nextProj });
+    scheduleSaveMetaCache();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Project resolution helpers
+// ---------------------------------------------------------------------------
 
 function decodeWorkspaceUri(uri) {
   if (!uri || typeof uri !== 'string') return '';
@@ -86,19 +206,12 @@ function parseProjectFromMetadata(meta, projectId) {
   };
 }
 
-async function resolveOneProject(projectId, sampleConvId) {
-  if (!projectId || projectId === 'outside-of-project') {
-    return { name: 'General', workspacePath: '' };
-  }
-  if (projectMetaCache.has(projectId)) return projectMetaCache.get(projectId);
-  if (!sampleConvId || !isValidId(sampleConvId)) {
-    const fb = { name: `Project ${projectId.slice(0, 8)}`, workspacePath: '' };
-    projectMetaCache.set(projectId, fb);
-    return fb;
-  }
+async function fetchAgentApiMeta(convId) {
+  if (!convId || !isValidId(convId)) return null;
+  if (!process.env.ANTIGRAVITY_LS_ADDRESS || !process.env.ANTIGRAVITY_CSRF_TOKEN) return null;
   const exe = process.env.ANTIGRAVITY_AGENTAPI_EXE;
   const file = exe || 'agentapi';
-  const args = exe ? ['agentapi', 'get-conversation-metadata', sampleConvId] : ['get-conversation-metadata', sampleConvId];
+  const args = exe ? ['agentapi', 'get-conversation-metadata', convId] : ['get-conversation-metadata', convId];
   try {
     const { stdout } = await execFileAsync(file, args, {
       timeout: 2500,
@@ -106,24 +219,58 @@ async function resolveOneProject(projectId, sampleConvId) {
       windowsHide: true,
     });
     const parsed = JSON.parse(String(stdout || '{}'));
-    const meta =
+    return (
       parsed?.response?.conversationMetadata?.metadata ||
       parsed?.response?.conversation_metadata?.metadata ||
-      null;
-    const info = parseProjectFromMetadata(meta, projectId);
-    projectMetaCache.set(projectId, info);
-    return info;
+      null
+    );
   } catch {
-    const fb = { name: `Project ${projectId.slice(0, 8)}`, workspacePath: '' };
-    projectMetaCache.set(projectId, fb);
-    return fb;
+    return null;
   }
 }
 
+async function resolveOneProject(projectId, sampleConvId) {
+  hydrateMetaCache();
+  if (!projectId || projectId === 'outside-of-project') {
+    return { name: 'General', workspacePath: '' };
+  }
+  const cached = projectMetaCache.get(projectId);
+  if (cached && !cached.name.startsWith('Project ')) return cached;
+  const meta = await fetchAgentApiMeta(sampleConvId);
+  if (meta) {
+    const info = parseProjectFromMetadata(meta, projectId);
+    projectMetaCache.set(projectId, info);
+    scheduleSaveMetaCache();
+    return info;
+  }
+  return cached || { name: `Project ${projectId.slice(0, 8)}`, workspacePath: '' };
+}
+
+async function resolveConvProjectMeta(convId) {
+  hydrateMetaCache();
+  const prev = persistedConvMeta.get(convId);
+  if (prev?.projectId) {
+    return { projectId: prev.projectId, ...getCachedProjectInfo(prev.projectId) };
+  }
+  const meta = await fetchAgentApiMeta(convId);
+  const pid = meta?.projectId || meta?.project_id || '';
+  if (pid && pid !== 'outside-of-project') {
+    const info = parseProjectFromMetadata(meta, pid);
+    projectMetaCache.set(pid, info);
+    rememberConvMeta(convId, { projectId: pid });
+    scheduleSaveMetaCache();
+    return { projectId: pid, ...info };
+  }
+  return { projectId: 'outside-of-project', name: 'General', workspacePath: '' };
+}
+
 async function resolveProjectNames(projectSamples) {
+  hydrateMetaCache();
   const missing = [];
   for (const [pid, convId] of projectSamples.entries()) {
-    if (!pid || pid === 'outside-of-project' || projectMetaCache.has(pid)) continue;
+    if (!pid || pid === 'outside-of-project') continue;
+    const cached = projectMetaCache.get(pid);
+    if (cached && !cached.name.startsWith('Project ')) continue;
     missing.push([pid, convId]);
   }
   if (!missing.length) return;
@@ -135,11 +282,29 @@ async function resolveProjectNames(projectSamples) {
 }
 
 function getCachedProjectInfo(projectId) {
+  hydrateMetaCache();
   if (!projectId || projectId === 'outside-of-project') {
     return { name: 'General', workspacePath: '' };
   }
   return projectMetaCache.get(projectId) || { name: `Project ${projectId.slice(0, 8)}`, workspacePath: '' };
 }
+
+function inferProjectFromPath(inferredPath) {
+  if (!inferredPath) return null;
+  const norm = inferredPath.replace(/\\/g, '/').toLowerCase();
+  for (const [pid, info] of projectMetaCache.entries()) {
+    if (!info?.workspacePath) continue;
+    const ws = info.workspacePath.replace(/\\/g, '/').toLowerCase();
+    if (norm === ws || norm.startsWith(`${ws}/`)) {
+      return { projectId: pid, name: info.name, workspacePath: info.workspacePath };
+    }
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Status & Subagent/Swarm worker registries
+// ---------------------------------------------------------------------------
 
 function resolveSessionStatus({ lsRunState = '', tr = null, now = Date.now() } = {}) {
   if (lsRunState === 'RUN_STATE_RUNNING' || lsRunState === 'RUN_STATE_CANCELLING') {
@@ -149,7 +314,6 @@ function resolveSessionStatus({ lsRunState = '', tr = null, now = Date.now() } =
   if (lsRunState === 'RUN_STATE_IDLE') {
     return hasError ? 'error' : 'waiting';
   }
-  // Disk-only fallback (no authoritative runState from ConversationService)
   if (tr && tr.key !== 'none') {
     if (tr.background === true) return 'working';
     if (!tr.idle && tr.mtime > 0 && now - tr.mtime <= DISK_ACTIVE_MAX_AGE_MS) {
@@ -157,6 +321,55 @@ function resolveSessionStatus({ lsRunState = '', tr = null, now = Date.now() } =
     }
   }
   return hasError ? 'error' : 'waiting';
+}
+
+function readSubagentRegistry(appData, convId) {
+  const dir = brainPath(appData, convId, '.system_generated', 'subagents');
+  if (!dir || !withinBrain(appData, dir)) return [];
+  const dirSt = statOf(dir);
+  const key = `${dirSt.mtime}:${dirSt.ino}`;
+  const hit = subagentDirCache.get(dir);
+  if (hit && hit.key === key) return hit.entries;
+  const entries = [];
+  for (const f of safeReaddir(dir)) {
+    if (!f.endsWith('.json')) continue;
+    const fp = join(dir, f);
+    if (!okBrainFile(appData, fp)) continue;
+    try {
+      const j = JSON.parse(readFileSync(fp, 'utf-8'));
+      const id = String(j?.conversationId || f.slice(0, -5));
+      if (!isValidId(id)) continue;
+      entries.push({
+        id,
+        role: String(j?.subagentDescriptor?.role || j?.subagentDescriptor?.typeName || id.slice(0, 8)),
+        typeName: String(j?.subagentDescriptor?.typeName || ''),
+        state: String(j?.state || ''),
+        spawnStep: Number.isFinite(j?.spawnStepIndex) ? j.spawnStepIndex : 0,
+      });
+    } catch {
+      // Ignore malformed subagent descriptor.
+    }
+  }
+  lruSet(subagentDirCache, dir, { key, entries }, 128);
+  return entries;
+}
+
+function getAllSubagentConvIds() {
+  const now = Date.now();
+  if (now - globalSubIdsCache.at < DISK_SCAN_TTL_MS && globalSubIdsCache.at > 0) {
+    return globalSubIdsCache.set;
+  }
+  const set = new Set();
+  for (const appData of findAppDataDirs()) {
+    const brainRoot = join(appData, 'brain');
+    for (const entry of safeReaddir(brainRoot)) {
+      if (!isValidId(entry)) continue;
+      const subs = readSubagentRegistry(appData, entry);
+      for (const s of subs) set.add(s.id);
+    }
+  }
+  globalSubIdsCache = { at: now, set };
+  return set;
 }
 
 function readLiveSwarmWorkers(appData, convId, now = Date.now()) {
@@ -209,16 +422,6 @@ function readLiveSwarmWorkers(appData, convId, now = Date.now()) {
     return b.updatedAt - a.updatedAt;
   });
   return workers;
-}
-
-const USER_REQ_RE = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i;
-const SUBAGENT_ID_RE = /"conversationId"\s*:\s*"([0-9a-f-]{8,})"/i;
-const EXIT_CODE_RE = /Command exited with code (-?\d+)/i;
-
-function lruSet(map, key, val, limit) {
-  map.delete(key);
-  map.set(key, val);
-  if (map.size > limit) map.delete(map.keys().next().value);
 }
 
 // ---------------------------------------------------------------------------
@@ -322,7 +525,6 @@ function stripUserRequestWrapper(raw) {
   const text = String(raw || '');
   const m = USER_REQ_RE.exec(text);
   if (m && m[1]) return m[1].trim();
-  // Strip trailing <ADDITIONAL_METADATA> blocks if present without wrapper
   const metaIdx = text.indexOf('<ADDITIONAL_METADATA>');
   const cleaned = metaIdx >= 0 ? text.slice(0, metaIdx) : text;
   return cleaned.trim();
@@ -331,7 +533,7 @@ function stripUserRequestWrapper(raw) {
 function readSessionHead(appData, convId, st) {
   const trPath = transcriptPath(appData, convId);
   if (!okBrainFile(appData, trPath) || st.size <= 0) {
-    return { title: '', firstModel: '', createdAt: 0, hasUserInput: false };
+    return { title: '', firstModel: '', createdAt: 0, hasUserInput: false, firstStepIndex: 0, inferredPath: '' };
   }
   const key = `${st.mtime}:${st.size}:${st.ino}`;
   const hit = sessionHeadCache.get(trPath);
@@ -347,13 +549,15 @@ function readSessionHead(appData, convId, st) {
     const bytesRead = readSync(fd, buf, 0, len, 0);
     raw = buf.subarray(0, bytesRead).toString('utf-8');
   } catch {
-    return { title: '', firstModel: '', createdAt: 0, hasUserInput: false };
+    return { title: '', firstModel: '', createdAt: 0, hasUserInput: false, firstStepIndex: 0, inferredPath: '' };
   } finally {
     closeSync(fd);
   }
   let title = '';
   let firstModel = '';
   let createdAt = 0;
+  let firstStepIndex = -1;
+  let inferredPath = '';
   const lines = raw.split(/\r?\n/);
   for (const line of lines) {
     if (!line.trim()) continue;
@@ -362,6 +566,9 @@ function readSessionHead(appData, convId, st) {
       step = JSON.parse(line);
     } catch {
       continue;
+    }
+    if (firstStepIndex < 0 && Number.isFinite(step.step_index)) {
+      firstStepIndex = Math.max(0, Math.floor(step.step_index));
     }
     if (!createdAt && step.created_at) {
       createdAt = Date.parse(step.created_at) || 0;
@@ -372,36 +579,51 @@ function readSessionHead(appData, convId, st) {
     if (!firstModel && typeof step.model === 'string' && step.model) {
       firstModel = step.model;
     }
-    if (title && firstModel && createdAt) break;
+    if (!inferredPath) {
+      const pm = WS_PATH_RE.exec(line);
+      if (pm) inferredPath = pm[1];
+    }
+    if (title && firstModel && createdAt && firstStepIndex >= 0 && inferredPath) break;
   }
-  const entry = { key, title, firstModel, createdAt, hasUserInput: Boolean(title) };
+  const entry = {
+    key,
+    title,
+    firstModel,
+    createdAt,
+    hasUserInput: Boolean(title),
+    firstStepIndex: firstStepIndex >= 0 ? firstStepIndex : 0,
+    inferredPath,
+  };
   lruSet(sessionHeadCache, trPath, entry, 512);
   return entry;
 }
 
 // ---------------------------------------------------------------------------
-// Listing sessions (merged ConversationService + disk transcripts)
+// Listing sessions (Conversations + Swarms + `/btw` Side Questions)
 // ---------------------------------------------------------------------------
 
 export async function listSessions({
   currentConvId = '',
   includeSwarms = true,
+  includeBtw = true,
   includeSubagents = false,
-  limit = 80,
+  limit = 100,
 } = {}) {
-  const safeLimit = Math.max(10, Math.min(200, Number(limit) || 80));
+  hydrateMetaCache();
+  const safeLimit = Math.max(10, Math.min(250, Number(limit) || 100));
   const [lsRes, diskList] = await Promise.all([
     fetchLsConversations(),
     Promise.resolve(scanTranscriptDirs()),
   ]);
   const { swarmIds, workerConvIds } = getSwarmRegistrySets();
+  const globalSubIds = getAllSubagentConvIds();
   const diskMap = new Map(diskList.map((d) => [d.id, d]));
 
   const candidateIds = new Set();
   for (const id of lsRes.map.keys()) candidateIds.add(id);
   if (currentConvId && isValidId(currentConvId)) candidateIds.add(currentConvId);
   for (const d of diskList) {
-    if (candidateIds.size >= safeLimit * 2) break;
+    if (candidateIds.size >= safeLimit * 3) break;
     candidateIds.add(d.id);
   }
 
@@ -413,20 +635,28 @@ export async function listSessions({
 
     const isSwarm = swarmIds.has(id);
     const isSwarmWorker = !isSwarm && workerConvIds.has(id);
-    const parentId = lsMeta?.metadata?.parentConversationId || '';
-    const isSubagent = Boolean(parentId) || isSwarmWorker;
+    const isKnownSub = globalSubIds.has(id) || Boolean(lsMeta?.metadata?.parentConversationId) || isSwarmWorker;
+    const head = disk
+      ? readSessionHead(disk.appData, id, disk)
+      : { title: '', firstModel: '', createdAt: 0, hasUserInput: false, firstStepIndex: 0, inferredPath: '' };
+    const isBtw = !lsMeta && !isSwarm && !isKnownSub && head.hasUserInput && head.firstStepIndex > 0;
 
     if (!includeSwarms && (isSwarm || isSwarmWorker)) continue;
-    if (!includeSubagents && isSubagent && id !== currentConvId) continue;
-    // When ConversationService is connected, exclude unindexed disk-only transcripts
-    // (child subagents / deleted / archived chats) from the top-level list.
-    if (lsRes.connected && !includeSubagents && !lsMeta && id !== currentConvId && !(includeSwarms && isSwarm)) {
+    if (!includeBtw && isBtw && id !== currentConvId) continue;
+    if (!includeSubagents && isKnownSub && id !== currentConvId) continue;
+
+    // When LS is connected, exclude unindexed disk-only folders EXCEPT `/btw` side questions and swarms.
+    if (lsRes.connected && !includeSubagents && !lsMeta && !isBtw && id !== currentConvId && !(includeSwarms && isSwarm)) {
+      continue;
+    }
+    // Disk-only fallback: exclude child subagents with no USER_INPUT entry
+    if (!lsRes.connected && !includeSubagents && !head.hasUserInput && !isSwarm && id !== currentConvId) {
       continue;
     }
 
     const lsUpd = lsMeta?.state?.updateTime ? Date.parse(lsMeta.state.updateTime) || 0 : 0;
     const updatedAt = Math.max(lsUpd, disk?.mtime || 0);
-    prelim.push({ id, lsMeta, disk, isSwarm, isSwarmWorker, isSubagent, parentId, updatedAt });
+    prelim.push({ id, lsMeta, disk, head, isSwarm, isSwarmWorker, isSubagent: isKnownSub, isBtw, parentId: lsMeta?.metadata?.parentConversationId || '', updatedAt });
   }
 
   prelim.sort((a, b) => {
@@ -438,22 +668,16 @@ export async function listSessions({
 
   const now = Date.now();
   const projectSamples = new Map();
+  const btwToResolve = [];
   const sessions = [];
   let running = 0;
   let idle = 0;
   let error = 0;
+  let btwCount = 0;
 
   for (const item of prelim) {
     if (sessions.length >= safeLimit) break;
-    const { id, lsMeta, disk, isSwarm, isSwarmWorker, isSubagent, parentId, updatedAt } = item;
-    const head = disk
-      ? readSessionHead(disk.appData, id, disk)
-      : { title: '', firstModel: '', createdAt: 0, hasUserInput: false };
-
-    // Disk-only fallback: filter out child subagents that have no USER_INPUT entry
-    if (!lsRes.connected && !includeSubagents && !head.hasUserInput && id !== currentConvId) {
-      continue;
-    }
+    const { id, lsMeta, disk, head, isSwarm, isSwarmWorker, isSubagent, isBtw, parentId, updatedAt } = item;
 
     const tr = disk ? summarizeTranscript(disk.appData, id, false) : null;
     const lsRunState = lsMeta?.state?.runState || '';
@@ -482,31 +706,46 @@ export async function listSessions({
     if (status === 'working') running++;
     else if (status === 'error') error++;
     else idle++;
+    if (isBtw) btwCount++;
 
-    const projectId = lsMeta?.metadata?.projectId || 'outside-of-project';
+    const persisted = persistedConvMeta.get(id);
+    let projectId = lsMeta?.metadata?.projectId || persisted?.projectId || 'outside-of-project';
     if (projectId !== 'outside-of-project' && !projectSamples.has(projectId)) {
       projectSamples.set(projectId, id);
+    }
+    if (isBtw && projectId === 'outside-of-project' && btwToResolve.length < 12) {
+      btwToResolve.push({ id, inferredPath: head.inferredPath });
     }
 
     const title =
       lsMeta?.annotations?.title ||
+      persisted?.title ||
       oneLine(lsMeta?.state?.summary || '', 84) ||
       head.title ||
       `Conversation ${id.slice(0, 8)}`;
 
+    if (lsMeta?.annotations?.title || lsMeta?.metadata?.projectId) {
+      rememberConvMeta(id, { title: lsMeta?.annotations?.title || '', projectId: lsMeta?.metadata?.projectId || '' });
+    }
+
     const summary = oneLine(lsMeta?.state?.summary || head.title || '', 120);
     const modelLabel = humanizeModel(head.firstModel || '');
+    const forkStepIndex = isBtw ? head.firstStepIndex : 0;
+    const ownSteps = isBtw && tr?.steps > forkStepIndex ? (tr.steps - forkStepIndex) : (tr?.steps || 0);
 
     sessions.push({
       id,
       projectId,
       projectName: '',
       workspacePath: '',
+      inferredPath: head.inferredPath || '',
       title,
       summary: summary !== title ? summary : '',
       status,
       runState: lsRunState,
-      steps: tr?.steps || 0,
+      steps: ownSteps,
+      totalTrajectorySteps: tr?.steps || 0,
+      forkStepIndex,
       activity,
       activityKind,
       activeWorkersCount,
@@ -519,6 +758,7 @@ export async function listSessions({
       isSwarm,
       isSwarmWorker,
       isSubagent,
+      isBtw,
       parentId,
       createdAt: lsMeta?.metadata?.createTime ? Date.parse(lsMeta.metadata.createTime) || head.createdAt : head.createdAt,
       updatedAt: effUpdatedAt,
@@ -528,11 +768,54 @@ export async function listSessions({
 
   await resolveProjectNames(projectSamples);
 
+  // Resolve real projectId for recent `/btw` side questions (bounded concurrency)
+  if (btwToResolve.length > 0 && process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN) {
+    const resolvedMap = new Map();
+    const concurrency = 4;
+    for (let i = 0; i < btwToResolve.length; i += concurrency) {
+      const batch = btwToResolve.slice(i, i + concurrency);
+      const out = await Promise.all(batch.map(async (b) => [b.id, await resolveConvProjectMeta(b.id)]));
+      for (const [bid, info] of out) resolvedMap.set(bid, info);
+    }
+    for (const s of sessions) {
+      const hit = resolvedMap.get(s.id);
+      if (hit && hit.projectId && hit.projectId !== 'outside-of-project') {
+        s.projectId = hit.projectId;
+        s.projectName = hit.name;
+        s.workspacePath = hit.workspacePath;
+      }
+    }
+  }
+
   const projectMap = new Map();
+  const btwIndexList = [];
   for (const s of sessions) {
+    if (s.projectId === 'outside-of-project' && s.inferredPath) {
+      const guessed = inferProjectFromPath(s.inferredPath);
+      if (guessed) {
+        s.projectId = guessed.projectId;
+        s.projectName = guessed.name;
+        s.workspacePath = guessed.workspacePath;
+      }
+    }
     const info = getCachedProjectInfo(s.projectId);
     s.projectName = info.name;
     s.workspacePath = info.workspacePath;
+    delete s.inferredPath;
+
+    if (s.isBtw) {
+      btwIndexList.push({
+        id: s.id,
+        projectId: s.projectId,
+        title: s.title,
+        status: s.status,
+        steps: s.steps,
+        forkStepIndex: s.forkStepIndex,
+        activity: s.activity,
+        updatedAt: s.updatedAt,
+      });
+    }
+
     let p = projectMap.get(s.projectId);
     if (!p) {
       p = {
@@ -541,13 +824,19 @@ export async function listSessions({
         workspacePath: info.workspacePath,
         count: 0,
         runningCount: 0,
+        btwCount: 0,
         latestUpdatedAt: 0,
       };
       projectMap.set(s.projectId, p);
     }
     p.count++;
     if (s.status === 'working') p.runningCount++;
+    if (s.isBtw) p.btwCount++;
     if (s.updatedAt > p.latestUpdatedAt) p.latestUpdatedAt = s.updatedAt;
+  }
+
+  if (btwIndexList.length) {
+    btwIndexCache = { at: now, list: btwIndexList };
   }
 
   const projects = [...projectMap.values()].sort((a, b) => {
@@ -572,20 +861,57 @@ export async function listSessions({
   return {
     currentConvId,
     lsConnected: lsRes.connected,
-    counts: { running, idle, error, total: sessions.length },
+    counts: { running, idle, error, btw: btwCount, total: sessions.length },
     projects,
     sessions,
   };
 }
 
 // ---------------------------------------------------------------------------
-// Detailed transcript step parser
+// Detailed transcript step parser, tasks, artifacts & BTW linking
 // ---------------------------------------------------------------------------
 
 function clipText(raw, cap) {
   const s = String(raw ?? '');
   if (s.length <= cap) return s;
   return `${s.slice(0, cap)}\n… [truncated ${s.length - cap} chars]`;
+}
+
+function summarizeToolArgs(args) {
+  if (!args || typeof args !== 'object') return '';
+  const pairs = [];
+  for (const [k, v] of Object.entries(args)) {
+    if (v === undefined || v === null || v === '') continue;
+    const valStr = typeof v === 'string' ? unquote(v) : JSON.stringify(v);
+    pairs.push(`${k}: ${valStr.length > 160 ? `${valStr.slice(0, 160)}…` : valStr}`);
+    if (pairs.join('\n').length > 380) break;
+  }
+  return pairs.join('\n').slice(0, 420);
+}
+
+function parseSystemMessage(rawContent) {
+  const raw = String(rawContent || '').trim();
+  const stripped = raw.replace(SYS_HEADER_RE, '').trim();
+  const body = stripped.replace(/<\/SYSTEM_MESSAGE>\s*$/i, '').trim();
+  const m = MSG_TITLE_RE.exec(body);
+  if (m) {
+    const sender = m[1];
+    const msgContent = m[2].trim();
+    if (/task-/i.test(sender)) {
+      return { systemKind: 'task', systemLabel: `Task · ${sender.split('/').pop()}`, text: msgContent };
+    }
+    if (isValidId(sender)) {
+      return { systemKind: 'subagent', systemLabel: `Subagent · ${sender.slice(0, 8)}`, text: msgContent };
+    }
+    return { systemKind: 'system', systemLabel: `System · ${sender}`, text: msgContent };
+  }
+  if (/^\[BROWSER_HOST_FACTS/i.test(body)) {
+    return { systemKind: 'browser', systemLabel: 'Browser Facts', text: body };
+  }
+  if (/^\[plan review/i.test(body) || /^Plan mode is/i.test(body)) {
+    return { systemKind: 'plan', systemLabel: 'Plan Review', text: body };
+  }
+  return { systemKind: 'system', systemLabel: 'System', text: body || raw };
 }
 
 function listSessionArtifacts(appData, convId) {
@@ -606,6 +932,44 @@ function listSessionArtifacts(appData, convId) {
   }
   out.sort((a, b) => b.mtime - a.mtime);
   return out.slice(0, 20);
+}
+
+function listSessionTasks(appData, convId) {
+  const dir = brainPath(appData, convId, '.system_generated', 'tasks');
+  if (!dir || !withinBrain(appData, dir)) return [];
+  const out = [];
+  for (const name of safeReaddir(dir)) {
+    if (!TASK_LOG_RE.test(name)) continue;
+    const full = join(dir, name);
+    try {
+      const s = statSync(full);
+      if (!s.isFile()) continue;
+      out.push({ name, size: s.size, mtime: Math.floor(s.mtimeMs) });
+    } catch {
+      // Ignore unreadable logs.
+    }
+  }
+  out.sort((a, b) => b.mtime - a.mtime);
+  return out.slice(0, 15);
+}
+
+function findMatchingBtwThreads(convId, projectId, totalSteps) {
+  if (!projectId || projectId === 'outside-of-project') return [];
+  const out = [];
+  for (const b of btwIndexCache.list || []) {
+    if (b.id === convId) continue;
+    if (b.projectId !== projectId) continue;
+    if (b.forkStepIndex > 0 && b.forkStepIndex <= totalSteps + 250) {
+      out.push(b);
+    }
+  }
+  out.sort((a, b) => {
+    const ar = a.status === 'working' ? 0 : 1;
+    const br = b.status === 'working' ? 0 : 1;
+    if (ar !== br) return ar - br;
+    return b.updatedAt - a.updatedAt;
+  });
+  return out.slice(0, 15);
 }
 
 function parseSessionTranscript(appData, convId, st) {
@@ -659,6 +1023,7 @@ function parseSessionTranscript(appData, convId, st) {
   let startedAt = 0;
   let updatedAt = st.mtime || 0;
   let maxStepIndex = 0;
+  let firstStepIndex = -1;
   let prevTs = 0;
   let fallbackTitle = '';
 
@@ -675,6 +1040,7 @@ function parseSessionTranscript(appData, convId, st) {
     if (isUiOnlySystemMessage(step)) continue;
 
     const stepIndex = Number.isFinite(step.step_index) ? Math.floor(step.step_index) : i;
+    if (firstStepIndex < 0) firstStepIndex = stepIndex;
     if (stepIndex > maxStepIndex) maxStepIndex = stepIndex;
     const ts = step.created_at ? Date.parse(step.created_at) || 0 : 0;
     if (ts > 0) {
@@ -746,6 +1112,7 @@ function parseSessionTranscript(appData, convId, st) {
           name,
           summary: summary && summary !== name ? summary : '',
           role: name === 'invoke_subagent' ? unquote(args.Role) : '',
+          argsPreview: summarizeToolArgs(args),
         });
       }
 
@@ -877,10 +1244,13 @@ function parseSessionTranscript(appData, convId, st) {
     } else {
       const content = typeof step.content === 'string' ? step.content.trim() : '';
       if (!content && !error) continue;
+      const sys = parseSystemMessage(content);
       steps.push({
         index: stepIndex,
         type,
         category: 'system',
+        systemKind: sys.systemKind,
+        toolSummary: sys.systemLabel,
         status,
         ts,
         durationMs,
@@ -888,9 +1258,8 @@ function parseSessionTranscript(appData, convId, st) {
         tokens: null,
         thinking: '',
         thinkingTitle: '',
-        text: clipText(content, 2000),
+        text: clipText(sys.text, 2400),
         toolName: '',
-        toolSummary: '',
         exitCode: null,
         toolCalls: [],
         subagentId: '',
@@ -902,13 +1271,14 @@ function parseSessionTranscript(appData, convId, st) {
 
   const toolBreakdown = [...toolFreq.entries()]
     .sort((a, b) => b[1] - a[1])
-    .slice(0, 8)
+    .slice(0, 10)
     .map(([name, count]) => ({ name, count }));
 
   const entry = {
     key,
     fallbackTitle,
     truncatedHead,
+    firstStepIndex: firstStepIndex >= 0 ? firstStepIndex : 0,
     steps,
     subagentMeta: [...subagentMap.values()],
     stats: {
@@ -942,6 +1312,7 @@ export async function getSessionSnapshot(convId, {
   etag = '',
   currentConvId = '',
 } = {}) {
+  hydrateMetaCache();
   const safeId = String(convId || '').trim();
   if (!safeId || !isValidId(safeId)) return null;
 
@@ -964,7 +1335,9 @@ export async function getSessionSnapshot(convId, {
 
   const parsed = parseSessionTranscript(appData, safeId, st);
   const tr = summarizeTranscript(appData, safeId, false);
-  const { swarmIds } = getSwarmRegistrySets();
+  const { swarmIds, workerConvIds } = getSwarmRegistrySets();
+  const globalSubIds = getAllSubagentConvIds();
+  const isBtw = !lsConv && !swarmIds.has(safeId) && !workerConvIds.has(safeId) && !globalSubIds.has(safeId) && parsed.firstStepIndex > 0;
 
   const totalVisible = parsed.steps.length;
   const end = safeBefore > 0 ? Math.min(totalVisible, safeBefore) : totalVisible;
@@ -984,15 +1357,30 @@ export async function getSessionSnapshot(convId, {
     };
   });
 
-  // Merge live swarm workers (first, active-sorted) with historical invoke_subagent items
+  const regSubs = readSubagentRegistry(appData, safeId).map((sub) => {
+    const subTr = summarizeTranscript(appData, sub.id, false);
+    const stName = resolveSessionStatus({ tr: subTr, now });
+    return {
+      id: sub.id,
+      role: sub.role,
+      typeName: sub.typeName,
+      kind: 'subagent',
+      status: stName,
+      steps: subTr.steps || 0,
+      activity: subTr.activity || '',
+      updatedAt: subTr.mtime || 0,
+    };
+  });
+
+  // Merge live swarm workers + registry subagents + parsed invoke_subagent items
   const seenSub = new Set();
-  const subagents = [];
-  for (const w of [...liveWorkers, ...histSubs]) {
+  const subagentsAll = [];
+  for (const w of [...liveWorkers, ...histSubs, ...regSubs]) {
     if (!w?.id || seenSub.has(w.id)) continue;
     seenSub.add(w.id);
-    subagents.push(w);
+    subagentsAll.push(w);
   }
-  subagents.sort((a, b) => {
+  subagentsAll.sort((a, b) => {
     const ar = a.status === 'working' ? 0 : a.status === 'error' ? 1 : 2;
     const br = b.status === 'working' ? 0 : b.status === 'error' ? 1 : 2;
     if (ar !== br) return ar - br;
@@ -1001,6 +1389,7 @@ export async function getSessionSnapshot(convId, {
     if (ak !== bk) return ak - bk;
     return b.updatedAt - a.updatedAt;
   });
+  const subagents = subagentsAll.slice(0, 30);
 
   let status = resolveSessionStatus({ lsRunState, tr, now });
   let activity = tr.activity || '';
@@ -1016,17 +1405,23 @@ export async function getSessionSnapshot(convId, {
     }
   }
 
-  const projectId = lsConv?.metadata?.projectId || 'outside-of-project';
-  if (projectId !== 'outside-of-project' && !projectMetaCache.has(projectId)) {
+  let projectId = lsConv?.metadata?.projectId || persistedConvMeta.get(safeId)?.projectId || 'outside-of-project';
+  if (isBtw && projectId === 'outside-of-project') {
+    const resolved = await resolveConvProjectMeta(safeId);
+    projectId = resolved.projectId;
+  } else if (projectId !== 'outside-of-project' && !projectMetaCache.has(projectId)) {
     await resolveOneProject(projectId, safeId);
   }
   const projectInfo = getCachedProjectInfo(projectId);
 
   const title =
     lsConv?.annotations?.title ||
+    persistedConvMeta.get(safeId)?.title ||
     oneLine(lsConv?.state?.summary || '', 84) ||
     parsed.fallbackTitle ||
     `Conversation ${safeId.slice(0, 8)}`;
+
+  const btwThreads = isBtw ? [] : findMatchingBtwThreads(safeId, projectId, parsed.stats.totalSteps);
 
   return {
     sessionId: safeId,
@@ -1037,6 +1432,8 @@ export async function getSessionSnapshot(convId, {
     summary: oneLine(lsConv?.state?.summary || '', 160),
     isCurrent: safeId === currentConvId,
     isSwarm: swarmIds.has(safeId),
+    isBtw,
+    forkStepIndex: isBtw ? parsed.firstStepIndex : 0,
     parentConversationId: lsConv?.metadata?.parentConversationId || '',
     pinned: Boolean(lsConv?.annotations?.pinned),
     starred: Boolean(lsConv?.annotations?.starred),
@@ -1048,6 +1445,9 @@ export async function getSessionSnapshot(convId, {
     activeWorkerName,
     stats: parsed.stats,
     subagents,
+    subagentsTotal: subagentsAll.length,
+    btwThreads,
+    tasks: listSessionTasks(appData, safeId),
     artifacts: listSessionArtifacts(appData, safeId),
     truncatedHead: parsed.truncatedHead,
     offset: start,
@@ -1061,6 +1461,83 @@ export async function getSessionSnapshot(convId, {
       activeSub?.updatedAt || 0
     ),
   };
+}
+
+// ---------------------------------------------------------------------------
+// Artifact preview, Background task log viewer, Raw transcript & Agent actions
+// ---------------------------------------------------------------------------
+
+export function readSessionArtifact(convId, fileName) {
+  const safeId = String(convId || '').trim();
+  const safeName = String(fileName || '').trim();
+  if (!safeId || !isValidId(safeId) || !safeName) return null;
+  if (safeName.includes('/') || safeName.includes('\\') || safeName.includes('..') || safeName.startsWith('.')) {
+    return { error: 'Invalid artifact filename', status: 400 };
+  }
+  const loc = locateConversationAppData(safeId);
+  if (!loc) return null;
+  const target = brainPath(loc.appData, safeId, safeName);
+  if (!target || !okBrainFile(loc.appData, target)) return null;
+
+  let st;
+  try {
+    st = statSync(target);
+    if (!st.isFile()) return null;
+  } catch {
+    return null;
+  }
+  const dot = safeName.lastIndexOf('.');
+  const ext = dot >= 0 ? safeName.slice(dot).toLowerCase() : '';
+  if (IMG_EXT_MAP[ext]) {
+    if (st.size > ARTIFACT_IMG_MAX_BYTES) return { error: 'Image too large', status: 413 };
+    return { kind: 'image', name: safeName, contentType: IMG_EXT_MAP[ext], size: st.size, buffer: readFileSync(target) };
+  }
+  if (st.size > ARTIFACT_TEXT_MAX_BYTES) {
+    const fd = openSync(target, 'r');
+    try {
+      const buf = Buffer.allocUnsafe(ARTIFACT_TEXT_MAX_BYTES);
+      const n = readSync(fd, buf, 0, ARTIFACT_TEXT_MAX_BYTES, 0);
+      return { kind: 'text', name: safeName, ext, size: st.size, truncated: true, text: buf.subarray(0, n).toString('utf-8') };
+    } finally {
+      closeSync(fd);
+    }
+  }
+  return { kind: 'text', name: safeName, ext, size: st.size, truncated: false, text: readFileSync(target, 'utf-8') };
+}
+
+export function readSessionTaskLog(convId, fileName) {
+  const safeId = String(convId || '').trim();
+  const safeName = String(fileName || '').trim();
+  if (!safeId || !isValidId(safeId) || !TASK_LOG_RE.test(safeName)) {
+    return { error: 'Invalid task log name', status: 400 };
+  }
+  const loc = locateConversationAppData(safeId);
+  if (!loc) return null;
+  const target = brainPath(loc.appData, safeId, '.system_generated', 'tasks', safeName);
+  if (!target || !okBrainFile(loc.appData, target)) return null;
+  const st = statOf(target);
+  if (st.size < 0) return null;
+  const totalBytes = Math.max(0, st.size);
+  let text = '';
+  let truncated = false;
+  if (st.size > 0) {
+    const len = Math.min(st.size, TASK_LOG_MAX_BYTES);
+    const start = Math.max(0, st.size - len);
+    truncated = start > 0;
+    const fd = openSync(target, 'r');
+    try {
+      const buf = Buffer.allocUnsafe(len);
+      const n = readSync(fd, buf, 0, len, start);
+      text = buf.subarray(0, n).toString('utf-8');
+      if (truncated) {
+        const nl = text.indexOf('\n');
+        if (nl >= 0) text = text.slice(nl + 1);
+      }
+    } finally {
+      closeSync(fd);
+    }
+  }
+  return { name: safeName, totalBytes, truncated, text };
 }
 
 export function getSessionRaw(convId) {
@@ -1125,4 +1602,27 @@ export async function createSession({
   diskScanCache.at = 0;
   const conversation = res.conversation || res;
   return { ok: true, status: 200, conversation };
+}
+
+export async function sendSessionMessage({ conversationId = '', message = '' } = {}) {
+  const safeId = String(conversationId || '').trim();
+  const cleanMsg = String(message || '').trim().slice(0, 12000);
+  if (!safeId || !isValidId(safeId)) {
+    return { ok: false, status: 400, error: 'Invalid conversationId.' };
+  }
+  if (!cleanMsg) {
+    return { ok: false, status: 400, error: 'Message cannot be empty.' };
+  }
+  if (!process.env.ANTIGRAVITY_LS_ADDRESS || !process.env.ANTIGRAVITY_CSRF_TOKEN) {
+    return { ok: false, status: 503, error: 'Live Antigravity connection not available in this Web session.' };
+  }
+  const exe = process.env.ANTIGRAVITY_AGENTAPI_EXE;
+  const file = exe || 'agentapi';
+  const args = exe ? ['agentapi', 'send-message', safeId, cleanMsg] : ['send-message', safeId, cleanMsg];
+  try {
+    await execFileAsync(file, args, { timeout: 8000, windowsHide: true });
+    return { ok: true, status: 200 };
+  } catch (err) {
+    return { ok: false, status: 502, error: err?.message || 'Failed to send message.' };
+  }
 }

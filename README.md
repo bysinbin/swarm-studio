@@ -18,44 +18,50 @@ A zero-dependency, multi-theme Antigravity UI sidecar plugin (`SIDECAR_UI_ENTRYP
 Every theme supports **Dark**, **Light**, and **Auto (Host)** color polarity, persisted in `localStorage` (with sandboxed-iframe memory fallback).
 
 ## Features
-- **Multi-Swarm Switcher**: Discover and switch between all active and historical local swarms on disk.
-- **Agent Hierarchy Tree (`added_by`)**: Recursive Coordinator → Worker → Helper tree, model/step/unread badges, shimmering live tool activity, and 1-click chat open.
-- **Rich Message Board**: XSS-safe Markdown + lightweight syntax-highlighted code blocks with copy button, channel pills, search & filter drawer, clickable `@mention` chips, clickable `#seq` jump pills, unread divider, and lazy history pagination.
-- **Interactive Graph & Swimlane Timeline + Replay**: Zoom/pan SVG communication & org graph (concentric anti-overlap layout for large swarms), horizontal per-agent activity swimlanes, and synchronized Replay controls.
-- **Direct Messaging**: Send messages directly to any swarm agent from the pinned composer via `window.sidecar.agent.sendMessage`.
+- **Multi-Swarm Switcher**: Discover and switch between all active and historical local swarms and normal conversations on disk (with opt-in `Normal conversations & steps` tick).
+- **Normal Conversations, Projects, `/btw` & Step Tracker (`Steps` tab)**:
+  - Groups conversations by real workspace project name (collapsed by default, auto-expands on search/`Running`/`BTW`), with `+ New` conversation creation (`N`).
+  - Tracks **`/btw` Side Questions** (`CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION`) grouped in their real project AND linked under their parent conversation (`BTW Side Questions` strip).
+  - Live KPIs (steps, tool calls, errors, token & cache usage, model), expandable tool call arguments, collapsible thinking blocks, clickable **Artifacts** preview (Markdown & images), and live **Background Task Log** viewer (`task-*.log`).
+  - Bubbles active swarm worker status (`a-qa-verifier` etc.) up to the parent conversation with 1-click drill-down and `← Back` breadcrumb.
+- **Agent Hierarchy Tree (`added_by`)**: Recursive Coordinator → Worker → Helper tree, model/step/unread badges, shimmering live tool activity, 1-click `Live steps` inspection, and chat open.
+- **Rich Message Board**: XSS-safe cached Markdown + syntax-highlighted code blocks with copy button, channel pills, debounced search & filter drawer, clickable `@mention` chips, `#seq` jump pills, windowed feed, and lazy history pagination.
+- **Interactive Graph & Swimlane Timeline + Replay**: Zoom/pan SVG communication & org graph with live animated sender→recipient beams & traveling signal packets, single-playhead swimlane timeline, and synchronized Replay controls.
+- **Direct Messaging**: Send messages directly to any swarm agent, conversation, or subagent from the pinned composer.
 
-## Install
+## Standalone Web App & PWA (Outside Antigravity)
+Swarm Studio also runs as a standalone, installable Web App (Chrome/Edge "Install App"):
+```powershell
+# Windows (opens http://127.0.0.1:4789 automatically)
+powershell -ExecutionPolicy Bypass -File .\start-web.ps1
 
-Because `plugin.json`, `assets/`, and `sidecars/` live at the repository root, you can clone directly into Antigravity's global plugins folder:
-
-### Direct `git clone`
-```bash
-# macOS / Linux
-git clone https://github.com/bysinbin/swarm-studio ~/.gemini/config/plugins/swarm-studio
+# LAN / phone access (auto-generates a secure access token!)
+powershell -ExecutionPolicy Bypass -File .\start-web.ps1 -Lan
 ```
+```bash
+# macOS / Linux / npm
+npm run web
+# LAN mode
+npm run web:lan
+```
+
+## Install as Antigravity Plugin
 ```powershell
 # Windows (PowerShell)
 git clone https://github.com/bysinbin/swarm-studio "$env:USERPROFILE\.gemini\config\plugins\swarm-studio"
-```
-
-### Or install from a local clone
-```powershell
-# Windows
+# or from local clone:
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 ```bash
 # macOS / Linux
+git clone https://github.com/bysinbin/swarm-studio ~/.gemini/config/plugins/swarm-studio
+# or from local clone:
 bash ./install.sh
 ```
 
-## Standalone Preview (No Host Required)
-```powershell
-powershell -ExecutionPolicy Bypass -File .\dev.ps1
-# Opens local server at http://127.0.0.1:4789
-```
-
 ## Keyboard Shortcuts
-- `1`–`5`: Switch views (`Overview`, `Hierarchy`, `Board`, `Graph`, `Timeline`)
+- `1`–`6`: Switch views (`Overview`, `Hierarchy`, `Board`, `Graph`, `Timeline`, `Steps`)
+- `N`: Open New Conversation modal
 - `T`: Toggle Theme picker popover
 - `/`: Focus Board search
 - `Esc`: Close open popovers / modals

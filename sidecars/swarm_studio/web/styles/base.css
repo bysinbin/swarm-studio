@@ -2813,3 +2813,107 @@ button, input, select, textarea {
   gap: 8px;
   padding-top: 4px;
 }
+
+/* BTW Side Questions, Task Logs, Clickable Artifacts, Tool Args & Web Mode */
+.runtime-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 99px;
+  background: rgba(139, 92, 246, 0.16);
+  border: 1px solid rgba(139, 92, 246, 0.35);
+  color: #c4b5fd;
+  font-size: 10px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+:root[data-scheme="light"] .runtime-pill { color: #6d28d9; }
+
+.badge.btw {
+  background: rgba(139, 92, 246, 0.2);
+  color: #c4b5fd;
+  border-color: rgba(139, 92, 246, 0.35);
+  font-weight: 600;
+}
+:root[data-scheme="light"] .badge.btw { color: #6d28d9; }
+.session-item.is-btw { border-left-color: #8b5cf6; }
+
+.btw-chip, .task-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  max-width: 280px;
+  padding: 0 9px;
+  border-radius: 99px;
+  background: var(--ss-surface-2);
+  border: 1px solid var(--ss-border);
+  font-size: 10.8px;
+  color: var(--ss-text-2);
+  cursor: pointer;
+  transition: border-color 120ms, background 120ms, color 120ms;
+}
+.btw-chip { border-color: rgba(139, 92, 246, 0.35); }
+.btw-chip:hover { border-color: #a78bfa; background: rgba(139, 92, 246, 0.14); color: var(--ss-text); }
+.btw-chip.working { border-color: rgba(45, 212, 191, 0.55); }
+.btw-chip-title {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.task-chip:hover { border-color: var(--ss-active); color: var(--ss-text); }
+button.artifact-chip { cursor: pointer; transition: border-color 120ms, background 120ms, color 120ms; }
+button.artifact-chip:hover { border-color: var(--ss-accent); background: var(--ss-accent-soft); color: var(--ss-text); }
+
+.tool-call-details {
+  display: inline-flex;
+  flex-direction: column;
+  max-width: 100%;
+}
+.tool-call-details summary {
+  list-style: none;
+  cursor: pointer;
+}
+.tool-call-details summary::-webkit-details-marker { display: none; }
+.tool-call-details summary:hover { border-color: var(--ss-accent); }
+.tool-args-pre {
+  margin: 4px 0 2px;
+  padding: 6px 8px;
+  border-radius: var(--ss-radius-sm);
+  background: var(--ss-code-bg);
+  border: 1px solid var(--ss-border);
+  font-size: 10.2px;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--ss-text-2);
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.step-cat-badge.system {
+  background: rgba(148, 163, 184, 0.16);
+  color: var(--ss-text-2);
+  border-color: transparent;
+}
+
+.preview-modal-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: var(--ss-code-bg);
+}
+.preview-img-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+  min-height: 220px;
+}
+.preview-img-wrap img {
+  max-width: 100%;
+  max-height: 68vh;
+  border-radius: var(--ss-radius-sm);
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.45);
+}

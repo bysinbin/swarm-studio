@@ -79,9 +79,10 @@
   function matchesSessionListFilter(s) {
     if (state.sessionProjectFilter && (s.projectId || 'outside-of-project') !== state.sessionProjectFilter) return false;
     if (state.sessionStatusFilter === 'working' && s.status !== 'working') return false;
+    if (state.sessionStatusFilter === 'btw' && !s.isBtw) return false;
     if (state.sessionSearch) {
       const q = state.sessionSearch.toLowerCase();
-      const hay = `${s.title} ${s.summary} ${s.projectName || ''} ${s.id} ${s.modelLabel} ${s.activity}`.toLowerCase();
+      const hay = `${s.title} ${s.summary} ${s.projectName || ''} ${s.id} ${s.modelLabel} ${s.activity} ${s.isBtw ? 'btw side question' : ''}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -90,9 +91,10 @@
   function renderSessionItemCard(s, canOpen, showProjectChip = false) {
     const selected = s.id === state.selectedSessionId;
     return (
-      `<div class="session-item ${selected ? 'selected' : ''} ${esc(s.status)}" data-pick-session="${esc(s.id)}" role="button" tabindex="0">` +
+      `<div class="session-item ${selected ? 'selected' : ''} ${esc(s.status)} ${s.isBtw ? 'is-btw' : ''}" data-pick-session="${esc(s.id)}" role="button" tabindex="0">` +
       `<div class="session-item-top">` +
       `<span class="state-dot ${statusDotClass(s.status)}"></span>` +
+      (s.isBtw ? `<span class="badge btw" style="padding:0 5px;font-size:9px">BTW</span>` : '') +
       `<span class="session-item-title" title="${esc(s.title)}">${esc(s.title)}</span>` +
       (canOpen
         ? `<button type="button" class="agent-act-btn" data-open-conv="${esc(s.id)}" title="Open in Antigravity" style="width:19px;height:19px">${OPEN_ICON}</button>`
@@ -103,6 +105,7 @@
         : '') +
       `<div class="session-item-meta">` +
       `<span class="mono">${fmtNum(s.steps)}s</span>` +
+      (s.isBtw && s.forkStepIndex > 0 ? `<span class="mono muted" title="Forked at step #${s.forkStepIndex}">@${s.forkStepIndex}</span>` : '') +
       (showProjectChip && s.projectName ? `<span class="badge" style="padding:0 5px;font-size:9.5px">${esc(s.projectName)}</span>` : '') +
       (s.modelLabel ? `<span class="badge model" style="padding:0 5px;font-size:9.5px">${esc(s.modelLabel)}</span>` : '') +
       (s.isCurrent ? `<span class="badge role" style="padding:0 5px;font-size:9.5px">current</span>` : '') +
@@ -152,6 +155,14 @@
     const swTick = container.querySelector('#sess-include-swarms');
     if (swTick && swTick.checked !== Boolean(state.sessionsIncludeSwarms)) {
       swTick.checked = Boolean(state.sessionsIncludeSwarms);
+    }
+    const btwTick = container.querySelector('#sess-include-btw');
+    if (btwTick && btwTick.checked !== Boolean(state.sessionsIncludeBtw)) {
+      btwTick.checked = Boolean(state.sessionsIncludeBtw);
+    }
+    const btwFilterBtn = container.querySelector('[data-sfilter="btw"]');
+    if (btwFilterBtn) {
+      btwFilterBtn.textContent = state.sessionsBtwCount > 0 ? `BTW (${state.sessionsBtwCount})` : 'BTW';
     }
 
     const searchEl = container.querySelector('#sess-list-search');
@@ -221,6 +232,7 @@
         const expanded =
           Boolean(state.sessionSearch.trim()) ||
           state.sessionStatusFilter === 'working' ||
+          state.sessionStatusFilter === 'btw' ||
           state.expandedProjects.has(g.id);
         const collapsed = !expanded;
         return (
@@ -312,11 +324,33 @@
         `</div>`
       : '';
 
+    const btwThreadsHtml = (snap.btwThreads || []).length
+      ? `<div class="session-chips-row">` +
+        `<span class="session-row-label">BTW Side Questions (${snap.btwThreads.length})</span>` +
+        snap.btwThreads.map((b) => (
+          `<button type="button" class="btw-chip ${esc(b.status)}" data-drill-sub="${esc(b.id)}" title="${esc(b.title)} (forked at #${b.forkStepIndex} · ${b.steps} steps)">` +
+          `<span class="state-dot ${statusDotClass(b.status)}"></span>` +
+          `<span class="btw-chip-title">${esc(b.title)}</span>` +
+          `<span class="chip-count mono">#${b.forkStepIndex}</span>` +
+          `</button>`
+        )).join('') +
+        `</div>`
+      : '';
+
+    const tasksHtml = (snap.tasks || []).length
+      ? `<div class="session-chips-row">` +
+        `<span class="session-row-label">Tasks (${snap.tasks.length})</span>` +
+        snap.tasks.slice(0, 10).map((t) => (
+          `<button type="button" class="task-chip mono" data-open-task="${esc(t.name)}" title="${esc(t.name)} · ${esc(fmtBytes(t.size))}">${esc(t.name)}</button>`
+        )).join('') +
+        `</div>`
+      : '';
+
     const artifactsHtml = (snap.artifacts || []).length
       ? `<div class="session-chips-row">` +
         `<span class="session-row-label">Artifacts (${snap.artifacts.length})</span>` +
-        snap.artifacts.slice(0, 10).map((art) => (
-          `<span class="artifact-chip mono" title="${esc(art.name)} · ${esc(fmtBytes(art.size))}">${esc(art.name)}</span>`
+        snap.artifacts.slice(0, 12).map((art) => (
+          `<button type="button" class="artifact-chip mono" data-open-artifact="${esc(art.name)}" title="Preview ${esc(art.name)} · ${esc(fmtBytes(art.size))}">${esc(art.name)}</button>`
         )).join('') +
         `</div>`
       : '';
@@ -330,6 +364,7 @@
       `<span class="status-pill ${snap.status === 'working' ? 'live' : snap.status === 'error' ? 'err' : 'archived'}" style="height:20px;font-size:10px;padding:0 7px">` +
       `<span class="status-dot"></span>${esc(statusLabel(snap.status))}` +
       `</span>` +
+      (snap.isBtw ? `<span class="badge btw" title="Antigravity /btw side question">BTW${snap.forkStepIndex > 0 ? ` · #${snap.forkStepIndex}` : ''}</span>` : '') +
       (snap.projectName ? `<span class="badge" title="${esc(snap.workspacePath || snap.projectName)}">${esc(snap.projectName)}</span>` : '') +
       `<h3 class="session-title" title="${esc(snap.title)}">${esc(snap.title)}</h3>` +
       `</div>` +
@@ -351,8 +386,10 @@
       `<div class="session-kpi"><div class="val mono" style="font-size:12px">${esc(st.latestModel || '—')}</div><div class="lbl">Model</div></div>` +
       `</div>` +
       activeWorkersBannerHtml +
+      btwThreadsHtml +
       toolsHtml +
       subagentsHtml +
+      tasksHtml +
       artifactsHtml +
       `</div>`;
   }
@@ -380,7 +417,7 @@
       tool: st.toolName || 'Tool',
       error: st.toolName ? `${st.toolName} · Error` : 'Error',
       checkpoint: 'Checkpoint',
-      system: 'System',
+      system: st.toolSummary || 'System',
     };
     const catLabel = catLabelMap[st.category] || st.type;
     const isLongText = (st.text || '').length > 520 || (st.text || '').split('\n').length > 10;
@@ -389,11 +426,20 @@
     const toolCallsHtml = (st.toolCalls || []).length
       ? `<div class="step-tool-calls">` +
         st.toolCalls.map((tc) => (
-          `<span class="tool-call-badge mono" title="${esc(tc.summary || tc.name)}">` +
-          `<strong>${esc(tc.name)}</strong>` +
-          (tc.summary ? `<span class="tc-sum">${esc(tc.summary)}</span>` : '') +
-          (tc.role ? `<span class="tc-role">${esc(tc.role)}</span>` : '') +
-          `</span>`
+          tc.argsPreview
+            ? `<details class="tool-call-details">` +
+              `<summary class="tool-call-badge mono" title="${esc(tc.summary || tc.name)}">` +
+              `<strong>${esc(tc.name)}</strong>` +
+              (tc.summary ? `<span class="tc-sum">${esc(tc.summary)}</span>` : '') +
+              (tc.role ? `<span class="tc-role">${esc(tc.role)}</span>` : '') +
+              `</summary>` +
+              `<pre class="tool-args-pre mono">${esc(tc.argsPreview)}</pre>` +
+              `</details>`
+            : `<span class="tool-call-badge mono" title="${esc(tc.summary || tc.name)}">` +
+              `<strong>${esc(tc.name)}</strong>` +
+              (tc.summary ? `<span class="tc-sum">${esc(tc.summary)}</span>` : '') +
+              (tc.role ? `<span class="tc-role">${esc(tc.role)}</span>` : '') +
+              `</span>`
         )).join('') +
         `</div>`
       : '';
@@ -424,7 +470,9 @@
       : '';
 
     const durStr = fmtDuration(st.durationMs);
-    const tokStr = st.tokens ? `${fmtTokens(st.tokens.input)}+${fmtTokens(st.tokens.output)} tok` : '';
+    const tokStr = st.tokens
+      ? `${fmtTokens(st.tokens.input)}+${fmtTokens(st.tokens.output)}${st.tokens.cacheRead ? ` · ${fmtTokens(st.tokens.cacheRead)}c` : ''}`
+      : '';
 
     return (
       `<article class="step-card cat-${esc(st.category)}" data-step-key="${esc(key)}">` +
@@ -547,11 +595,18 @@
         `<div class="segmented" role="group" aria-label="Conversation status">` +
         `<button type="button" class="seg-btn ${state.sessionStatusFilter === 'all' ? 'active' : ''}" data-sfilter="all">All</button>` +
         `<button type="button" class="seg-btn ${state.sessionStatusFilter === 'working' ? 'active' : ''}" data-sfilter="working">Running</button>` +
+        `<button type="button" class="seg-btn ${state.sessionStatusFilter === 'btw' ? 'active' : ''}" data-sfilter="btw">BTW</button>` +
         `</div>` +
-        `<label class="sess-mini-tick" for="sess-include-swarms" title="Also show Swarm coordinator/worker conversations">` +
+        `<div style="display:flex;align-items:center;gap:7px">` +
+        `<label class="sess-mini-tick" for="sess-include-btw" title="Show /btw side-question threads">` +
+        `<input id="sess-include-btw" type="checkbox" ${state.sessionsIncludeBtw ? 'checked' : ''}>` +
+        `<span>BTW</span>` +
+        `</label>` +
+        `<label class="sess-mini-tick" for="sess-include-swarms" title="Show Swarm coordinator conversations">` +
         `<input id="sess-include-swarms" type="checkbox" ${state.sessionsIncludeSwarms ? 'checked' : ''}>` +
         `<span>Swarms</span>` +
         `</label>` +
+        `</div>` +
         `</div>` +
         `<div id="sess-list-slot" class="sessions-list"></div>` +
         `</aside>` +
@@ -605,6 +660,10 @@
 
       container.querySelector('#sess-include-swarms')?.addEventListener('change', (e) => {
         container.__ssSessAction?.({ type: 'toggleSessionsIncludeSwarms', value: e.target.checked });
+      });
+
+      container.querySelector('#sess-include-btw')?.addEventListener('change', (e) => {
+        container.__ssSessAction?.({ type: 'toggleSessionsIncludeBtw', value: e.target.checked });
       });
 
       container.querySelector('#sess-new-chat-btn')?.addEventListener('click', () => {
@@ -677,6 +736,24 @@
           if (inp) inp.value = state.sessionStepSearch;
           renderSessionHeaderSlot(container);
           renderSessionStepsSlot(container);
+          return;
+        }
+        const artBtn = e.target.closest('[data-open-artifact]');
+        if (artBtn) {
+          container.__ssSessAction?.({
+            type: 'openArtifact',
+            sessionId: state.sessionSnap?.sessionId || '',
+            name: artBtn.dataset.openArtifact,
+          });
+          return;
+        }
+        const taskBtn = e.target.closest('[data-open-task]');
+        if (taskBtn) {
+          container.__ssSessAction?.({
+            type: 'openTaskLog',
+            sessionId: state.sessionSnap?.sessionId || '',
+            name: taskBtn.dataset.openTask,
+          });
           return;
         }
         const subChip = e.target.closest('[data-drill-sub]');

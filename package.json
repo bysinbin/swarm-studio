@@ -1,0 +1,13 @@
+{
+  "name": "swarm-studio",
+  "version": "1.2.0",
+  "private": true,
+  "description": "Multi-theme Swarm, Conversation, /btw & Step Tracker — Antigravity Plugin + Standalone Web App",
+  "type": "module",
+  "scripts": {
+    "start": "node sidecars/swarm_studio/main.mjs --web",
+    "web": "node sidecars/swarm_studio/main.mjs --web --open",
+    "web:lan": "node sidecars/swarm_studio/main.mjs --web --lan",
+    "install-plugin": "powershell -ExecutionPolicy Bypass -File ./install.ps1"
+  }
+}

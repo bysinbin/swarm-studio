@@ -140,6 +140,9 @@
     // Normal conversation & step tracking state
     includeConversations: safeGet(LS_INCLUDE_CHATS) !== '0',
     sessionsIncludeSwarms: true,
+    sessionsIncludeBtw: true,
+    sessionsBtwCount: 0,
+    runtimeInfo: null,
     sessionsGroupByProject: safeGet(LS_GROUP_PROJECTS) !== '0',
     projects: [],
     sessionProjectFilter: '',

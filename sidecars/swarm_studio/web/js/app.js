@@ -26,6 +26,7 @@
     renderCompactTimeline,
     renderGraphTab,
     renderHierarchyTab,
+    renderMarkdown,
     renderMiniGraph,
     renderOrbConstellation,
     renderOrgDiagram,
@@ -177,7 +178,7 @@
         ? filteredSessions.map((s) => (
           `<button type="button" class="swarm-item ${state.tab === 'sessions' && s.id === state.selectedSessionId ? 'selected' : ''}" data-pick-session="${esc(s.id)}">` +
           `<div class="swarm-item-top">` +
-          `<span class="swarm-item-name"><span class="state-dot ${s.status === 'working' ? 'working' : s.status === 'error' ? 'error' : 'waiting'}" style="display:inline-block;margin-right:5px;vertical-align:middle"></span>${esc(s.title)}</span>` +
+          `<span class="swarm-item-name"><span class="state-dot ${s.status === 'working' ? 'working' : s.status === 'error' ? 'error' : 'waiting'}" style="display:inline-block;margin-right:5px;vertical-align:middle"></span>${s.isBtw ? `<span class="badge btw" style="padding:0 4px;font-size:9px;margin-right:4px">BTW</span>` : ''}${esc(s.title)}</span>` +
           `<span class="status-pill ${s.status === 'working' ? 'live' : s.status === 'error' ? 'err' : 'archived'}" style="height:18px;font-size:9.5px;padding:0 6px">` +
           `<span class="status-dot"></span>${s.status === 'working' ? 'Running' : s.status === 'error' ? 'Error' : 'Idle'}` +
           `</span>` +
@@ -788,6 +789,13 @@
     } else if (evt.type === 'toggleSessionsIncludeSwarms') {
       state.sessionsIncludeSwarms = Boolean(evt.value);
       fetchSessionsList();
+    } else if (evt.type === 'toggleSessionsIncludeBtw') {
+      state.sessionsIncludeBtw = Boolean(evt.value);
+      fetchSessionsList();
+    } else if (evt.type === 'openArtifact') {
+      openArtifactPreview(evt.sessionId, evt.name);
+    } else if (evt.type === 'openTaskLog') {
+      openTaskLogPreview(evt.sessionId, evt.name);
     } else if (evt.type === 'retrySessions') {
       state.sessionsApiUnavailable = false;
       fetchSessionsList().then(() => {
@@ -1085,7 +1093,8 @@
       const conv = getCurrentConvId();
       const qs = new URLSearchParams({
         includeSwarms: state.sessionsIncludeSwarms ? '1' : '0',
-        limit: '80',
+        includeBtw: state.sessionsIncludeBtw ? '1' : '0',
+        limit: '100',
       });
       if (conv) qs.set('conversationId', conv);
       const data = await apiGet(`/api/sessions?${qs.toString()}`);
@@ -1093,6 +1102,7 @@
       state.sessions = data.sessions || [];
       state.projects = data.projects || [];
       state.sessionsRunningCount = data.counts?.running || 0;
+      state.sessionsBtwCount = data.counts?.btw || 0;
       if (!state.selectedSessionId && state.sessions.length) {
         const cur = conv && state.sessions.find((s) => s.id === conv);
         state.selectedSessionId = cur ? cur.id : state.sessions[0].id;
@@ -1198,6 +1208,95 @@
       meta.textContent = `Showing tail of board.jsonl (${fmtNum(rawData.boardTotalBytes)} bytes total)`;
     } else {
       meta.textContent = `${activeRawKey} · ${fmtNum(text.length)} chars`;
+    }
+  }
+
+  let activePreview = null;
+
+  function closePreviewModal() {
+    $('preview-modal')?.classList.add('hidden');
+    activePreview = null;
+  }
+
+  async function openArtifactPreview(sessionId, name) {
+    if (!sessionId || !name) return;
+    activePreview = { kind: 'artifact', sessionId, name };
+    const modal = $('preview-modal');
+    const body = $('preview-body');
+    $('preview-modal-kind').textContent = 'Artifact';
+    $('preview-modal-kind').className = 'badge role';
+    $('preview-modal-title').textContent = name;
+    $('preview-meta').textContent = 'Loading…';
+    body.innerHTML = '';
+    modal.classList.remove('hidden');
+    try {
+      const qs = new URLSearchParams({ sessionId, name });
+      const data = await apiGet(`/api/session/artifact?${qs.toString()}`);
+      if (data.kind === 'image') {
+        const imgUrl = `/api/session/artifact?${qs.toString()}&raw=1`;
+        $('preview-meta').textContent = `${data.contentType} · ${fmtNum(data.size)} bytes`;
+        body.innerHTML = `<div class="preview-img-wrap"><img src="${esc(imgUrl)}" alt="${esc(name)}"></div>`;
+      } else {
+        $('preview-meta').textContent = `${fmtNum(data.size)} bytes${data.truncated ? ' (truncated to first 512 KB)' : ''}`;
+        const rawText = String(data.text || '');
+        if (/\.md$/i.test(name)) {
+          body.innerHTML = `<div class="msg-body" style="padding:14px">${renderMarkdown(rawText)}</div>`;
+          body.dataset.copyText = rawText;
+        } else {
+          body.innerHTML = `<pre class="raw-code mono" style="height:100%">${esc(rawText)}</pre>`;
+          body.dataset.copyText = rawText;
+        }
+      }
+    } catch (err) {
+      $('preview-meta').textContent = 'Error';
+      body.innerHTML = `<p class="muted" style="padding:18px;color:var(--ss-danger)">${esc(err?.message || 'Could not load artifact')}</p>`;
+    }
+  }
+
+  async function openTaskLogPreview(sessionId, name) {
+    if (!sessionId || !name) return;
+    activePreview = { kind: 'task', sessionId, name };
+    const modal = $('preview-modal');
+    const body = $('preview-body');
+    $('preview-modal-kind').textContent = 'Task Log';
+    $('preview-modal-kind').className = 'badge done';
+    $('preview-modal-title').textContent = name;
+    $('preview-meta').textContent = 'Loading…';
+    body.innerHTML = '';
+    modal.classList.remove('hidden');
+    try {
+      const qs = new URLSearchParams({ sessionId, name });
+      const data = await apiGet(`/api/session/task?${qs.toString()}`);
+      $('preview-meta').textContent = data.truncated
+        ? `Tail of ${name} (${fmtNum(data.totalBytes)} bytes total)`
+        : `${name} · ${fmtNum(data.totalBytes)} bytes`;
+      const rawText = String(data.text || '(empty)');
+      body.innerHTML = `<pre class="raw-code mono" style="height:100%">${esc(rawText)}</pre>`;
+      body.dataset.copyText = rawText;
+    } catch (err) {
+      $('preview-meta').textContent = 'Error';
+      body.innerHTML = `<p class="muted" style="padding:18px;color:var(--ss-danger)">${esc(err?.message || 'Could not load task log')}</p>`;
+    }
+  }
+
+  async function fetchRuntimeInfo() {
+    try {
+      const info = await apiGet('/api/health');
+      state.runtimeInfo = info;
+      const pill = $('runtime-pill');
+      if (pill) {
+        if (info.mode === 'web') {
+          pill.classList.remove('hidden');
+          pill.textContent = info.lsConnected ? 'Web · Live' : 'Web · Disk';
+          pill.title = info.lsConnected
+            ? 'Running as Standalone Web App (connected to Antigravity)'
+            : 'Running as Standalone Web App (read-only disk mode)';
+        } else {
+          pill.classList.add('hidden');
+        }
+      }
+    } catch {
+      // Ignore health probe errors.
     }
   }
 
@@ -1409,6 +1508,27 @@
       }
     });
 
+    $('nc-prompt')?.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault();
+        submitNewChat();
+      }
+    });
+
+    $('preview-close')?.addEventListener('click', closePreviewModal);
+    $('preview-modal')?.addEventListener('click', (e) => {
+      if (e.target.id === 'preview-modal') closePreviewModal();
+    });
+    $('preview-refresh')?.addEventListener('click', () => {
+      if (!activePreview) return;
+      if (activePreview.kind === 'artifact') openArtifactPreview(activePreview.sessionId, activePreview.name);
+      else openTaskLogPreview(activePreview.sessionId, activePreview.name);
+    });
+    $('preview-copy')?.addEventListener('click', () => {
+      const txt = $('preview-body')?.dataset?.copyText || $('preview-body')?.innerText || '';
+      navigator.clipboard?.writeText(txt).then(() => showToast('Copied', 'ok'));
+    });
+
     $('raw-btn')?.addEventListener('click', openRawModal);
     $('raw-close')?.addEventListener('click', () => $('raw-modal')?.classList.add('hidden'));
     $('raw-modal')?.addEventListener('click', (e) => {
@@ -1448,6 +1568,7 @@
           e.target.blur();
           closeAllPopovers();
           closeNewChatModal();
+          closePreviewModal();
           $('raw-modal')?.classList.add('hidden');
         }
         return;
@@ -1456,6 +1577,7 @@
         closeAllPopovers();
         $('raw-modal')?.classList.add('hidden');
         closeNewChatModal();
+        closePreviewModal();
       } else if (e.key.toLowerCase() === 'n') {
         openNewChatModal();
       } else if (e.key.toLowerCase() === 't') {
@@ -1487,6 +1609,7 @@
       renderThemeMenu();
       wireEvents();
       switchTab(state.tab);
+      fetchRuntimeInfo();
       await fetchSwarmsList();
       if (state.includeConversations || state.tab === 'sessions') {
         fetchSessionsList().then(() => {

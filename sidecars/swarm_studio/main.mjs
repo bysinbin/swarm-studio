@@ -1,15 +1,19 @@
 /**
- * Swarm Studio Sidecar entry point.
+ * Swarm Studio Sidecar & Standalone Web App entry point.
  *
  * Dual-mode runtime:
  * - Inside Antigravity App: uses `sidecar_sdk` (SidecarApp), inheriting real
  *   `/preload.js`, token auth, and `/_sidecar/*` agent messaging routes.
- * - Standalone (`node main.mjs --standalone`): serves the exact same HTTP API
- *   and static assets on 127.0.0.1:${PORT || 4789} with a lightweight
- *   `/preload.js` shim for instant local browser testing.
+ * - Standalone Web App (`node main.mjs --web [--port 4789] [--lan] [--token X] [--open]`):
+ *   serves the full UI + REST API as an installable PWA over HTTP.
+ *   When exposed on a non-loopback interface (`--lan` / `--host 0.0.0.0`), an
+ *   access token is automatically enforced via cookie, header, or `?access=`.
  */
+import { execFile } from 'node:child_process';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { networkInterfaces } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -17,6 +21,9 @@ import {
   getSessionRaw,
   getSessionSnapshot,
   listSessions,
+  readSessionArtifact,
+  readSessionTaskLog,
+  sendSessionMessage,
 } from './session_store.mjs';
 import {
   findAppDataDirs,
@@ -30,6 +37,7 @@ import {
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const WEB_DIR = join(__dirname, 'web');
+const LOGO_PATH = join(__dirname, '..', '..', 'assets', 'logo.svg');
 
 const STATIC_FILES = {
   '/styles/themes.css': ['styles/themes.css', 'text/css; charset=utf-8'],
@@ -44,6 +52,17 @@ const STATIC_FILES = {
   '/js/app.js': ['js/app.js', 'application/javascript; charset=utf-8'],
 };
 
+const PWA_MANIFEST = JSON.stringify({
+  name: 'Swarm Studio',
+  short_name: 'Swarm Studio',
+  description: 'Multi-theme live dashboard for Antigravity Swarms, Conversations, /btw Threads & Steps',
+  start_url: '/?tab=sessions',
+  display: 'standalone',
+  background_color: '#0b0c0f',
+  theme_color: '#0b0c0f',
+  icons: [{ src: '/favicon.svg', sizes: 'any', type: 'image/svg+xml', purpose: 'any maskable' }],
+});
+
 const STANDALONE_PRELOAD = `(() => {
   const params = new URLSearchParams(location.search);
   const convId = params.get('conversationId') || '';
@@ -54,13 +73,22 @@ const STANDALONE_PRELOAD = `(() => {
     getWorkspaceUris: async () => [],
     onWorkspaceChange: () => () => {},
     agent: {
-      async sendMessage() {
-        throw new Error('Direct messaging works inside the Antigravity side pane.');
+      async sendMessage(message, targetConvId) {
+        const res = await fetch('/api/sessions/send', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ conversationId: targetConvId || convId, message }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || data.ok === false) {
+          throw new Error(data.error || 'Direct messaging requires live Antigravity connection.');
+        }
+        return data;
       },
       async getConversationMetadata() { return {}; }
     },
     ui: {
-      setTabTitle() {},
+      setTabTitle(t) { if (t) document.title = t; },
       openExternal(url) { window.open(url, '_blank', 'noopener'); },
       toggleConversation: null,
       toggleAuxPane: null
@@ -72,7 +100,120 @@ function readWeb(relPath) {
   return readFileSync(join(WEB_DIR, relPath), 'utf-8');
 }
 
-function createHandlers(defaultConvFn) {
+function readLogoSvg() {
+  try {
+    return readFileSync(LOGO_PATH, 'utf-8');
+  } catch {
+    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="#8b5cf6"/></svg>`;
+  }
+}
+
+function parseCliArgs(argv) {
+  const out = {
+    standalone: false,
+    lan: false,
+    open: false,
+    port: Number(process.env.PORT) || 4789,
+    host: process.env.HOST || '127.0.0.1',
+    token: process.env.SWARM_STUDIO_TOKEN || '',
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--standalone' || a === '--web') out.standalone = true;
+    else if (a === '--lan') { out.lan = true; out.host = '0.0.0.0'; }
+    else if (a === '--open') out.open = true;
+    else if (a === '--port' && argv[i + 1]) { out.port = Number(argv[++i]) || out.port; }
+    else if (a === '--host' && argv[i + 1]) { out.host = argv[++i]; }
+    else if (a === '--token' && argv[i + 1]) { out.token = argv[++i]; }
+  }
+  return out;
+}
+
+function isLoopbackHost(host) {
+  return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+}
+
+function getLanUrls(port) {
+  const urls = [];
+  const nets = networkInterfaces();
+  for (const entries of Object.values(nets)) {
+    for (const info of entries || []) {
+      if (info && info.family === 'IPv4' && !info.internal) {
+        urls.push(`http://${info.address}:${port}`);
+      }
+    }
+  }
+  return urls;
+}
+
+function safeTokenMatch(a, b) {
+  if (!a || !b) return false;
+  const ba = Buffer.from(String(a));
+  const bb = Buffer.from(String(b));
+  if (ba.length !== bb.length) return false;
+  return timingSafeEqual(ba, bb);
+}
+
+function parseCookieToken(cookieHeader) {
+  if (!cookieHeader) return '';
+  for (const part of String(cookieHeader).split(';')) {
+    const idx = part.indexOf('=');
+    if (idx < 0) continue;
+    const k = part.slice(0, idx).trim();
+    if (k === 'ss_auth') return decodeURIComponent(part.slice(idx + 1).trim());
+  }
+  return '';
+}
+
+function loginPageHtml() {
+  return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Swarm Studio — Access</title>` +
+    `<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0b0c0f;color:#e2e8f0;font-family:Inter,system-ui,sans-serif;padding:20px}` +
+    `.box{width:min(380px,100%);background:#141926;border:1px solid rgba(255,255,255,.12);border-radius:16px;padding:24px;box-shadow:0 20px 50px rgba(0,0,0,.45)}` +
+    `h1{margin:0 0 8px;font-size:18px}p{margin:0 0 16px;font-size:13px;color:#94a3b8}` +
+    `input{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:10px;border:1px solid rgba(255,255,255,.16);background:#0b0c0f;color:#fff;font-size:13px;margin-bottom:10px}` +
+    `button{width:100%;padding:10px;border:0;border-radius:10px;background:linear-gradient(135deg,#8b5cf6,#38bdf8);color:#fff;font-weight:600;cursor:pointer;font-size:13px}</style></head>` +
+    `<body><form class="box" method="GET" action="/"><h1>Swarm Studio</h1><p>Enter the access token printed in your terminal to unlock this Web session.</p>` +
+    `<input type="password" name="access" placeholder="Access token" autocomplete="off" autofocus required><button type="submit">Unlock</button></form></body></html>`;
+}
+
+function openBrowser(url) {
+  try {
+    if (process.platform === 'win32') {
+      execFile('cmd.exe', ['/c', 'start', '', url], { windowsHide: true });
+    } else if (process.platform === 'darwin') {
+      execFile('open', [url]);
+    } else {
+      execFile('xdg-open', [url]);
+    }
+  } catch {
+    // Ignore if browser launcher is unavailable.
+  }
+}
+
+async function readJsonBody(req, maxBytes = 64 * 1024) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > maxBytes) {
+      const err = new Error('Payload too large');
+      err.status = 413;
+      throw err;
+    }
+    chunks.push(chunk);
+  }
+  const rawBody = Buffer.concat(chunks).toString('utf-8').trim();
+  if (!rawBody) return {};
+  try {
+    return JSON.parse(rawBody);
+  } catch {
+    const err = new Error('Invalid JSON body');
+    err.status = 400;
+    throw err;
+  }
+}
+
+function createHandlers(defaultConvFn, meta = {}) {
   const resolveSwarmId = (data) => {
     const requested = typeof data.swarmId === 'string' ? data.swarmId.trim() : '';
     if (requested) return { swarmId: requested, viewerConv: data.conversationId || defaultConvFn() || '' };
@@ -82,11 +223,22 @@ function createHandlers(defaultConvFn) {
   };
 
   return {
-    health: () => ({
-      ok: true,
-      appDataDirs: findAppDataDirs(),
-      time: new Date().toISOString(),
-    }),
+    health: () => {
+      const lsConnected = Boolean(process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN);
+      return {
+        ok: true,
+        mode: meta.mode || 'sidecar',
+        lsConnected,
+        canSend: meta.mode === 'sidecar' || lsConnected,
+        canCreate: lsConnected,
+        host: meta.host || '127.0.0.1',
+        port: meta.port || 0,
+        lanUrls: meta.lanUrls || [],
+        authRequired: Boolean(meta.authRequired),
+        appDataDirs: findAppDataDirs(),
+        time: new Date().toISOString(),
+      };
+    },
     swarms: (data) => {
       const conv = data.conversationId || defaultConvFn() || '';
       return listAllSwarms(conv);
@@ -127,8 +279,9 @@ function createHandlers(defaultConvFn) {
       return listSessions({
         currentConvId: conv,
         includeSwarms: data.includeSwarms !== '0' && data.includeSwarms !== 'false',
+        includeBtw: data.includeBtw !== '0' && data.includeBtw !== 'false',
         includeSubagents: data.includeSubagents === '1' || data.includeSubagents === 'true',
-        limit: Number(data.limit) || 80,
+        limit: Number(data.limit) || 100,
       });
     },
     session: async (data) => {
@@ -150,11 +303,22 @@ function createHandlers(defaultConvFn) {
       if (!sessionId) return { sessionId: null, error: 'Conversation not found' };
       return getSessionRaw(sessionId) || { sessionId: null, error: 'Conversation not found' };
     },
+    sessionArtifact: (data) => {
+      const conv = data.conversationId || defaultConvFn() || '';
+      const sessionId = String(data.sessionId || conv || '').trim();
+      return readSessionArtifact(sessionId, data.name || '');
+    },
+    sessionTask: (data) => {
+      const conv = data.conversationId || defaultConvFn() || '';
+      const sessionId = String(data.sessionId || conv || '').trim();
+      return readSessionTaskLog(sessionId, data.name || '');
+    },
     createSession: (data) => createSession(data || {}),
+    sendMessage: (data) => sendSessionMessage(data || {}),
   };
 }
 
-const isStandaloneArg = process.argv.includes('--standalone');
+const cli = parseCliArgs(process.argv.slice(2));
 const hasSidecarEnv = Boolean(
   process.env.ANTIGRAVITY_SIDECAR_WEB_PORT &&
   process.env.ANTIGRAVITY_LS_ADDRESS &&
@@ -167,9 +331,22 @@ async function startSidecar() {
 
   const { SidecarApp, Response } = sdk;
   const app = new SidecarApp();
-  const h = createHandlers(() => app.config.conversationId || '');
+  const h = createHandlers(() => app.config.conversationId || '', {
+    mode: 'sidecar',
+    host: '127.0.0.1',
+    port: Number(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) || 0,
+  });
 
   app.page('/', () => readWeb('index.html'));
+  app.api('/favicon.svg', () => new Response(readLogoSvg(), {
+    contentType: 'image/svg+xml',
+    headers: { 'Cache-Control': 'public, max-age=86400' },
+  }), 'GET');
+  app.api('/manifest.webmanifest', () => new Response(PWA_MANIFEST, {
+    contentType: 'application/manifest+json; charset=utf-8',
+    headers: { 'Cache-Control': 'no-cache' },
+  }), 'GET');
+
   for (const [route, [file, contentType]] of Object.entries(STATIC_FILES)) {
     app.api(route, () => new Response(readWeb(file), {
       contentType,
@@ -185,13 +362,35 @@ async function startSidecar() {
   app.api('/api/sessions', (data) => h.sessions(data), 'GET');
   app.api('/api/session', (data) => h.session(data), 'GET');
   app.api('/api/session/raw', (data) => h.sessionRaw(data), 'GET');
+  app.api('/api/session/artifact', (data) => {
+    const res = h.sessionArtifact(data);
+    if (!res) return new Response(JSON.stringify({ error: 'Not found' }), { status: 404, contentType: 'application/json' });
+    if (res.error) return new Response(JSON.stringify({ error: res.error }), { status: res.status || 400, contentType: 'application/json' });
+    if (res.kind === 'image' && data.raw === '1') {
+      return new Response(res.buffer, { contentType: res.contentType, headers: { 'Cache-Control': 'private, max-age=3600' } });
+    }
+    if (res.kind === 'image') {
+      return { kind: 'image', name: res.name, contentType: res.contentType, size: res.size };
+    }
+    return res;
+  }, 'GET');
+  app.api('/api/session/task', (data) => {
+    const res = h.sessionTask(data);
+    if (!res) return new Response(JSON.stringify({ error: 'Not found' }), { status: 404, contentType: 'application/json' });
+    if (res.error) return new Response(JSON.stringify({ error: res.error }), { status: res.status || 400, contentType: 'application/json' });
+    return res;
+  }, 'GET');
   app.api('/api/sessions/create', async (data) => {
     const out = await h.createSession(data);
     if (!out.ok && out.status) {
-      return new Response(JSON.stringify(out), {
-        status: out.status,
-        contentType: 'application/json; charset=utf-8',
-      });
+      return new Response(JSON.stringify(out), { status: out.status, contentType: 'application/json; charset=utf-8' });
+    }
+    return out;
+  }, 'POST');
+  app.api('/api/sessions/send', async (data) => {
+    const out = await h.sendMessage(data);
+    if (!out.ok && out.status) {
+      return new Response(JSON.stringify(out), { status: out.status, contentType: 'application/json; charset=utf-8' });
     }
     return out;
   }, 'POST');
@@ -210,15 +409,67 @@ async function startSidecar() {
 }
 
 function startStandalone() {
-  const port = Number(process.env.PORT) || 4789;
-  const host = '127.0.0.1';
-  const h = createHandlers(() => '');
+  const port = cli.port;
+  const host = cli.host;
+  const exposed = !isLoopbackHost(host);
+  const authToken = cli.token || (exposed ? randomBytes(16).toString('hex') : '');
+  const lanUrls = exposed ? getLanUrls(port) : [];
+
+  const h = createHandlers(() => '', {
+    mode: 'web',
+    host,
+    port,
+    lanUrls,
+    authRequired: Boolean(authToken),
+  });
 
   const server = createServer(async (req, res) => {
-    const url = new URL(req.url || '/', `http://${host}:${port}`);
+    const url = new URL(req.url || '/', `http://127.0.0.1:${port}`);
     const data = Object.fromEntries(url.searchParams.entries());
 
     try {
+      // Allow public PWA icon & manifest without auth prompt
+      if (url.pathname === '/favicon.svg') {
+        res.writeHead(200, { 'Content-Type': 'image/svg+xml', 'Cache-Control': 'public, max-age=86400' });
+        res.end(readLogoSvg());
+        return;
+      }
+      if (url.pathname === '/manifest.webmanifest') {
+        res.writeHead(200, { 'Content-Type': 'application/manifest+json; charset=utf-8', 'Cache-Control': 'no-cache' });
+        res.end(PWA_MANIFEST);
+        return;
+      }
+
+      // Enforce access token when configured (always auto-enabled for --lan / 0.0.0.0)
+      if (authToken) {
+        const qTok = url.searchParams.get('access') || '';
+        if (qTok && safeTokenMatch(qTok, authToken)) {
+          res.writeHead(302, {
+            'Set-Cookie': `ss_auth=${encodeURIComponent(authToken)}; HttpOnly; SameSite=Lax; Path=/`,
+            Location: url.pathname === '/' ? '/' : url.pathname,
+          });
+          res.end();
+          return;
+        }
+        const bearer = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+        const headerTok = String(req.headers['x-swarm-token'] || '').trim();
+        const cookieTok = parseCookieToken(req.headers.cookie);
+        const authed =
+          safeTokenMatch(bearer, authToken) ||
+          safeTokenMatch(headerTok, authToken) ||
+          safeTokenMatch(cookieTok, authToken);
+        if (!authed) {
+          if (url.pathname.startsWith('/api/')) {
+            res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ error: 'Unauthorized: access token required' }));
+          } else {
+            res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+            res.end(loginPageHtml());
+          }
+          return;
+        }
+      }
+
       if (url.pathname === '/' || url.pathname === '/index.html') {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
         res.end(readWeb('index.html'));
@@ -246,30 +497,56 @@ function startStandalone() {
         res.end(img.buffer);
         return;
       }
+      if (url.pathname === '/api/session/artifact') {
+        const out = h.sessionArtifact(data);
+        if (!out) {
+          res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: 'Artifact not found' }));
+          return;
+        }
+        if (out.error) {
+          res.writeHead(out.status || 400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: out.error }));
+          return;
+        }
+        if (out.kind === 'image' && data.raw === '1') {
+          res.writeHead(200, { 'Content-Type': out.contentType, 'Cache-Control': 'private, max-age=3600' });
+          res.end(out.buffer);
+          return;
+        }
+        const payload = out.kind === 'image'
+          ? { kind: 'image', name: out.name, contentType: out.contentType, size: out.size }
+          : out;
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' });
+        res.end(JSON.stringify(payload));
+        return;
+      }
+      if (url.pathname === '/api/session/task') {
+        const out = h.sessionTask(data);
+        if (!out) {
+          res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: 'Task log not found' }));
+          return;
+        }
+        if (out.error) {
+          res.writeHead(out.status || 400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: out.error }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' });
+        res.end(JSON.stringify(out));
+        return;
+      }
       if (req.method === 'POST' && url.pathname === '/api/sessions/create') {
-        const chunks = [];
-        let total = 0;
-        for await (const chunk of req) {
-          total += chunk.length;
-          if (total > 64 * 1024) {
-            res.writeHead(413, { 'Content-Type': 'application/json; charset=utf-8' });
-            res.end(JSON.stringify({ ok: false, error: 'Payload too large' }));
-            return;
-          }
-          chunks.push(chunk);
-        }
-        const rawBody = Buffer.concat(chunks).toString('utf-8').trim();
-        let bodyObj = {};
-        if (rawBody) {
-          try {
-            bodyObj = JSON.parse(rawBody);
-          } catch {
-            res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-            res.end(JSON.stringify({ ok: false, error: 'Invalid JSON body' }));
-            return;
-          }
-        }
+        const bodyObj = await readJsonBody(req);
         const out = await h.createSession(bodyObj);
+        res.writeHead(out.status || 200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' });
+        res.end(JSON.stringify(out));
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/api/sessions/send') {
+        const bodyObj = await readJsonBody(req);
+        const out = await h.sendMessage(bodyObj);
         res.writeHead(out.status || 200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' });
         res.end(JSON.stringify(out));
         return;
@@ -293,19 +570,27 @@ function startStandalone() {
       res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end('Not found');
     } catch (err) {
-      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.writeHead(err?.status || 500, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ error: err?.message || 'Internal error' }));
     }
   });
 
   server.listen(port, host, () => {
-    console.log(`[swarm-studio] standalone preview on http://${host}:${port}`);
+    const localUrl = `http://127.0.0.1:${port}${authToken ? `/?access=${encodeURIComponent(authToken)}` : ''}`;
+    console.log(`[swarm-studio] Web App running at ${localUrl}`);
+    if (exposed) {
+      for (const u of lanUrls) {
+        console.log(`[swarm-studio] LAN access URL: ${u}/?access=${encodeURIComponent(authToken)}`);
+      }
+      console.log(`[swarm-studio] Access token enabled (auto-generated for LAN exposure).`);
+    }
     console.log(`[swarm-studio] appData dirs: ${findAppDataDirs().join(', ')}`);
+    if (cli.open) openBrowser(localUrl);
   });
 }
 
 (async () => {
-  if (!isStandaloneArg && hasSidecarEnv) {
+  if (!cli.standalone && hasSidecarEnv) {
     const started = await startSidecar();
     if (started) return;
   }
