@@ -1276,3 +1276,106 @@ pub fn pick_folder_native() -> (u16, Value) {
         None => (200, json!({ "ok": false, "cancelled": true })),
     }
 }
+
+fn usage_cache() -> &'static Mutex<(i64, Option<Value>)> {
+    static CACHE: OnceLock<Mutex<(i64, Option<Value>)>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new((0, None)))
+}
+
+pub async fn get_model_usage(force: bool) -> Value {
+    const TTL_MS: i64 = 30_000;
+    let now = now_ms();
+    if !force {
+        if let Ok(guard) = usage_cache().lock() {
+            if let Some(ref payload) = guard.1 {
+                if now - guard.0 < TTL_MS {
+                    return payload.clone();
+                }
+            }
+        }
+    }
+    let Some(agy_bin) = find_agy_binary() else {
+        return json!({ "ok": false, "error": "agy CLI not found", "groups": [] });
+    };
+    let mut cmd = tokio::process::Command::new(&agy_bin);
+    cmd.args(["usage", "--json"]);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let output = match tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output()).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => return json!({ "ok": false, "error": e.to_string(), "groups": [] }),
+        Err(_) => return json!({ "ok": false, "error": "agy usage timed out", "groups": [] }),
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let err = if stderr.is_empty() {
+            "agy usage returned an error".to_string()
+        } else {
+            stderr.chars().take(260).collect()
+        };
+        return json!({ "ok": false, "error": err, "groups": [] });
+    }
+    let Ok(parsed) = serde_json::from_slice::<Value>(&output.stdout) else {
+        return json!({ "ok": false, "error": "Invalid JSON from agy usage", "groups": [] });
+    };
+    let data = parsed
+        .get("command")
+        .and_then(|c| c.get("data"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let raw_groups = data
+        .get("groups")
+        .and_then(|g| g.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let groups: Vec<Value> = raw_groups
+        .into_iter()
+        .map(|g| {
+            let name = g.get("name").and_then(|v| v.as_str()).unwrap_or("Models").to_string();
+            let desc = g.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let raw_buckets = g.get("buckets").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            let buckets: Vec<Value> = raw_buckets
+                .into_iter()
+                .map(|b| {
+                    let win = b.get("window").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let label = match win.as_str() {
+                        "weekly" => "Weekly limit".to_string(),
+                        "5h" => "5h limit".to_string(),
+                        _ => b.get("name").and_then(|v| v.as_str()).unwrap_or("Limit").to_string(),
+                    };
+                    let disabled = b.get("disabled").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let frac = b
+                        .get("remaining_fraction")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0)
+                        .clamp(0.0, 1.0);
+                    let pct = (frac * 100.0).round() as i64;
+                    let reset_time = b.get("reset_time").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let reset_ts = parse_rfc3339_ms(&reset_time);
+                    json!({
+                        "id": b.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+                        "window": win,
+                        "label": label,
+                        "remainingFraction": frac,
+                        "remainingPct": pct,
+                        "resetTime": reset_time,
+                        "resetTs": reset_ts,
+                        "disabled": disabled,
+                        "description": b.get("description").and_then(|v| v.as_str()).unwrap_or(""),
+                    })
+                })
+                .collect();
+            json!({ "name": name, "description": desc, "buckets": buckets })
+        })
+        .collect();
+    let payload = json!({
+        "ok": true,
+        "fetchedAt": now,
+        "description": data.get("description").and_then(|v| v.as_str()).unwrap_or(""),
+        "groups": groups,
+    });
+    if let Ok(mut guard) = usage_cache().lock() {
+        *guard = (now, Some(payload.clone()));
+    }
+    payload
+}

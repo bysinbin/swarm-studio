@@ -16,8 +16,8 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use brain::{
-    create_project, find_agy_binary, find_app_data_dirs, list_slash_commands, pick_folder_native,
-    read_upload_preview, save_upload, urlencoding_simple,
+    create_project, find_agy_binary, find_app_data_dirs, get_model_usage, list_slash_commands,
+    pick_folder_native, read_upload_preview, save_upload, urlencoding_simple,
 };
 use rand::RngCore;
 use serde_json::{json, Value};
@@ -448,6 +448,11 @@ async fn h_pick_folder() -> Response {
     }
 }
 
+async fn h_usage(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+    let force = q.get("force").map(|s| s == "1" || s == "true").unwrap_or(false);
+    Json(get_model_usage(force).await)
+}
+
 async fn h_agy_status(State(st): State<Arc<AppState>>) -> Json<Value> {
     Json(st.agy.status())
 }
@@ -543,6 +548,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/sessions/create", post(h_create_session))
         .route("/api/sessions/send", post(h_send_message))
         .route("/api/slash-commands", get(h_slash_commands))
+        .route("/api/usage", get(h_usage))
         .route("/api/uploads", post(h_upload))
         .route("/api/uploads/preview", get(h_upload_preview))
         .route("/api/projects/create", post(h_create_project))

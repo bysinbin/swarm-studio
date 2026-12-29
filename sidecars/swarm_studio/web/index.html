@@ -88,6 +88,29 @@
             </button>
           </div>
 
+          <div class="usage-wrap" id="usage-wrap">
+            <button id="usage-btn" type="button" class="btn-ghost sm usage-top-btn" aria-haspopup="dialog" aria-expanded="false" title="Context Window &amp; Model Usage" aria-label="Context Window and Model Usage">
+              <svg id="usage-btn-ring" class="usage-btn-ring" viewBox="0 0 18 18" aria-hidden="true">
+                <circle cx="9" cy="9" r="7" class="u-bg"/>
+                <circle cx="9" cy="9" r="7" class="u-fg" stroke-dasharray="43.98" stroke-dashoffset="43.98"/>
+              </svg>
+              <span id="usage-btn-pct" class="usage-pct-lbl mono">—</span>
+            </button>
+            <div id="usage-menu" class="popover usage-menu hidden" role="dialog" aria-label="Context Window and Model Usage">
+              <div id="usage-ctx-slot" class="usage-section"></div>
+              <div class="usage-divider"></div>
+              <div class="popover-head" style="padding:4px 2px 6px">
+                <span class="popover-title muted" style="font-size:11.5px;font-weight:500">Usage</span>
+                <button id="usage-refresh-btn" type="button" class="icon-btn" style="width:22px;height:22px" title="Refresh quota" aria-label="Refresh usage">
+                  <svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.2 8a5.2 5.2 0 1 1-1.5-3.66M13.2 2.8v2.9h-2.9"/></svg>
+                </button>
+              </div>
+              <div id="usage-quota-slot" class="usage-section">
+                <p class="muted" style="font-size:11px;margin:4px 0">Loading quota…</p>
+              </div>
+            </div>
+          </div>
+
           <div class="bridge-wrap hidden" id="bridge-wrap">
             <button id="bridge-btn" type="button" class="icon-btn" aria-haspopup="dialog" aria-expanded="false" title="Share live Web / LAN bridge" aria-label="Web bridge">
               <svg class="icon-sm" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M2.2 8h11.6M8 2a9 9 0 0 1 0 12M8 2a9 9 0 0 0 0 12"/></svg>

@@ -20,6 +20,7 @@ import {
   createProject,
   createSession,
   findAgyBinary,
+  getModelUsage,
   getSessionRaw,
   getSessionSnapshot,
   listSessions,
@@ -338,6 +339,7 @@ function createHandlers(defaultConvFn, meta = {}) {
     uploadPreview: (data) => readUploadPreview(data?.name || ''),
     createProject: (data) => createProject(data || {}),
     pickFolder: () => pickFolderNative(),
+    usage: (data) => getModelUsage({ force: data?.force === '1' || data?.force === 'true' }),
     agyStatus: () => {
       const bin = findAgyBinary();
       return {
@@ -450,6 +452,7 @@ async function startSidecar() {
     return out;
   }, 'POST');
   app.api('/api/pick-folder', () => h.pickFolder(), 'POST');
+  app.api('/api/usage', (data) => h.usage(data), 'GET');
   app.api('/api/agy/status', () => h.agyStatus(), 'GET');
 
   // Sidecar External Web / LAN Bridge (exposes live Antigravity session over HTTP)
@@ -702,6 +705,7 @@ function createStandaloneHttpServer(h, { port, host, token = '' }) {
         '/api/session': h.session,
         '/api/session/raw': h.sessionRaw,
         '/api/slash-commands': h.slashCommands,
+        '/api/usage': h.usage,
         '/api/agy/status': h.agyStatus,
       };
       if (routeMap[url.pathname]) {

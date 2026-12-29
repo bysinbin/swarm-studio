@@ -523,6 +523,22 @@
       `<div class="session-kpi" title="Input: ${fmtNum(toks.input)} · Cache read: ${fmtNum(toks.cacheRead)} · Output: ${fmtNum(toks.output)}"><div class="val mono">${fmtTokens(toks.total || 0)}</div><div class="lbl">Tokens</div></div>` +
       `<div class="session-kpi"><div class="val mono" style="font-size:12px">${esc(st.latestModel || '—')}</div><div class="lbl">Model</div></div>` +
       `</div>` +
+      (snap.contextWindow
+        ? (() => {
+            const cw = snap.contextWindow;
+            const instP = Math.min(100, (cw.instructions / cw.limit) * 100);
+            const convP = Math.min(100 - instP, (cw.conversation / cw.limit) * 100);
+            const fmtK = SS.fmtCtxTok || fmtTokens;
+            return (
+              `<button type="button" class="ctx-inline-bar" data-open-usage="1" title="Click for Context Window breakdown &amp; Model Usage quota">` +
+              `<span class="ctx-inline-lbl">Context Window</span>` +
+              `<div class="ctx-bar-track sm"><div class="ctx-seg-inst" style="width:${instP.toFixed(2)}%"></div><div class="ctx-seg-conv" style="width:${convP.toFixed(2)}%"></div></div>` +
+              `<span class="ctx-inline-pct mono ${cw.usedPct >= 85 ? 'danger' : cw.usedPct >= 65 ? 'warn' : ''}">${cw.usedPct}%</span>` +
+              `<span class="muted mono" style="font-size:10px">${esc(fmtK(cw.used))} / ${esc(fmtK(cw.limit))}</span>` +
+              `</button>`
+            );
+          })()
+        : '') +
       activeWorkersBannerHtml +
       renderLiveChecklistCard(snap) +
       btwThreadsHtml +
@@ -863,6 +879,12 @@
           renderSessionListSlot(container);
           return;
         }
+        const openUsageBtn = e.target.closest('[data-open-usage]');
+        if (openUsageBtn) {
+          e.stopPropagation();
+          container.__ssSessAction?.({ type: 'openUsage' });
+          return;
+        }
         const openAgyBtn = e.target.closest('[data-open-agy]');
         if (openAgyBtn) {
           container.__ssSessAction?.({ type: 'openAgyPty', cwd: openAgyBtn.dataset.openAgy || '' });
@@ -884,6 +906,12 @@
         const backBtn = e.target.closest('#sess-back-parent');
         if (backBtn) {
           container.__ssSessAction?.({ type: 'popSessionParent' });
+          return;
+        }
+        const openUsageBtn = e.target.closest('[data-open-usage]');
+        if (openUsageBtn) {
+          e.stopPropagation();
+          container.__ssSessAction?.({ type: 'openUsage' });
           return;
         }
         const openAgyBtn = e.target.closest('[data-open-agy]');

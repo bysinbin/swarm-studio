@@ -1040,6 +1040,8 @@ function parseSessionTranscript(appData, convId, st) {
   const checklistRuns = [];
   let liveFocus = null;
   let latestThinking = null;
+  let firstPlannerIn = 0;
+  let latestCtx = null;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
@@ -1109,6 +1111,13 @@ function parseSessionTranscript(appData, convId, st) {
       });
     } else if (type === 'PLANNER_RESPONSE') {
       plannerTurns++;
+      const ctxUsed = inTok + cacheTok + outTok;
+      if (ctxUsed > 0) {
+        if (!firstPlannerIn && firstStepIndex === 0 && (inTok + cacheTok) >= 4000 && (inTok + cacheTok) <= 65000) {
+          firstPlannerIn = inTok + cacheTok;
+        }
+        latestCtx = { used: ctxUsed, model: modelRaw || latestModel, stepIndex };
+      }
       const calls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
       plannerCalls = calls;
       plannerIndex = stepIndex;
@@ -1324,6 +1333,29 @@ function parseSessionTranscript(appData, convId, st) {
     ? checklistRuns.slice(0, -1).reverse().slice(0, 6).map((r) => r.checklist)
     : [];
 
+  let contextWindow = null;
+  if (latestCtx && latestCtx.used > 0) {
+    const ml = String(latestCtx.model || '').toLowerCase();
+    const limit = ml.includes('claude') ? 200000 : ml.includes('gpt') ? 256000 : 512000;
+    const used = latestCtx.used;
+    const instructions = firstPlannerIn > 0
+      ? Math.min(used, firstPlannerIn)
+      : (used > 26000 ? 26000 : Math.round(used * 0.25));
+    const conversation = Math.max(0, used - instructions);
+    const free = Math.max(0, limit - used);
+    const usedPct = Math.min(100, Math.round((used / limit) * 100));
+    contextWindow = {
+      used,
+      limit,
+      usedPct,
+      instructions,
+      conversation,
+      free,
+      model: latestCtx.model ? humanizeModel(latestCtx.model) : '',
+      stepIndex: latestCtx.stepIndex,
+    };
+  }
+
   const entry = {
     key,
     fallbackTitle,
@@ -1334,6 +1366,7 @@ function parseSessionTranscript(appData, convId, st) {
     checklistHistory,
     liveFocus,
     latestThinking,
+    contextWindow,
     subagentMeta: [...subagentMap.values()],
     stats: {
       totalSteps: Math.max(steps.length, maxStepIndex + 1),
@@ -1505,6 +1538,7 @@ export async function getSessionSnapshot(convId, {
     activityKind,
     activeWorkerName,
     stats,
+    contextWindow: parsed.contextWindow || null,
     checklist: parsed.checklist || null,
     checklistHistory: parsed.checklistHistory || [],
     liveFocus: parsed.liveFocus || null,
@@ -2006,5 +2040,63 @@ export async function sendSessionMessage({ conversationId = '', message = '', mo
     return { ok: true, status: 200 };
   } catch (err) {
     return { ok: false, status: 502, error: err?.message || 'Failed to send message.' };
+  }
+}
+
+let modelUsageCache = { at: 0, payload: null };
+const MODEL_USAGE_TTL_MS = 30000;
+
+export async function getModelUsage({ force = false } = {}) {
+  const now = Date.now();
+  if (!force && modelUsageCache.payload && now - modelUsageCache.at < MODEL_USAGE_TTL_MS) {
+    return modelUsageCache.payload;
+  }
+  const bin = findAgyBinary();
+  if (!bin) {
+    return { ok: false, error: 'agy CLI not found', groups: [] };
+  }
+  try {
+    const { stdout } = await execFileAsync(bin, ['usage', '--json'], {
+      timeout: 10000,
+      maxBuffer: 1024 * 1024,
+      windowsHide: true,
+    });
+    const parsed = JSON.parse(String(stdout || '{}'));
+    const data = parsed?.command?.data || {};
+    const rawGroups = Array.isArray(data.groups) ? data.groups : [];
+    const groups = rawGroups.map((g) => ({
+      name: String(g?.name || 'Models'),
+      description: String(g?.description || ''),
+      buckets: (Array.isArray(g?.buckets) ? g.buckets : []).map((b) => {
+        const win = String(b?.window || '');
+        const label = win === 'weekly' ? 'Weekly limit' : win === '5h' ? '5h limit' : String(b?.name || win || 'Limit');
+        const disabled = Boolean(b?.disabled);
+        const frac = Number.isFinite(b?.remaining_fraction) ? Math.max(0, Math.min(1, b.remaining_fraction)) : 0;
+        const resetTime = typeof b?.reset_time === 'string' ? b.reset_time : '';
+        const resetTs = resetTime ? Date.parse(resetTime) || 0 : 0;
+        return {
+          id: String(b?.id || ''),
+          window: win,
+          label,
+          remainingFraction: frac,
+          remainingPct: Math.round(frac * 100),
+          resetTime,
+          resetTs,
+          disabled,
+          description: String(b?.description || ''),
+        };
+      }),
+    }));
+    const payload = {
+      ok: true,
+      fetchedAt: now,
+      description: String(data.description || ''),
+      groups,
+    };
+    modelUsageCache = { at: now, payload };
+    return payload;
+  } catch (err) {
+    const msg = String(err?.stderr || err?.message || 'Failed to read model usage').trim();
+    return { ok: false, error: msg.slice(0, 260), groups: [] };
   }
 }

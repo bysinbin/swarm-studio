@@ -25,6 +25,204 @@
   let agyHistIdx = -1;
   let agyAttachments = [];
   let agyCallbacks = { onProjectsChanged: null };
+  let usageData = null;
+  let usageLoading = false;
+  let usageLastFetch = 0;
+
+  // ---------------------------------------------------------------------------
+  // 0. Context Window & Model Usage Popover (`agy usage --json`)
+  // ---------------------------------------------------------------------------
+
+  function fmtCtxTok(n) {
+    const v = Number(n || 0);
+    if (v >= 1000000) return `${(v / 1000000).toFixed(1)}M`;
+    if (v >= 100000) return v % 1000 === 0 ? `${v / 1000}K` : `${(v / 1000).toFixed(1)}K`;
+    if (v >= 1000) return `${(v / 1000).toFixed(1)}K`;
+    return String(Math.round(v));
+  }
+
+  function fmtResetEta(resetTs) {
+    if (!resetTs || resetTs <= 0) return '';
+    const diffMs = resetTs - Date.now();
+    if (diffMs <= 0) return 'Resets soon';
+    const totalMins = Math.floor(diffMs / 60000);
+    const days = Math.floor(totalMins / (60 * 24));
+    const hours = Math.floor((totalMins % (60 * 24)) / 60);
+    const mins = totalMins % 60;
+    if (days > 0) return `Resets in ${days}d ${hours}h`;
+    if (hours > 0) return `Resets in ${hours}h ${mins}m`;
+    return `Resets in ${Math.max(1, mins)}m`;
+  }
+
+  function renderUsageRingSvg(pct, { size = 18, disabled = false, isCtx = false } = {}) {
+    const r = 7;
+    const circ = 2 * Math.PI * r;
+    const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+    const offset = circ * (1 - clamped / 100);
+    let tone = 'good';
+    if (disabled || (!isCtx && clamped <= 0)) tone = 'empty';
+    else if (isCtx) tone = clamped >= 85 ? 'danger' : clamped >= 65 ? 'warn' : 'ctx';
+    else tone = clamped <= 20 ? 'warn' : 'good';
+    return (
+      `<svg class="usage-ring-svg ${tone}" width="${size}" height="${size}" viewBox="0 0 18 18" aria-hidden="true">` +
+      `<circle cx="9" cy="9" r="${r}" class="u-bg"/>` +
+      (clamped > 0 && !disabled
+        ? `<circle cx="9" cy="9" r="${r}" class="u-fg" stroke-dasharray="${circ.toFixed(2)}" stroke-dashoffset="${offset.toFixed(2)}"/>`
+        : '') +
+      `</svg>`
+    );
+  }
+
+  async function fetchModelUsage(force = false) {
+    const now = Date.now();
+    if (usageLoading) return usageData;
+    if (!force && usageData && now - usageLastFetch < 25000) return usageData;
+    usageLoading = true;
+    try {
+      const res = await apiGet(`/api/usage${force ? '?force=1' : ''}`);
+      usageData = res;
+      usageLastFetch = now;
+    } catch (err) {
+      if (!usageData) {
+        usageData = { ok: false, error: err?.message || 'Could not load usage', groups: [] };
+      }
+    } finally {
+      usageLoading = false;
+      renderUsageWidget();
+    }
+    return usageData;
+  }
+
+  function renderUsageWidget() {
+    const ctx = state.sessionSnap?.contextWindow || null;
+    const btnRing = document.getElementById('usage-btn-ring');
+    const btnPct = document.getElementById('usage-btn-pct');
+    const btn = document.getElementById('usage-btn');
+
+    let pillPct = null;
+    let pillTone = 'ctx';
+    if (ctx) {
+      pillPct = ctx.usedPct;
+      pillTone = ctx.usedPct >= 85 ? 'danger' : ctx.usedPct >= 65 ? 'warn' : 'ctx';
+      if (btn) btn.title = `Context: ${ctx.usedPct}% used (${fmtCtxTok(ctx.used)} / ${fmtCtxTok(ctx.limit)}) · Click for Model Usage`;
+    } else if (usageData?.ok && Array.isArray(usageData.groups) && usageData.groups.length) {
+      const g0 = usageData.groups[0];
+      const b5 = g0.buckets?.find((b) => b.window === '5h' && !b.disabled) || g0.buckets?.[0];
+      if (b5) {
+        pillPct = b5.remainingPct;
+        pillTone = pillPct <= 20 ? 'warn' : 'good';
+        if (btn) btn.title = `${g0.name} ${b5.label}: ${pillPct}% left`;
+      }
+    }
+    if (btnPct) btnPct.textContent = pillPct !== null ? `${pillPct}%` : '—';
+    if (btnRing) {
+      const circ = 2 * Math.PI * 7;
+      const fg = btnRing.querySelector('.u-fg');
+      btnRing.className.baseVal = `usage-btn-ring ${pillTone}`;
+      if (fg) {
+        const clamped = pillPct !== null ? Math.max(0, Math.min(100, pillPct)) : 0;
+        fg.setAttribute('stroke-dashoffset', (circ * (1 - clamped / 100)).toFixed(2));
+      }
+    }
+
+    const ctxSlot = document.getElementById('usage-ctx-slot');
+    if (ctxSlot) {
+      if (ctx) {
+        const instPct = Math.min(100, (ctx.instructions / ctx.limit) * 100);
+        const convPct = Math.min(100 - instPct, (ctx.conversation / ctx.limit) * 100);
+        ctxSlot.innerHTML =
+          `<div class="popover-head" style="padding:2px 2px 6px">` +
+          `<span class="popover-title muted" style="font-size:11.5px;font-weight:500">Context Window</span>` +
+          (ctx.model ? `<span class="muted mono" style="font-size:10px">${esc(ctx.model)}</span>` : '') +
+          `</div>` +
+          `<div class="ctx-summary-row">` +
+          `<strong class="ctx-used-pct">${ctx.usedPct}% used</strong>` +
+          `<span class="muted mono" style="font-size:11px">${esc(fmtCtxTok(ctx.used))} of ${esc(fmtCtxTok(ctx.limit))} tokens</span>` +
+          `</div>` +
+          `<div class="ctx-bar-track">` +
+          `<div class="ctx-seg-inst" style="width:${instPct.toFixed(2)}%"></div>` +
+          `<div class="ctx-seg-conv" style="width:${convPct.toFixed(2)}%"></div>` +
+          `</div>` +
+          `<div class="ctx-rows">` +
+          `<div class="ctx-row"><span class="ctx-dot inst"></span><span class="ctx-lbl">Instructions and tools</span><span class="ctx-val mono">${esc(fmtCtxTok(ctx.instructions))}</span></div>` +
+          `<div class="ctx-row"><span class="ctx-dot conv"></span><span class="ctx-lbl">Conversation</span><span class="ctx-val mono">${esc(fmtCtxTok(ctx.conversation))}</span></div>` +
+          `<div class="ctx-row"><span class="ctx-dot free"></span><span class="ctx-lbl">Free</span><span class="ctx-val mono">${esc(fmtCtxTok(ctx.free))}</span></div>` +
+          `</div>`;
+      } else {
+        ctxSlot.innerHTML =
+          `<div class="popover-head" style="padding:2px 2px 4px">` +
+          `<span class="popover-title muted" style="font-size:11.5px;font-weight:500">Context Window</span>` +
+          `</div>` +
+          `<p class="muted" style="font-size:11px;margin:2px 2px 4px">Open a conversation in <strong>Steps</strong> to see its live context breakdown.</p>`;
+      }
+    }
+
+    const qSlot = document.getElementById('usage-quota-slot');
+    if (qSlot) {
+      if (!usageData) {
+        qSlot.innerHTML = `<p class="muted" style="font-size:11px;margin:4px 2px">${usageLoading ? 'Loading quota…' : 'Quota unavailable'}</p>`;
+      } else if (!usageData.ok || !Array.isArray(usageData.groups) || !usageData.groups.length) {
+        qSlot.innerHTML = `<p class="muted" style="font-size:11px;margin:4px 2px">${esc(usageData.error || 'No quota data (sign in via agy CLI).')}</p>`;
+      } else {
+        qSlot.innerHTML = usageData.groups.map((g) => (
+          `<div class="usage-group">` +
+          `<div class="usage-group-title">${esc(g.name)}</div>` +
+          (g.buckets || []).map((b) => {
+            const eta = b.disabled ? '' : fmtResetEta(b.resetTs);
+            const pctCls = b.disabled ? 'disabled' : (b.remainingPct <= 15 ? 'warn' : '');
+            const pctTxt = b.disabled ? '0% left' : `${b.remainingPct}% left`;
+            return (
+              `<div class="usage-bucket-row" title="${esc(b.description || '')}">` +
+              `<div class="usage-bucket-left">` +
+              `<div class="usage-bucket-lbl">${esc(b.label)}</div>` +
+              (eta ? `<div class="usage-bucket-eta">${esc(eta)}</div>` : '') +
+              `</div>` +
+              `<div class="usage-bucket-right">` +
+              `<span class="usage-pct mono ${pctCls}">${b.disabled ? 'disabled' : esc(pctTxt)}</span>` +
+              renderUsageRingSvg(b.disabled ? 0 : b.remainingPct, { size: 17, disabled: b.disabled }) +
+              `</div>` +
+              `</div>`
+            );
+          }).join('') +
+          `</div>`
+        )).join('');
+      }
+    }
+  }
+
+  function openUsagePopover() {
+    const menu = document.getElementById('usage-menu');
+    const btn = document.getElementById('usage-btn');
+    if (!menu || !btn) return;
+    document.querySelectorAll('.popover').forEach((p) => { if (p !== menu) p.classList.add('hidden'); });
+    menu.classList.remove('hidden');
+    btn.setAttribute('aria-expanded', 'true');
+    renderUsageWidget();
+    fetchModelUsage(false);
+  }
+
+  function closeUsagePopover() {
+    const menu = document.getElementById('usage-menu');
+    const btn = document.getElementById('usage-btn');
+    if (menu) menu.classList.add('hidden');
+    if (btn) btn.setAttribute('aria-expanded', 'false');
+  }
+
+  function initUsagePopover() {
+    const btn = document.getElementById('usage-btn');
+    const menu = document.getElementById('usage-menu');
+    if (!btn || !menu) return;
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const willOpen = menu.classList.contains('hidden');
+      if (willOpen) openUsagePopover();
+      else closeUsagePopover();
+    });
+    document.getElementById('usage-refresh-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      fetchModelUsage(true);
+    });
+  }
 
   // ---------------------------------------------------------------------------
   // 1. Slash Commands & Skills Autocomplete Palette
@@ -812,6 +1010,7 @@
     wireAgyModalEvents();
     wireNewProjectModalEvents();
     initBridgePopover();
+    initUsagePopover();
   }
 
   Object.assign(SS, {
@@ -819,13 +1018,18 @@
     closeAgyModal,
     closeNewProjectModal,
     closeSlashPalette,
+    closeUsagePopover,
+    fetchModelUsage,
+    fmtCtxTok,
     initAgyExtras,
     isAgyModalOpen,
     loadSlashCommands,
     openAgyModal,
     openNewProjectModal,
+    openUsagePopover,
     refreshBridgeStatus,
     renderAttachmentChips,
+    renderUsageWidget,
     uploadFilesToServer,
     wireDropAndPaste,
   });

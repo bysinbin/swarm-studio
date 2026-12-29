@@ -13,7 +13,9 @@
     closeAgyModal,
     closeNewProjectModal,
     closeSlashPalette,
+    closeUsagePopover,
     esc,
+    fetchModelUsage,
     fmtNum,
     fmtRel,
     getCurrentConvId,
@@ -26,6 +28,7 @@
     loadSlashCommands,
     openAgyModal,
     openNewProjectModal,
+    openUsagePopover,
     rebuildAllMessages,
     rebuildAllSessionSteps,
     renderAttachmentChips,
@@ -41,6 +44,7 @@
     renderOrgDiagram,
     renderSessionsTab,
     renderTimelineTab,
+    renderUsageWidget,
     setIncludeConversations,
     setLastSwarmId,
     state,
@@ -827,6 +831,8 @@
       openNewProjectModal();
     } else if (evt.type === 'openAgyPty') {
       openAgyModal({ cwd: evt.cwd || '', autoStart: false });
+    } else if (evt.type === 'openUsage') {
+      openUsagePopover();
     }
   }
 
@@ -919,6 +925,7 @@
         ? `${state.sessionsRunningCount}`
         : String(state.sessions.length);
     }
+    if (typeof renderUsageWidget === 'function') renderUsageWidget();
 
     const strip = $('pulse-status-strip');
     if (strip) {
@@ -1217,6 +1224,7 @@
           await fetchSessionsList();
         }
       }
+      if (pollTick % 28 === 0) fetchModelUsage(false);
     }, 2200);
   }
 
@@ -1531,8 +1539,9 @@
     });
 
     document.addEventListener('click', (e) => {
-      if (!e.target.closest('.switcher-wrap') && !e.target.closest('.theme-wrap') && !e.target.closest('.bridge-wrap')) {
+      if (!e.target.closest('.switcher-wrap') && !e.target.closest('.theme-wrap') && !e.target.closest('.bridge-wrap') && !e.target.closest('.usage-wrap')) {
         closeAllPopovers();
+        closeUsagePopover();
         $('bridge-menu')?.classList.add('hidden');
         $('bridge-btn')?.setAttribute('aria-expanded', 'false');
       } else {
@@ -1547,6 +1556,9 @@
         if (!e.target.closest('.bridge-wrap')) {
           $('bridge-menu')?.classList.add('hidden');
           $('bridge-btn')?.setAttribute('aria-expanded', 'false');
+        }
+        if (!e.target.closest('.usage-wrap')) {
+          closeUsagePopover();
         }
       }
     });
@@ -1681,6 +1693,7 @@
         if (e.key === 'Escape') {
           e.target.blur();
           closeAllPopovers();
+          closeUsagePopover();
           closeSlashPalette();
           closeNewChatModal();
           closeNewProjectModal();
@@ -1692,6 +1705,7 @@
       }
       if (e.key === 'Escape') {
         closeAllPopovers();
+        closeUsagePopover();
         closeSlashPalette();
         $('raw-modal')?.classList.add('hidden');
         closeNewChatModal();
@@ -1731,6 +1745,7 @@
       switchTab(state.tab);
       fetchRuntimeInfo();
       loadSlashCommands();
+      fetchModelUsage(false);
       await fetchSwarmsList();
       if (state.includeConversations || state.tab === 'sessions') {
         fetchSessionsList().then(() => {

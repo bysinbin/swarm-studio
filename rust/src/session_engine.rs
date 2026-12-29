@@ -715,6 +715,8 @@ pub fn get_session_snapshot(conv_id: &str, tail: usize, before: usize, client_et
     let mut checklist_runs: Vec<(String, Value)> = Vec::new();
     let mut live_focus: Option<Value> = None;
     let mut latest_thinking: Option<Value> = None;
+    let mut first_planner_in: i64 = 0;
+    let mut latest_ctx: Option<(i64, String, usize)> = None;
 
     for (i, line) in raw.lines().enumerate() {
         let t = line.trim();
@@ -802,6 +804,15 @@ pub fn get_session_snapshot(conv_id: &str, tail: usize, before: usize, client_et
             }
             "PLANNER_RESPONSE" => {
                 planner_turns += 1;
+                let ctx_used = in_t + cache_t + out_t;
+                if ctx_used > 0 {
+                    let first_sum = in_t + cache_t;
+                    if first_planner_in == 0 && first_step_index == Some(0) && (4_000..=65_000).contains(&first_sum) {
+                        first_planner_in = first_sum;
+                    }
+                    let mdl = if !model_raw.is_empty() { model_raw } else { latest_model.as_str() };
+                    latest_ctx = Some((ctx_used, mdl.to_string(), step_index));
+                }
                 let calls = step.get("tool_calls").and_then(|v| v.as_array()).cloned().unwrap_or_default();
                 planner_calls = calls.clone();
                 planner_index = Some(step_index as i64);
@@ -1101,6 +1112,43 @@ pub fn get_session_snapshot(conv_id: &str, tail: usize, before: usize, client_et
         Vec::new()
     };
 
+    let context_window: Value = if let Some((used, mdl, s_idx)) = latest_ctx {
+        if used > 0 {
+            let ml = mdl.to_lowercase();
+            let limit: i64 = if ml.contains("claude") {
+                200_000
+            } else if ml.contains("gpt") {
+                256_000
+            } else {
+                512_000
+            };
+            let instructions = if first_planner_in > 0 {
+                used.min(first_planner_in)
+            } else if used > 26_000 {
+                26_000
+            } else {
+                ((used as f64) * 0.25).round() as i64
+            };
+            let conversation = (used - instructions).max(0);
+            let free = (limit - used).max(0);
+            let used_pct = (((used as f64) / (limit as f64)) * 100.0).round().clamp(0.0, 100.0) as i64;
+            json!({
+                "used": used,
+                "limit": limit,
+                "usedPct": used_pct,
+                "instructions": instructions,
+                "conversation": conversation,
+                "free": free,
+                "model": humanize_model(&mdl),
+                "stepIndex": s_idx,
+            })
+        } else {
+            Value::Null
+        }
+    } else {
+        Value::Null
+    };
+
     let total_visible = steps.len();
     let end = if before > 0 { before.min(total_visible) } else { total_visible };
     let start = end.saturating_sub(safe_tail);
@@ -1245,6 +1293,7 @@ pub fn get_session_snapshot(conv_id: &str, tail: usize, before: usize, client_et
             "updatedAt": updated_at,
             "toolBreakdown": tool_breakdown_json,
         },
+        "contextWindow": context_window,
         "checklist": checklist,
         "checklistHistory": checklist_history,
         "liveFocus": live_focus,
