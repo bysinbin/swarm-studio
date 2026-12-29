@@ -30,13 +30,16 @@ import {
 const LS_LIST_TTL_MS = 2500;
 const LS_GET_TTL_MS = 1500;
 const DISK_SCAN_TTL_MS = 4000;
-const DISK_ACTIVE_MAX_AGE_MS = 3 * 60 * 1000;
+const DISK_ACTIVE_MAX_AGE_MS = 5 * 60 * 1000;
 const HEAD_READ_BYTES = 12 * 1024;
 const MAX_FULL_READ_BYTES = 12 * 1024 * 1024;
 const LARGE_TAIL_BYTES = 2 * 1024 * 1024;
 const RAW_TAIL_BYTES = 180 * 1024;
 const STEP_TEXT_CAP = 4000;
 const STEP_THINKING_CAP = 2500;
+const META_TOOLS = new Set(['update_focus', 'update_steps']);
+
+const swarmMembersCache = new Map();
 
 function resolveSessionStatus({ lsRunState = '', tr = null, now = Date.now() } = {}) {
   if (lsRunState === 'RUN_STATE_RUNNING' || lsRunState === 'RUN_STATE_CANCELLING') {
@@ -47,10 +50,65 @@ function resolveSessionStatus({ lsRunState = '', tr = null, now = Date.now() } =
     return hasError ? 'error' : 'waiting';
   }
   // Disk-only fallback (no authoritative runState from ConversationService)
-  if (tr && tr.key !== 'none' && !tr.idle && tr.mtime > 0 && now - tr.mtime <= DISK_ACTIVE_MAX_AGE_MS) {
-    return 'working';
+  if (tr && tr.key !== 'none') {
+    if (tr.background === true) return 'working';
+    if (!tr.idle && tr.mtime > 0 && now - tr.mtime <= DISK_ACTIVE_MAX_AGE_MS) {
+      return 'working';
+    }
   }
   return hasError ? 'error' : 'waiting';
+}
+
+function readLiveSwarmWorkers(appData, convId, now = Date.now()) {
+  const membersPath = brainPath(appData, convId, '.system_generated', 'swarm', 'members.json');
+  if (!membersPath || !okBrainFile(appData, membersPath)) return [];
+  const st = statOf(membersPath);
+  if (st.size <= 0) return [];
+  const key = `${st.mtime}:${st.size}:${st.ino}`;
+  let roster = swarmMembersCache.get(membersPath);
+  if (!roster || roster.key !== key) {
+    try {
+      const parsed = JSON.parse(readFileSync(membersPath, 'utf-8'));
+      const rawMembers = parsed && typeof parsed.members === 'object' ? parsed.members : {};
+      const entries = Object.entries(rawMembers)
+        .filter(([, m]) => m && typeof m === 'object' && !m.killed && m.conversation_id && m.conversation_id !== convId)
+        .map(([name, m]) => ({
+          name,
+          role: m.role || 'worker',
+          conversation_id: String(m.conversation_id),
+          model: typeof m.model === 'string' ? m.model : '',
+          task: typeof m.task === 'string' ? m.task : '',
+        }));
+      roster = { key, entries };
+      lruSet(swarmMembersCache, membersPath, roster, 64);
+    } catch {
+      return [];
+    }
+  }
+
+  const workers = roster.entries.map((entry) => {
+    const wTr = summarizeTranscript(appData, entry.conversation_id, false);
+    const status = resolveSessionStatus({ tr: wTr, now });
+    return {
+      id: entry.conversation_id,
+      role: entry.name,
+      typeName: entry.role,
+      kind: 'swarm-worker',
+      status,
+      steps: wTr.steps || 0,
+      activity: wTr.activity || oneLine(entry.task || '', 90),
+      modelLabel: humanizeModel(entry.model || ''),
+      updatedAt: wTr.mtime || 0,
+    };
+  });
+
+  workers.sort((a, b) => {
+    const ar = a.status === 'working' ? 0 : a.status === 'error' ? 1 : 2;
+    const br = b.status === 'working' ? 0 : b.status === 'error' ? 1 : 2;
+    if (ar !== br) return ar - br;
+    return b.updatedAt - a.updatedAt;
+  });
+  return workers;
 }
 
 const USER_REQ_RE = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i;
@@ -227,7 +285,7 @@ function readSessionHead(appData, convId, st) {
 
 export async function listSessions({
   currentConvId = '',
-  includeSwarms = false,
+  includeSwarms = true,
   includeSubagents = false,
   limit = 80,
 } = {}) {
@@ -298,7 +356,27 @@ export async function listSessions({
 
     const tr = disk ? summarizeTranscript(disk.appData, id, false) : null;
     const lsRunState = lsMeta?.state?.runState || '';
-    const status = resolveSessionStatus({ lsRunState, tr, now });
+    let status = resolveSessionStatus({ lsRunState, tr, now });
+    let activity = tr?.activity || '';
+    let activityKind = tr?.activityKind || '';
+    let effUpdatedAt = updatedAt;
+    let activeWorkersCount = 0;
+    let liveWorkersCount = 0;
+
+    if (isSwarm && disk) {
+      const liveWorkers = readLiveSwarmWorkers(disk.appData, id, now);
+      liveWorkersCount = liveWorkers.length;
+      const activeWorkers = liveWorkers.filter((w) => w.status === 'working');
+      activeWorkersCount = activeWorkers.length;
+      if (activeWorkers.length > 0) {
+        status = 'working';
+        effUpdatedAt = Math.max(effUpdatedAt, ...activeWorkers.map((w) => w.updatedAt || 0));
+        if (!activity || META_TOOLS.has(activity)) {
+          activity = `@${activeWorkers[0].role}: ${activeWorkers[0].activity || 'Working…'}`;
+          activityKind = 'worker';
+        }
+      }
+    }
 
     if (status === 'working') running++;
     else if (status === 'error') error++;
@@ -320,8 +398,10 @@ export async function listSessions({
       status,
       runState: lsRunState,
       steps: tr?.steps || 0,
-      activity: tr?.activity || '',
-      activityKind: tr?.activityKind || '',
+      activity,
+      activityKind,
+      activeWorkersCount,
+      liveWorkersCount,
       modelLabel,
       pinned: Boolean(lsMeta?.annotations?.pinned),
       starred: Boolean(lsMeta?.annotations?.starred),
@@ -332,7 +412,7 @@ export async function listSessions({
       isSubagent,
       parentId,
       createdAt: lsMeta?.metadata?.createTime ? Date.parse(lsMeta.metadata.createTime) || head.createdAt : head.createdAt,
-      updatedAt,
+      updatedAt: effUpdatedAt,
       transcriptBytes: disk?.size || 0,
     });
   }
@@ -600,6 +680,7 @@ function parseSessionTranscript(appData, convId, st) {
         text: clipText(content, STEP_TEXT_CAP),
         toolName,
         toolSummary,
+        isMetaTool: !isErr && META_TOOLS.has(toolName),
         exitCode,
         toolCalls: [],
         subagentId,
@@ -724,11 +805,14 @@ export async function getSessionSnapshot(convId, {
   if (!loc || loc.st.size <= 0) return null;
 
   const { appData, st } = loc;
+  const now = Date.now();
   const lsConv = await fetchLsConversation(safeId);
   const lsRunState = lsConv?.state?.runState || '';
+  const liveWorkers = readLiveSwarmWorkers(appData, safeId, now);
+  const workersSig = liveWorkers.map((w) => `${w.role}:${w.status}:${w.updatedAt}`).join(',');
   const safeTail = Math.max(20, Math.min(400, Number(tail) || 120));
   const safeBefore = Math.max(0, Number(before) || 0);
-  const nextEtag = `${st.mtime}:${st.size}:${st.ino}:${lsRunState}:${safeTail}:${safeBefore}`;
+  const nextEtag = `${st.mtime}:${st.size}:${st.ino}:${lsRunState}:${workersSig}:${safeTail}:${safeBefore}`;
 
   if (etag && etag === nextEtag) {
     return { unchanged: true, etag: nextEtag };
@@ -743,12 +827,12 @@ export async function getSessionSnapshot(convId, {
   const start = Math.max(0, end - safeTail);
   const slice = parsed.steps.slice(start, end);
 
-  const now = Date.now();
-  const subagents = parsed.subagentMeta.map((sub) => {
+  const histSubs = parsed.subagentMeta.map((sub) => {
     const subTr = summarizeTranscript(appData, sub.id, false);
     const stName = resolveSessionStatus({ tr: subTr, now });
     return {
       ...sub,
+      kind: 'subagent',
       status: stName,
       steps: subTr.steps || 0,
       activity: subTr.activity || '',
@@ -756,7 +840,37 @@ export async function getSessionSnapshot(convId, {
     };
   });
 
-  const status = resolveSessionStatus({ lsRunState, tr, now });
+  // Merge live swarm workers (first, active-sorted) with historical invoke_subagent items
+  const seenSub = new Set();
+  const subagents = [];
+  for (const w of [...liveWorkers, ...histSubs]) {
+    if (!w?.id || seenSub.has(w.id)) continue;
+    seenSub.add(w.id);
+    subagents.push(w);
+  }
+  subagents.sort((a, b) => {
+    const ar = a.status === 'working' ? 0 : a.status === 'error' ? 1 : 2;
+    const br = b.status === 'working' ? 0 : b.status === 'error' ? 1 : 2;
+    if (ar !== br) return ar - br;
+    const ak = a.kind === 'swarm-worker' ? 0 : 1;
+    const bk = b.kind === 'swarm-worker' ? 0 : 1;
+    if (ak !== bk) return ak - bk;
+    return b.updatedAt - a.updatedAt;
+  });
+
+  let status = resolveSessionStatus({ lsRunState, tr, now });
+  let activity = tr.activity || '';
+  let activityKind = tr.activityKind || '';
+  let activeWorkerName = '';
+  const activeSub = subagents.find((s) => s.status === 'working');
+  if (activeSub && status !== 'working') {
+    status = 'working';
+    activeWorkerName = activeSub.role;
+    if (!activity || META_TOOLS.has(activity)) {
+      activity = `@${activeSub.role}: ${activeSub.activity || 'Working…'}`;
+      activityKind = 'worker';
+    }
+  }
 
   const title =
     lsConv?.annotations?.title ||
@@ -776,8 +890,9 @@ export async function getSessionSnapshot(convId, {
     tags: Array.isArray(lsConv?.annotations?.tags) ? lsConv.annotations.tags : [],
     status,
     runState: lsRunState,
-    activity: tr.activity || '',
-    activityKind: tr.activityKind || '',
+    activity,
+    activityKind,
+    activeWorkerName,
     stats: parsed.stats,
     subagents,
     artifacts: listSessionArtifacts(appData, safeId),
@@ -787,7 +902,11 @@ export async function getSessionSnapshot(convId, {
     totalVisibleSteps: totalVisible,
     steps: slice,
     etag: nextEtag,
-    updatedAt: Math.max(st.mtime || 0, lsConv?.state?.updateTime ? Date.parse(lsConv.state.updateTime) || 0 : 0),
+    updatedAt: Math.max(
+      st.mtime || 0,
+      lsConv?.state?.updateTime ? Date.parse(lsConv.state.updateTime) || 0 : 0,
+      activeSub?.updatedAt || 0
+    ),
   };
 }
 

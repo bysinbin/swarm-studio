@@ -125,7 +125,7 @@ function createHandlers(defaultConvFn) {
       const conv = data.conversationId || defaultConvFn() || '';
       return listSessions({
         currentConvId: conv,
-        includeSwarms: data.includeSwarms === '1' || data.includeSwarms === 'true',
+        includeSwarms: data.includeSwarms !== '0' && data.includeSwarms !== 'false',
         includeSubagents: data.includeSubagents === '1' || data.includeSubagents === 'true',
         limit: Number(data.limit) || 80,
       });

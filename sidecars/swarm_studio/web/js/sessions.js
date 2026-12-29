@@ -84,10 +84,13 @@
   }
 
   function matchesStepFilter(st) {
-    if (state.sessionStepType === 'user' && st.category !== 'user') return false;
-    if (state.sessionStepType === 'model' && st.category !== 'model') return false;
-    if (state.sessionStepType === 'tool' && st.category !== 'tool') return false;
-    if (state.sessionStepType === 'error' && st.category !== 'error') return false;
+    if (state.sessionStepType === 'chat') {
+      const isChat = st.category === 'user' || (st.category === 'model' && (Boolean(st.text) || (st.toolCalls && st.toolCalls.length > 0)));
+      if (!isChat) return false;
+    } else if (state.sessionStepType === 'user' && st.category !== 'user') return false;
+    else if (state.sessionStepType === 'model' && st.category !== 'model') return false;
+    else if (state.sessionStepType === 'tool' && st.category !== 'tool') return false;
+    else if (state.sessionStepType === 'error' && st.category !== 'error') return false;
     if (state.sessionStepSearch) {
       const q = state.sessionStepSearch.toLowerCase();
       const toolCallsStr = (st.toolCalls || []).map((tc) => `${tc.name} ${tc.summary} ${tc.role}`).join(' ');
@@ -156,7 +159,9 @@
         `<span class="mono">${fmtNum(s.steps)} steps</span>` +
         (s.modelLabel ? `<span class="badge model" style="padding:0 5px;font-size:9.5px">${esc(s.modelLabel)}</span>` : '') +
         (s.isCurrent ? `<span class="badge role" style="padding:0 5px;font-size:9.5px">current</span>` : '') +
-        (s.isSwarm ? `<span class="badge" style="padding:0 5px;font-size:9.5px">swarm</span>` : '') +
+        (s.activeWorkersCount > 0
+          ? `<span class="badge done" style="padding:0 5px;font-size:9.5px">${s.activeWorkersCount} active</span>`
+          : (s.isSwarm ? `<span class="badge" style="padding:0 5px;font-size:9.5px">swarm</span>` : '')) +
         `<span class="spacer"></span>` +
         `<span>${esc(fmtRel(s.updatedAt))}</span>` +
         `</div>` +
@@ -203,11 +208,30 @@
         `</div>`
       : '';
 
+    const activeWorkers = (snap.subagents || []).filter((s) => s.status === 'working');
+    const activeWorkersBannerHtml = activeWorkers.length
+      ? `<div class="active-workers-banner">` +
+        activeWorkers.map((w) => (
+          `<button type="button" class="active-worker-card" data-drill-sub="${esc(w.id)}">` +
+          `<div class="active-worker-top">` +
+          `<span class="state-dot working"></span>` +
+          `<strong>@${esc(w.role || w.id.slice(0, 8))}</strong>` +
+          `<span class="badge done" style="height:18px;font-size:9.5px;padding:0 6px">${w.kind === 'swarm-worker' ? 'swarm worker' : 'subagent'}</span>` +
+          `<span class="muted mono" style="font-size:10.5px">${fmtNum(w.steps)} steps</span>` +
+          `<span class="spacer"></span>` +
+          `<span class="active-worker-cta">Inspect steps →</span>` +
+          `</div>` +
+          (w.activity ? `<div class="active-worker-act activity-shimmer">${esc(w.activity)}</div>` : '') +
+          `</button>`
+        )).join('') +
+        `</div>`
+      : '';
+
     const subagentsHtml = (snap.subagents || []).length
       ? `<div class="session-chips-row">` +
-        `<span class="session-row-label">Subagents (${snap.subagents.length})</span>` +
+        `<span class="session-row-label">${snap.isSwarm ? 'Workers & Subagents' : 'Subagents'} (${snap.subagents.length})</span>` +
         snap.subagents.map((sub) => (
-          `<button type="button" class="subagent-chip ${esc(sub.status)}" data-drill-sub="${esc(sub.id)}" title="${esc(sub.role)} (${esc(statusLabel(sub.status))} · ${sub.steps} steps)">` +
+          `<button type="button" class="subagent-chip ${esc(sub.status)}" data-drill-sub="${esc(sub.id)}" title="${esc(sub.role)} (${esc(statusLabel(sub.status))} · ${sub.steps} steps${sub.activity ? ' · ' + sub.activity : ''})">` +
           `<span class="state-dot ${statusDotClass(sub.status)}"></span>` +
           `<span>${esc(sub.role || sub.id.slice(0, 8))}</span>` +
           `<span class="chip-count mono">${sub.steps}</span>` +
@@ -253,6 +277,7 @@
       `<div class="session-kpi" title="Input: ${fmtNum(toks.input)} · Cache read: ${fmtNum(toks.cacheRead)} · Output: ${fmtNum(toks.output)}"><div class="val mono">${fmtTokens(toks.total || 0)}</div><div class="lbl">Tokens</div></div>` +
       `<div class="session-kpi"><div class="val mono" style="font-size:12px">${esc(st.latestModel || '—')}</div><div class="lbl">Model</div></div>` +
       `</div>` +
+      activeWorkersBannerHtml +
       toolsHtml +
       subagentsHtml +
       artifactsHtml +
@@ -260,6 +285,20 @@
   }
 
   function renderStepCard(st, sessionId) {
+    if (st.isMetaTool && state.sessionStepType !== 'tool' && !state.sessionStepSearch) {
+      return (
+        `<article class="step-card is-meta cat-tool" data-step-key="${esc(`${st.index}:${st.type}`)}">` +
+        `<div class="step-head" style="margin-bottom:0">` +
+        `<span class="step-index mono">#${st.index}</span>` +
+        `<span class="badge step-cat-badge tool" style="font-size:9.5px">${esc(st.toolName)}</span>` +
+        `<span class="muted" style="font-size:10.5px">OK</span>` +
+        `<span class="spacer"></span>` +
+        (st.ts ? `<span class="muted mono" style="font-size:10px">${esc(fmtClockOnly(st.ts))}</span>` : '') +
+        `</div>` +
+        `</article>`
+      );
+    }
+
     const key = `${st.index}:${st.type}`;
     const expanded = state.expandedSteps.has(key);
     const catLabelMap = {
@@ -447,6 +486,7 @@
         `</div>` +
         `<div class="segmented" role="group" aria-label="Step type">` +
         `<button type="button" class="seg-btn" data-stype="all">All</button>` +
+        `<button type="button" class="seg-btn" data-stype="chat">Chat</button>` +
         `<button type="button" class="seg-btn" data-stype="user">User</button>` +
         `<button type="button" class="seg-btn" data-stype="model">Model</button>` +
         `<button type="button" class="seg-btn" data-stype="tool">Tools</button>` +

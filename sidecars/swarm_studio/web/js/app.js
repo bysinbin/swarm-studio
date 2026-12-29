@@ -192,15 +192,21 @@
         : state.sessionsApiUnavailable
         ? `<p class="muted" style="text-align:center;padding:8px;font-size:11px">Restart plugin to enable conversations API.</p>`
         : `<p class="muted" style="text-align:center;padding:8px;font-size:11px">No matching conversations.</p>`;
-      html += `<div class="switcher-section-label" style="margin-top:6px">Normal Conversations</div>${sessHtml}`;
+      html += `<div class="switcher-section-label" style="margin-top:6px">Conversations</div>${sessHtml}`;
     }
     list.innerHTML = html;
 
     list.querySelectorAll('[data-pick-swarm]').forEach((btn) => {
       btn.addEventListener('click', () => {
         closeAllPopovers();
-        if (state.tab === 'sessions') switchTab('overview');
-        selectSwarm(btn.dataset.pickSwarm);
+        const id = btn.dataset.pickSwarm;
+        if (state.tab === 'sessions') {
+          state.swarmId = id;
+          setLastSwarmId(id);
+          selectSession(id);
+          return;
+        }
+        selectSwarm(id);
       });
     });
     list.querySelectorAll('[data-pick-session]').forEach((btn) => {
@@ -769,6 +775,10 @@
       }, 2800);
     } else if (evt.type === 'selectSession') {
       selectSession(evt.id);
+    } else if (evt.type === 'inspectSession') {
+      const parent = evt.parentId ? { id: evt.parentId, title: evt.parentTitle || 'Swarm' } : null;
+      switchTab('sessions');
+      selectSession(evt.id, { pushParent: parent });
     } else if (evt.type === 'drillSubagent') {
       selectSession(evt.id, { pushParent: { id: evt.parentId, title: evt.parentTitle } });
     } else if (evt.type === 'popSessionParent') {

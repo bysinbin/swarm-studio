@@ -8,6 +8,7 @@
   const { esc, fmtNum, fmtRel, getEffectiveShowKilled, getMemberMap, state } = SS;
 
   const CHAT_ICON = `<svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 3.5h11a1 1 0 0 1 1 1v5.5a1 1 0 0 1-1 1H6.5L3 14v-3h-.5a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1Z"/></svg>`;
+  const STEPS_ICON = `<svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 3.5h11M2.5 8h7M2.5 12.5h9"/><circle cx="12.8" cy="8" r="1.5" class="fill"/></svg>`;
   const OPEN_ICON = `<svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M7 3.5H4.2a1 1 0 0 0-1 1v7.3a1 1 0 0 0 1 1h7.3a1 1 0 0 0 1-1V9"/><path d="M9.5 3h3.5v3.5M13 3L7.5 8.5"/></svg>`;
   const FILTER_ICON = `<svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3.5h12l-4.6 5.2v4.1l-2.8-1.4V8.7L2 3.5Z"/></svg>`;
 
@@ -74,6 +75,7 @@
         badges.join('') +
         `<span class="spacer"></span>` +
         `<div class="agent-actions">` +
+        (m.conversation_id ? `<button type="button" class="agent-act-btn" data-inspect-session="${esc(m.conversation_id)}" title="Inspect live steps">${STEPS_ICON}</button>` : '') +
         `<button type="button" class="agent-act-btn" data-msg-agent="${esc(m.name)}" title="Message @${esc(m.name)}">${CHAT_ICON}</button>` +
         (!compact ? `<button type="button" class="agent-act-btn" data-filter-agent="${esc(m.name)}" title="Filter board by ${esc(m.name)}">${FILTER_ICON}</button>` : '') +
         (canOpenChat ? `<button type="button" class="agent-act-btn" data-open-conv="${esc(m.conversation_id)}" title="Open conversation">${OPEN_ICON}</button>` : '') +
@@ -128,6 +130,18 @@
       if (filterBtn && container.contains(filterBtn)) {
         e.stopPropagation();
         getAction()?.({ type: 'filterBoard', agent: filterBtn.dataset.filterAgent });
+        return;
+      }
+
+      const inspectBtn = e.target.closest('[data-inspect-session]');
+      if (inspectBtn && container.contains(inspectBtn)) {
+        e.stopPropagation();
+        getAction()?.({
+          type: 'inspectSession',
+          id: inspectBtn.dataset.inspectSession,
+          parentId: state.snap?.swarmId || '',
+          parentTitle: state.snap?.title || '',
+        });
         return;
       }
 

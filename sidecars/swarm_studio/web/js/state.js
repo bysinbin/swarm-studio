@@ -138,7 +138,7 @@
 
     // Normal conversation & step tracking state
     includeConversations: safeGet(LS_INCLUDE_CHATS) !== '0',
-    sessionsIncludeSwarms: false,
+    sessionsIncludeSwarms: true,
     sessions: [],
     sessionsRunningCount: 0,
     sessionsApiUnavailable: false,

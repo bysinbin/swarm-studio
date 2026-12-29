@@ -659,6 +659,9 @@
           `<span class="muted mono" style="font-size:11px">${selectedMember.steps} steps · ${selectedMember.posts} posts</span>` +
           `</div>` +
           `<div class="filter-group">` +
+          (selectedMember.conversation_id
+            ? `<button type="button" class="btn-ghost sm active" data-g-steps="${esc(selectedMember.conversation_id)}">Live steps</button>`
+            : '') +
           `<button type="button" class="btn-ghost sm" data-g-msg="${esc(selectedMember.name)}">Message</button>` +
           `<button type="button" class="btn-ghost sm" data-g-board="${esc(selectedMember.name)}">Board posts</button>` +
           `<button type="button" class="btn-ghost sm" id="g-clear-sel">Clear</button>` +
@@ -713,6 +716,14 @@
         const name = btn.dataset.gFocus;
         state.graphSelected = state.graphSelected === name ? '' : name;
         renderGraphTab(container, onAction);
+      });
+    });
+    container.querySelector('[data-g-steps]')?.addEventListener('click', (e) => {
+      onAction?.({
+        type: 'inspectSession',
+        id: e.currentTarget.dataset.gSteps,
+        parentId: state.snap?.swarmId || '',
+        parentTitle: state.snap?.title || '',
       });
     });
     container.querySelector('[data-g-msg]')?.addEventListener('click', (e) => {
