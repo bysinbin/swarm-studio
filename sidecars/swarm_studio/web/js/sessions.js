@@ -507,9 +507,14 @@
         ? `<div class="card-subtitle" style="margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(snap.summary)}</div>`
         : '') +
       `</div>` +
+      `<div style="display:flex;align-items:center;gap:5px;flex-shrink:0">` +
+      (state.runtimeInfo?.agyPty
+        ? `<button type="button" class="btn-ghost sm" data-open-agy="${esc(snap.workspacePath || '')}" title="Open interactive agy PTY (/btw) in this project">agy PTY</button>`
+        : '') +
       (canOpen
         ? `<button type="button" class="btn-ghost sm" data-open-conv="${esc(snap.sessionId)}" style="flex-shrink:0">${OPEN_ICON}<span>Open</span></button>`
         : '') +
+      `</div>` +
       `</div>` +
       `<div class="session-kpis">` +
       `<div class="session-kpi"><div class="val mono">${fmtNum(st.totalSteps || 0)}</div><div class="lbl">Steps</div></div>` +
@@ -738,6 +743,7 @@
         `</div>` +
         `<div class="sess-project-bar">` +
         `<select id="sess-project-filter" class="sess-project-select" aria-label="Filter by project"><option value="">All projects</option></select>` +
+        `<button type="button" class="btn-ghost sm" id="sess-new-project-btn" style="padding:0 7px" title="Add new project folder">+</button>` +
         `<button type="button" class="btn-ghost sm ${state.sessionsGroupByProject ? 'active' : ''}" id="sess-group-btn" title="Group conversations by project">By project</button>` +
         `</div>` +
         `<div class="sess-sidebar-controls">` +
@@ -822,6 +828,10 @@
         });
       });
 
+      container.querySelector('#sess-new-project-btn')?.addEventListener('click', () => {
+        container.__ssSessAction?.({ type: 'openNewProject' });
+      });
+
       container.querySelector('#sess-project-filter')?.addEventListener('change', (e) => {
         state.sessionProjectFilter = e.target.value;
         renderSessionListSlot(container);
@@ -853,6 +863,11 @@
           renderSessionListSlot(container);
           return;
         }
+        const openAgyBtn = e.target.closest('[data-open-agy]');
+        if (openAgyBtn) {
+          container.__ssSessAction?.({ type: 'openAgyPty', cwd: openAgyBtn.dataset.openAgy || '' });
+          return;
+        }
         const openBtn = e.target.closest('[data-open-conv]');
         if (openBtn) {
           e.stopPropagation();
@@ -869,6 +884,11 @@
         const backBtn = e.target.closest('#sess-back-parent');
         if (backBtn) {
           container.__ssSessAction?.({ type: 'popSessionParent' });
+          return;
+        }
+        const openAgyBtn = e.target.closest('[data-open-agy]');
+        if (openAgyBtn) {
+          container.__ssSessAction?.({ type: 'openAgyPty', cwd: openAgyBtn.dataset.openAgy || '' });
           return;
         }
         const openBtn = e.target.closest('[data-open-conv]');

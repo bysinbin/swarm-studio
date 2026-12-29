@@ -8,18 +8,27 @@
     apiGet,
     apiPost,
     applyTheme,
+    attachSlashPalette,
     clearMarkdownCache,
+    closeAgyModal,
+    closeNewProjectModal,
+    closeSlashPalette,
     esc,
     fmtNum,
     fmtRel,
     getCurrentConvId,
     getLastSwarmId,
+    initAgyExtras,
     isGraphInteracting,
     isTimelineScrubbing,
     loadEarlier,
     loadEarlierSessionSteps,
+    loadSlashCommands,
+    openAgyModal,
+    openNewProjectModal,
     rebuildAllMessages,
     rebuildAllSessionSteps,
+    renderAttachmentChips,
     renderBoardTab,
     renderCompactBoard,
     renderCompactHierarchy,
@@ -37,6 +46,8 @@
     state,
     stopReplayTimer,
     toggleReplayPlay,
+    uploadFilesToServer,
+    wireDropAndPaste,
   } = SS;
 
   const $ = (id) => document.getElementById(id);
@@ -46,6 +57,8 @@
   let lastTabSig = { tab: '', sig: '' };
   let prismScrubbing = false;
   let prismSliderRaf = 0;
+  let composerAttachments = [];
+  let ncAttachments = [];
 
   function showFatal(err) {
     const el = $('loading-state');
@@ -73,6 +86,7 @@
     wrap.appendChild(el);
     setTimeout(() => el.remove(), 3200);
   }
+  SS.showToast = showToast;
 
   function renderThemeMenu() {
     const cardsEl = $('theme-cards');
@@ -809,6 +823,10 @@
       });
     } else if (evt.type === 'openNewChat') {
       openNewChatModal(evt.projectId || '');
+    } else if (evt.type === 'openNewProject') {
+      openNewProjectModal();
+    } else if (evt.type === 'openAgyPty') {
+      openAgyModal({ cwd: evt.cwd || '', autoStart: false });
     }
   }
 
@@ -1291,14 +1309,17 @@
       if (pill) {
         if (info.mode === 'web') {
           pill.classList.remove('hidden');
-          pill.textContent = info.lsConnected ? 'Web · Live' : 'Web · Disk';
+          const prefix = info.engine === 'rust' ? 'Rust' : 'Web';
+          pill.textContent = `${prefix} · ${info.lsConnected ? 'Live' : 'Disk'}`;
           pill.title = info.lsConnected
-            ? 'Running as Standalone Web App (connected to Antigravity)'
-            : 'Running as Standalone Web App (read-only disk mode)';
+            ? `Running via ${prefix} runtime (connected to Antigravity)`
+            : `Running via ${prefix} runtime (disk read${info.agyPty ? ' + live agy ConPTY' : ''})`;
         } else {
           pill.classList.add('hidden');
         }
       }
+      $('bridge-wrap')?.classList.toggle('hidden', !info.bridgeSupported);
+      $('agy-pty-btn')?.classList.toggle('hidden', !(info.agyPty || info.agyInstalled));
     } catch {
       // Ignore health probe errors.
     }
@@ -1322,8 +1343,20 @@
     projSel.value = [...projSel.options].some((o) => o.value === pick) ? pick : (projSel.options[0]?.value || 'outside-of-project');
     if ($('nc-title')) $('nc-title').value = '';
     if ($('nc-prompt')) $('nc-prompt').value = '';
+    ncAttachments = [];
+    renderAttachmentChips($('nc-attachments'), ncAttachments, removeNcAttachment);
     modal.classList.remove('hidden');
     setTimeout(() => $('nc-prompt')?.focus(), 20);
+  }
+
+  function removeNcAttachment(idx) {
+    ncAttachments.splice(idx, 1);
+    renderAttachmentChips($('nc-attachments'), ncAttachments, removeNcAttachment);
+  }
+
+  function removeComposerAttachment(idx) {
+    composerAttachments.splice(idx, 1);
+    renderAttachmentChips($('composer-attachments'), composerAttachments, removeComposerAttachment);
   }
 
   function closeNewChatModal() {
@@ -1344,8 +1377,16 @@
       submitBtn.textContent = 'Creating…';
     }
     try {
-      const res = await apiPost('/api/sessions/create', { projectId, model, title, prompt });
+      const res = await apiPost('/api/sessions/create', {
+        projectId,
+        model,
+        title,
+        prompt,
+        attachments: ncAttachments.map((a) => a.path),
+      });
       const convId = res?.conversation?.id || '';
+      ncAttachments = [];
+      renderAttachmentChips($('nc-attachments'), ncAttachments, removeNcAttachment);
       closeNewChatModal();
       showToast(title ? `Created "${title}"` : 'Conversation created', 'ok');
       await fetchSessionsList();
@@ -1400,19 +1441,30 @@
     const input = $('composer-input');
     const btn = $('composer-send');
     const text = (input?.value || '').trim();
-    if (!text) return;
+    if (!text && !composerAttachments.length) return;
 
     if (!window.sidecar?.agent?.sendMessage) {
       showToast('Direct messaging requires Antigravity side pane.', 'error');
       return;
     }
 
+    const attPaths = composerAttachments.map((a) => a.path);
+    const fullTextForNative = attPaths.length
+      ? `${text}\n\n${attPaths.map((p) => `[Attached file: ${p}]`).join('\n')}`.trim()
+      : text;
+
     if (state.tab === 'sessions' && state.sessionSnap) {
       const targetId = $('composer-target')?.value || state.sessionSnap.sessionId;
       btn.disabled = true;
       try {
-        await window.sidecar.agent.sendMessage(text, targetId);
+        if (window.sidecar.standalone) {
+          await window.sidecar.agent.sendMessage(text, targetId, { attachments: attPaths });
+        } else {
+          await window.sidecar.agent.sendMessage(fullTextForNative, targetId);
+        }
         input.value = '';
+        composerAttachments = [];
+        renderAttachmentChips($('composer-attachments'), composerAttachments, removeComposerAttachment);
         showToast('Sent to conversation', 'ok');
       } catch (err) {
         showToast(err?.message || 'Message failed', 'error');
@@ -1432,8 +1484,14 @@
 
     btn.disabled = true;
     try {
-      await window.sidecar.agent.sendMessage(text, target.conversation_id);
+      if (window.sidecar.standalone) {
+        await window.sidecar.agent.sendMessage(text, target.conversation_id, { attachments: attPaths });
+      } else {
+        await window.sidecar.agent.sendMessage(fullTextForNative, target.conversation_id);
+      }
       input.value = '';
+      composerAttachments = [];
+      renderAttachmentChips($('composer-attachments'), composerAttachments, removeComposerAttachment);
       showToast(`Sent to @${target.name}`, 'ok');
     } catch (err) {
       showToast(err?.message || 'Message failed', 'error');
@@ -1473,14 +1531,23 @@
     });
 
     document.addEventListener('click', (e) => {
-      if (!e.target.closest('.switcher-wrap') && !e.target.closest('.theme-wrap')) {
+      if (!e.target.closest('.switcher-wrap') && !e.target.closest('.theme-wrap') && !e.target.closest('.bridge-wrap')) {
         closeAllPopovers();
-      } else if (!e.target.closest('.switcher-wrap')) {
-        $('swarm-switcher-menu')?.classList.add('hidden');
-        $('swarm-switcher-btn')?.setAttribute('aria-expanded', 'false');
-      } else if (!e.target.closest('.theme-wrap')) {
-        $('theme-menu')?.classList.add('hidden');
-        $('theme-btn')?.setAttribute('aria-expanded', 'false');
+        $('bridge-menu')?.classList.add('hidden');
+        $('bridge-btn')?.setAttribute('aria-expanded', 'false');
+      } else {
+        if (!e.target.closest('.switcher-wrap')) {
+          $('swarm-switcher-menu')?.classList.add('hidden');
+          $('swarm-switcher-btn')?.setAttribute('aria-expanded', 'false');
+        }
+        if (!e.target.closest('.theme-wrap')) {
+          $('theme-menu')?.classList.add('hidden');
+          $('theme-btn')?.setAttribute('aria-expanded', 'false');
+        }
+        if (!e.target.closest('.bridge-wrap')) {
+          $('bridge-menu')?.classList.add('hidden');
+          $('bridge-btn')?.setAttribute('aria-expanded', 'false');
+        }
       }
     });
 
@@ -1511,12 +1578,55 @@
         submitNewChat();
       }
     });
-
-    $('nc-prompt')?.addEventListener('keydown', (e) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-        e.preventDefault();
-        submitNewChat();
+    $('nc-new-project-btn')?.addEventListener('click', () => {
+      closeNewChatModal();
+      openNewProjectModal();
+    });
+    $('nc-attach-btn')?.addEventListener('click', () => $('nc-file-input')?.click());
+    $('nc-file-input')?.addEventListener('change', async (e) => {
+      const up = await uploadFilesToServer(e.target.files);
+      if (up.length) {
+        ncAttachments.push(...up);
+        renderAttachmentChips($('nc-attachments'), ncAttachments, removeNcAttachment);
       }
+      e.target.value = '';
+    });
+    wireDropAndPaste($('new-chat-modal'), $('nc-prompt'), async (files) => {
+      const up = await uploadFilesToServer(files);
+      if (up.length) {
+        ncAttachments.push(...up);
+        renderAttachmentChips($('nc-attachments'), ncAttachments, removeNcAttachment);
+      }
+    });
+
+    $('agy-pty-btn')?.addEventListener('click', () => openAgyModal());
+
+    $('composer-attach-btn')?.addEventListener('click', () => $('composer-file-input')?.click());
+    $('composer-file-input')?.addEventListener('change', async (e) => {
+      const up = await uploadFilesToServer(e.target.files);
+      if (up.length) {
+        composerAttachments.push(...up);
+        renderAttachmentChips($('composer-attachments'), composerAttachments, removeComposerAttachment);
+      }
+      e.target.value = '';
+    });
+    wireDropAndPaste($('composer'), $('composer-input'), async (files) => {
+      const up = await uploadFilesToServer(files);
+      if (up.length) {
+        composerAttachments.push(...up);
+        renderAttachmentChips($('composer-attachments'), composerAttachments, removeComposerAttachment);
+      }
+    });
+
+    attachSlashPalette($('composer-input'), { allowPtyOnly: false });
+    attachSlashPalette($('nc-prompt'), { allowPtyOnly: false });
+
+    initAgyExtras({
+      onProjectsChanged: async (proj) => {
+        await fetchSessionsList();
+        if (proj?.id) state.sessionProjectFilter = proj.id;
+        renderAll({ force: true });
+      },
     });
 
     $('preview-close')?.addEventListener('click', closePreviewModal);
@@ -1571,7 +1681,10 @@
         if (e.key === 'Escape') {
           e.target.blur();
           closeAllPopovers();
+          closeSlashPalette();
           closeNewChatModal();
+          closeNewProjectModal();
+          closeAgyModal();
           closePreviewModal();
           $('raw-modal')?.classList.add('hidden');
         }
@@ -1579,8 +1692,11 @@
       }
       if (e.key === 'Escape') {
         closeAllPopovers();
+        closeSlashPalette();
         $('raw-modal')?.classList.add('hidden');
         closeNewChatModal();
+        closeNewProjectModal();
+        closeAgyModal();
         closePreviewModal();
       } else if (e.key.toLowerCase() === 'n') {
         openNewChatModal();
@@ -1614,6 +1730,7 @@
       wireEvents();
       switchTab(state.tab);
       fetchRuntimeInfo();
+      loadSlashCommands();
       await fetchSwarmsList();
       if (state.includeConversations || state.tab === 'sessions') {
         fetchSessionsList().then(() => {

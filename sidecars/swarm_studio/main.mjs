@@ -17,12 +17,18 @@ import { networkInterfaces } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  createProject,
   createSession,
+  findAgyBinary,
   getSessionRaw,
   getSessionSnapshot,
   listSessions,
+  listSlashCommands,
+  pickFolderNative,
   readSessionArtifact,
   readSessionTaskLog,
+  readUploadPreview,
+  saveUpload,
   sendSessionMessage,
 } from './session_store.mjs';
 import {
@@ -49,6 +55,7 @@ const STATIC_FILES = {
   '/js/graph.js': ['js/graph.js', 'application/javascript; charset=utf-8'],
   '/js/timeline.js': ['js/timeline.js', 'application/javascript; charset=utf-8'],
   '/js/sessions.js': ['js/sessions.js', 'application/javascript; charset=utf-8'],
+  '/js/agy.js': ['js/agy.js', 'application/javascript; charset=utf-8'],
   '/js/app.js': ['js/app.js', 'application/javascript; charset=utf-8'],
 };
 
@@ -73,11 +80,16 @@ const STANDALONE_PRELOAD = `(() => {
     getWorkspaceUris: async () => [],
     onWorkspaceChange: () => () => {},
     agent: {
-      async sendMessage(message, targetConvId) {
+      async sendMessage(message, targetConvId, opts = {}) {
         const res = await fetch('/api/sessions/send', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ conversationId: targetConvId || convId, message }),
+          body: JSON.stringify({
+            conversationId: targetConvId || convId,
+            message,
+            model: opts?.model || '',
+            attachments: Array.isArray(opts?.attachments) ? opts.attachments : [],
+          }),
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok || data.ok === false) {
@@ -225,12 +237,18 @@ function createHandlers(defaultConvFn, meta = {}) {
   return {
     health: () => {
       const lsConnected = Boolean(process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN);
+      const agyBin = findAgyBinary();
       return {
         ok: true,
+        engine: meta.engine || 'node',
         mode: meta.mode || 'sidecar',
         lsConnected,
         canSend: meta.mode === 'sidecar' || lsConnected,
         canCreate: lsConnected,
+        bridgeSupported: meta.mode === 'sidecar',
+        agyPty: false,
+        agyInstalled: Boolean(agyBin),
+        agyBinary: agyBin || '',
         host: meta.host || '127.0.0.1',
         port: meta.port || 0,
         lanUrls: meta.lanUrls || [],
@@ -315,6 +333,22 @@ function createHandlers(defaultConvFn, meta = {}) {
     },
     createSession: (data) => createSession(data || {}),
     sendMessage: (data) => sendSessionMessage(data || {}),
+    slashCommands: () => listSlashCommands(),
+    upload: (data) => saveUpload(data || {}),
+    uploadPreview: (data) => readUploadPreview(data?.name || ''),
+    createProject: (data) => createProject(data || {}),
+    pickFolder: () => pickFolderNative(),
+    agyStatus: () => {
+      const bin = findAgyBinary();
+      return {
+        available: false,
+        installed: Boolean(bin),
+        binary: bin || '',
+        ptySupported: false,
+        sessions: [],
+        note: 'Launch swarm-studio.exe (Rust) for live ConPTY agy + /btw sessions.',
+      };
+    },
   };
 }
 
@@ -394,6 +428,90 @@ async function startSidecar() {
     }
     return out;
   }, 'POST');
+  app.api('/api/slash-commands', () => h.slashCommands(), 'GET');
+  app.api('/api/uploads', (data) => {
+    const out = h.upload(data);
+    if (!out.ok && out.status) {
+      return new Response(JSON.stringify(out), { status: out.status, contentType: 'application/json; charset=utf-8' });
+    }
+    return out;
+  }, 'POST');
+  app.api('/api/uploads/preview', (data) => {
+    const out = h.uploadPreview(data);
+    if (!out) return new Response(JSON.stringify({ error: 'Not found' }), { status: 404, contentType: 'application/json' });
+    if (out.error) return new Response(JSON.stringify({ error: out.error }), { status: out.status || 400, contentType: 'application/json' });
+    return new Response(out.buffer, { contentType: out.contentType, headers: { 'Cache-Control': 'private, max-age=3600' } });
+  }, 'GET');
+  app.api('/api/projects/create', async (data) => {
+    const out = await h.createProject(data);
+    if (!out.ok && out.status) {
+      return new Response(JSON.stringify(out), { status: out.status, contentType: 'application/json; charset=utf-8' });
+    }
+    return out;
+  }, 'POST');
+  app.api('/api/pick-folder', () => h.pickFolder(), 'POST');
+  app.api('/api/agy/status', () => h.agyStatus(), 'GET');
+
+  // Sidecar External Web / LAN Bridge (exposes live Antigravity session over HTTP)
+  let bridgeState = { server: null, port: 0, host: '127.0.0.1', lan: false, token: '', lanUrls: [] };
+  const bridgeStatusPayload = () => {
+    const running = Boolean(bridgeState.server);
+    const tokQ = bridgeState.token ? `/?access=${encodeURIComponent(bridgeState.token)}` : '';
+    return {
+      running,
+      port: running ? bridgeState.port : 4789,
+      host: bridgeState.host,
+      lan: bridgeState.lan,
+      authRequired: Boolean(bridgeState.token),
+      localUrl: running ? `http://127.0.0.1:${bridgeState.port}${tokQ}` : '',
+      lanUrls: running ? bridgeState.lanUrls.map((u) => `${u}${tokQ}`) : [],
+      tokenHint: bridgeState.token ? `${bridgeState.token.slice(0, 4)}…${bridgeState.token.slice(-4)}` : '',
+    };
+  };
+  app.api('/api/bridge/status', () => bridgeStatusPayload(), 'GET');
+  app.api('/api/bridge/start', async (data) => {
+    const reqPort = Math.max(1024, Math.min(65535, Number(data?.port) || 4789));
+    const reqLan = Boolean(data?.lan);
+    const reqHost = reqLan ? '0.0.0.0' : '127.0.0.1';
+    if (bridgeState.server) {
+      try { bridgeState.server.close(); } catch { /* ignore */ }
+      bridgeState = { server: null, port: 0, host: '127.0.0.1', lan: false, token: '', lanUrls: [] };
+    }
+    const bridgeToken = reqLan ? randomBytes(16).toString('hex') : '';
+    const lanUrls = reqLan ? getLanUrls(reqPort) : [];
+    const bh = createHandlers(() => app.config.conversationId || '', {
+      mode: 'web',
+      engine: 'node-bridge',
+      host: reqHost,
+      port: reqPort,
+      lanUrls,
+      authRequired: Boolean(bridgeToken),
+    });
+    const srv = createStandaloneHttpServer(bh, { port: reqPort, host: reqHost, token: bridgeToken });
+    try {
+      await new Promise((resolve, reject) => {
+        srv.once('error', reject);
+        srv.listen(reqPort, reqHost, () => {
+          srv.off('error', reject);
+          resolve();
+        });
+      });
+      bridgeState = { server: srv, port: reqPort, host: reqHost, lan: reqLan, token: bridgeToken, lanUrls };
+      return { ok: true, ...bridgeStatusPayload() };
+    } catch (err) {
+      return new Response(
+        JSON.stringify({ ok: false, error: err?.message || `Failed to bind port ${reqPort}` }),
+        { status: 500, contentType: 'application/json; charset=utf-8' }
+      );
+    }
+  }, 'POST');
+  app.api('/api/bridge/stop', async () => {
+    if (bridgeState.server) {
+      try { bridgeState.server.close(); } catch { /* ignore */ }
+      bridgeState = { server: null, port: 0, host: '127.0.0.1', lan: false, token: '', lanUrls: [] };
+    }
+    return { ok: true, ...bridgeStatusPayload() };
+  }, 'POST');
   app.api('/api/frame', (data) => {
     const img = h.frame(data);
     if (!img) return new Response('Not found', { status: 404 });
@@ -408,22 +526,9 @@ async function startSidecar() {
   return true;
 }
 
-function startStandalone() {
-  const port = cli.port;
-  const host = cli.host;
-  const exposed = !isLoopbackHost(host);
-  const authToken = cli.token || (exposed ? randomBytes(16).toString('hex') : '');
-  const lanUrls = exposed ? getLanUrls(port) : [];
-
-  const h = createHandlers(() => '', {
-    mode: 'web',
-    host,
-    port,
-    lanUrls,
-    authRequired: Boolean(authToken),
-  });
-
-  const server = createServer(async (req, res) => {
+function createStandaloneHttpServer(h, { port, host, token = '' }) {
+  const authToken = token || '';
+  return createServer(async (req, res) => {
     const url = new URL(req.url || '/', `http://127.0.0.1:${port}`);
     const data = Object.fromEntries(url.searchParams.entries());
 
@@ -551,6 +656,42 @@ function startStandalone() {
         res.end(JSON.stringify(out));
         return;
       }
+      if (req.method === 'POST' && url.pathname === '/api/uploads') {
+        const bodyObj = await readJsonBody(req, 14 * 1024 * 1024);
+        const out = h.upload(bodyObj);
+        res.writeHead(out.status || 200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' });
+        res.end(JSON.stringify(out));
+        return;
+      }
+      if (url.pathname === '/api/uploads/preview') {
+        const out = h.uploadPreview(data);
+        if (!out) {
+          res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: 'Upload not found' }));
+          return;
+        }
+        if (out.error) {
+          res.writeHead(out.status || 400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: out.error }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': out.contentType, 'Cache-Control': 'private, max-age=3600' });
+        res.end(out.buffer);
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/api/projects/create') {
+        const bodyObj = await readJsonBody(req);
+        const out = await h.createProject(bodyObj);
+        res.writeHead(out.status || 200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' });
+        res.end(JSON.stringify(out));
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/api/pick-folder') {
+        const out = await h.pickFolder();
+        res.writeHead(out.status || 200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' });
+        res.end(JSON.stringify(out));
+        return;
+      }
       const routeMap = {
         '/api/health': h.health,
         '/api/swarms': h.swarms,
@@ -560,6 +701,8 @@ function startStandalone() {
         '/api/sessions': h.sessions,
         '/api/session': h.session,
         '/api/session/raw': h.sessionRaw,
+        '/api/slash-commands': h.slashCommands,
+        '/api/agy/status': h.agyStatus,
       };
       if (routeMap[url.pathname]) {
         const payload = await routeMap[url.pathname](data);
@@ -574,6 +717,25 @@ function startStandalone() {
       res.end(JSON.stringify({ error: err?.message || 'Internal error' }));
     }
   });
+}
+
+function startStandalone() {
+  const port = cli.port;
+  const host = cli.host;
+  const exposed = !isLoopbackHost(host);
+  const authToken = cli.token || (exposed ? randomBytes(16).toString('hex') : '');
+  const lanUrls = exposed ? getLanUrls(port) : [];
+
+  const h = createHandlers(() => '', {
+    mode: 'web',
+    engine: 'node',
+    host,
+    port,
+    lanUrls,
+    authRequired: Boolean(authToken),
+  });
+
+  const server = createStandaloneHttpServer(h, { port, host, token: authToken });
 
   server.listen(port, host, () => {
     const localUrl = `http://127.0.0.1:${port}${authToken ? `/?access=${encodeURIComponent(authToken)}` : ''}`;

@@ -1,0 +1,832 @@
+/**
+ * Swarm Studio Interactive `agy` ConPTY Console, Slash Command & Skill Palette,
+ * Attachment Uploads (drag-drop & clipboard paste), New Project creator, and
+ * Sidecar Web / LAN Bridge controller.
+ *
+ * Classic IIFE attached to `window.SwarmStudio` (no ES module syntax).
+ */
+(() => {
+  const SS = window.SwarmStudio;
+  const { apiGet, apiPost, esc, state } = SS;
+  const showToast = (msg, kind = '') => {
+    if (typeof SS.showToast === 'function') SS.showToast(msg, kind);
+  };
+
+  let slashItems = [];
+  let slashLoaded = false;
+  let activePaletteClose = null;
+
+  let agySessions = [];
+  let activePtyId = '';
+  let agySeqByPty = new Map();
+  let agyBufByPty = new Map();
+  let agyPollTimer = null;
+  let agyCmdHistory = [];
+  let agyHistIdx = -1;
+  let agyAttachments = [];
+  let agyCallbacks = { onProjectsChanged: null };
+
+  // ---------------------------------------------------------------------------
+  // 1. Slash Commands & Skills Autocomplete Palette
+  // ---------------------------------------------------------------------------
+
+  async function loadSlashCommands() {
+    try {
+      const data = await apiGet('/api/slash-commands');
+      const cmds = Array.isArray(data?.commands) ? data.commands : [];
+      const skills = Array.isArray(data?.skills) ? data.skills : [];
+      slashItems = [...cmds, ...skills];
+      slashLoaded = true;
+    } catch {
+      if (!slashLoaded) {
+        slashItems = [
+          { cmd: '/btw', name: 'btw', description: 'Quick parallel side question (requires agy PTY)', category: 'command', ptyOnly: true },
+          { cmd: '/plan', name: 'plan', description: 'Step-by-step plan before editing', category: 'command', ptyOnly: false },
+          { cmd: '/swarm', name: 'swarm', description: 'Coordinate parallel agents on a shared board', category: 'command', ptyOnly: false },
+          { cmd: '/boost', name: 'boost', description: 'Deep thinking and rigorous verification', category: 'command', ptyOnly: false },
+          { cmd: '/goal', name: 'goal', description: 'Work until goal is fully achieved', category: 'command', ptyOnly: false },
+          { cmd: '/compact', name: 'compact', description: 'Summarize long context window', category: 'command', ptyOnly: false },
+        ];
+      }
+    }
+    return slashItems;
+  }
+
+  function closeSlashPalette() {
+    const pop = document.getElementById('slash-popover');
+    if (pop) pop.classList.add('hidden');
+    if (activePaletteClose) {
+      const fn = activePaletteClose;
+      activePaletteClose = null;
+      fn();
+    }
+  }
+
+  function attachSlashPalette(textareaEl, { allowPtyOnly = false, onInsert = null } = {}) {
+    if (!textareaEl) return;
+    let open = false;
+    let selectedIdx = 0;
+    let filtered = [];
+
+    const pop = document.getElementById('slash-popover');
+    if (!pop) return;
+
+    const extractToken = () => {
+      const pos = textareaEl.selectionStart ?? textareaEl.value.length;
+      const before = textareaEl.value.slice(0, pos);
+      const m = /(?:^|\s)(\/[a-zA-Z0-9_-]*)$/.exec(before);
+      if (!m) return null;
+      return { token: m[1], start: pos - m[1].length, end: pos };
+    };
+
+    const hide = () => {
+      open = false;
+      pop.classList.add('hidden');
+    };
+
+    const applyChoice = (item) => {
+      const tok = extractToken();
+      if (!tok || !item) return;
+      const val = textareaEl.value;
+      const insert = `${item.cmd} `;
+      textareaEl.value = val.slice(0, tok.start) + insert + val.slice(tok.end);
+      const nextPos = tok.start + insert.length;
+      textareaEl.focus();
+      try { textareaEl.setSelectionRange(nextPos, nextPos); } catch { /* ignore */ }
+      hide();
+      if (onInsert) onInsert(item);
+      if (item.ptyOnly && !allowPtyOnly) {
+        if (state.runtimeInfo?.agyPty) {
+          showToast(`${item.cmd} runs interactively — opening agy PTY`, 'ok');
+          openAgyModal({ prefill: `${item.cmd} ` });
+        } else {
+          showToast(`${item.cmd} requires interactive agy PTY (swarm-studio.exe)`, 'error');
+        }
+      }
+    };
+
+    const renderList = () => {
+      if (!filtered.length) {
+        hide();
+        return;
+      }
+      pop.innerHTML = filtered.slice(0, 40).map((it, idx) => (
+        `<button type="button" class="slash-item ${idx === selectedIdx ? 'active' : ''}" data-slash-idx="${idx}" role="option">` +
+        `<span class="slash-cmd mono">${esc(it.cmd)}</span>` +
+        `<span class="slash-desc">${esc(it.description || '')}</span>` +
+        (it.ptyOnly
+          ? `<span class="badge pty">agy PTY</span>`
+          : it.category === 'skill'
+          ? `<span class="badge role">skill</span>`
+          : `<span class="badge">cmd</span>`) +
+        `</button>`
+      )).join('');
+      if (pop.parentElement !== document.body) document.body.appendChild(pop);
+      const rect = textareaEl.getBoundingClientRect();
+      const popWidth = Math.min(640, Math.max(280, window.innerWidth - 28));
+      const left = Math.max(14, Math.min(rect.left, window.innerWidth - popWidth - 14));
+      const bottom = Math.max(12, window.innerHeight - rect.top + 8);
+      pop.style.left = `${Math.round(left)}px`;
+      pop.style.bottom = `${Math.round(bottom)}px`;
+      pop.style.width = `${Math.round(popWidth)}px`;
+      pop.classList.remove('hidden');
+      open = true;
+      activePaletteClose = hide;
+      pop.querySelectorAll('[data-slash-idx]').forEach((btn) => {
+        btn.addEventListener('mousedown', (ev) => {
+          ev.preventDefault();
+          applyChoice(filtered[Number(btn.dataset.slashIdx)]);
+        });
+      });
+    };
+
+    const refresh = () => {
+      if (!slashItems.length) return;
+      const tok = extractToken();
+      if (!tok) { hide(); return; }
+      const q = tok.token.slice(1).toLowerCase();
+      filtered = slashItems.filter((it) => {
+        if (!q) return true;
+        return it.name.toLowerCase().includes(q) || (it.description || '').toLowerCase().includes(q);
+      });
+      selectedIdx = 0;
+      renderList();
+    };
+
+    textareaEl.addEventListener('input', refresh);
+    textareaEl.addEventListener('blur', () => {
+      setTimeout(() => { if (open && document.activeElement !== textareaEl) hide(); }, 120);
+    });
+    textareaEl.addEventListener('keydown', (e) => {
+      if (!open || !filtered.length) return;
+      const shown = Math.min(40, filtered.length);
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        selectedIdx = (selectedIdx + 1) % shown;
+        renderList();
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        selectedIdx = (selectedIdx - 1 + shown) % shown;
+        renderList();
+      } else if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey)) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        applyChoice(filtered[selectedIdx]);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        hide();
+      }
+    }, true);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2. File & Image Attachment Helpers (upload + chips)
+  // ---------------------------------------------------------------------------
+
+  function readFileAsDataUrl(file) {
+    return new Promise((resolve, reject) => {
+      const fr = new FileReader();
+      fr.onload = () => resolve(String(fr.result || ''));
+      fr.onerror = () => reject(new Error(`Could not read ${file.name}`));
+      fr.readAsDataURL(file);
+    });
+  }
+
+  async function uploadFilesToServer(fileList) {
+    const files = [...(fileList || [])].slice(0, 6);
+    const uploaded = [];
+    for (const file of files) {
+      if (file.size > 8 * 1024 * 1024) {
+        showToast(`${file.name} exceeds 8 MB limit`, 'error');
+        continue;
+      }
+      try {
+        const dataUrl = await readFileAsDataUrl(file);
+        const res = await apiPost('/api/uploads', {
+          name: file.name || `paste-${Date.now()}.png`,
+          mimeType: file.type || 'application/octet-stream',
+          dataBase64: dataUrl,
+        });
+        if (res?.ok && res.path) {
+          uploaded.push(res);
+        } else {
+          showToast(res?.error || `Failed to upload ${file.name}`, 'error');
+        }
+      } catch (err) {
+        showToast(err?.message || `Failed to upload ${file.name}`, 'error');
+      }
+    }
+    return uploaded;
+  }
+
+  function renderAttachmentChips(containerEl, list, onRemove) {
+    if (!containerEl) return;
+    if (!Array.isArray(list) || !list.length) {
+      containerEl.innerHTML = '';
+      containerEl.classList.add('hidden');
+      return;
+    }
+    containerEl.classList.remove('hidden');
+    containerEl.innerHTML = list.map((item, idx) => (
+      `<span class="attach-chip" title="${esc(item.path || item.name)}">` +
+      (item.isImage && item.previewUrl
+        ? `<img src="${esc(item.previewUrl)}" alt="" class="attach-thumb">`
+        : `<span class="attach-icon">📄</span>`) +
+      `<span class="attach-name">${esc(item.name || 'file')}</span>` +
+      `<button type="button" class="attach-rm" data-attach-rm="${idx}" aria-label="Remove attachment">×</button>` +
+      `</span>`
+    )).join('');
+    containerEl.querySelectorAll('[data-attach-rm]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (onRemove) onRemove(Number(btn.dataset.attachRm));
+      });
+    });
+  }
+
+  function wireDropAndPaste(dropZoneEl, pasteEl, onFiles) {
+    if (dropZoneEl) {
+      ['dragenter', 'dragover'].forEach((evName) => {
+        dropZoneEl.addEventListener(evName, (e) => {
+          if (e.dataTransfer?.types?.includes('Files')) {
+            e.preventDefault();
+            dropZoneEl.classList.add('drop-active');
+          }
+        });
+      });
+      ['dragleave', 'drop'].forEach((evName) => {
+        dropZoneEl.addEventListener(evName, (e) => {
+          if (evName === 'drop') {
+            dropZoneEl.classList.remove('drop-active');
+            const files = e.dataTransfer?.files;
+            if (files && files.length) {
+              e.preventDefault();
+              onFiles(files);
+            }
+          } else if (!dropZoneEl.contains(e.relatedTarget)) {
+            dropZoneEl.classList.remove('drop-active');
+          }
+        });
+      });
+    }
+    if (pasteEl) {
+      pasteEl.addEventListener('paste', (e) => {
+        const items = [...(e.clipboardData?.items || [])];
+        const files = items
+          .filter((it) => it.kind === 'file')
+          .map((it) => it.getAsFile())
+          .filter(Boolean);
+        if (files.length) {
+          e.preventDefault();
+          onFiles(files);
+        }
+      });
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 3. Safe ANSI-to-HTML Renderer for ConPTY Terminal Output
+  // ---------------------------------------------------------------------------
+
+  const ANSI_SGR_MAP = {
+    1: 'ansi-b',
+    2: 'ansi-dim',
+    3: 'ansi-i',
+    30: 'ansi-blk', 31: 'ansi-red', 32: 'ansi-grn', 33: 'ansi-yel',
+    34: 'ansi-blu', 35: 'ansi-mag', 36: 'ansi-cyn', 37: 'ansi-wht',
+    90: 'ansi-brblk', 91: 'ansi-brred', 92: 'ansi-brgrn', 93: 'ansi-bryel',
+    94: 'ansi-brblu', 95: 'ansi-brmag', 96: 'ansi-brcyn', 97: 'ansi-brwht',
+  };
+
+  function ansiToHtml(raw) {
+    // Strip OSC sequences and non-SGR CSI cursor controls safely before escaping.
+    let cleaned = String(raw || '')
+      .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+      .replace(/\x1b\[[0-9;?]*[A-LN-Za-ln-z]/g, (seq) => (seq.endsWith('H') || seq.endsWith('J') ? '\n' : ''))
+      .replace(/\r\n/g, '\n')
+      .replace(/\r/g, '\n');
+
+    // Limit terminal buffer display to the last 120 KB for smooth rendering.
+    if (cleaned.length > 120000) cleaned = cleaned.slice(-120000);
+
+    const parts = cleaned.split(/(\x1b\[[0-9;]*m)/g);
+    let openSpans = 0;
+    let out = '';
+    for (const part of parts) {
+      if (part.startsWith('\x1b[') && part.endsWith('m')) {
+        const codes = part.slice(2, -1).split(';').map((n) => Number(n || 0));
+        const classes = [];
+        let reset = false;
+        for (const c of codes) {
+          if (c === 0 || c === 39 || c === 49) reset = true;
+          else if (ANSI_SGR_MAP[c]) classes.push(ANSI_SGR_MAP[c]);
+        }
+        if (reset && openSpans > 0) {
+          out += '</span>'.repeat(openSpans);
+          openSpans = 0;
+        }
+        if (classes.length) {
+          out += `<span class="${classes.join(' ')}">`;
+          openSpans++;
+        }
+      } else {
+        out += esc(part);
+      }
+    }
+    if (openSpans > 0) out += '</span>'.repeat(openSpans);
+    return out;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 4. Interactive `agy` ConPTY Modal (`/btw` & Slash Commands)
+  // ---------------------------------------------------------------------------
+
+  function isAgyModalOpen() {
+    const m = document.getElementById('agy-modal');
+    return Boolean(m && !m.classList.contains('hidden'));
+  }
+
+  function populateProjectSelect(selectEl, defaultPathOrId = '') {
+    if (!selectEl) return;
+    const opts = [`<option value="">Current directory</option>`];
+    for (const p of state.projects || []) {
+      if (p.workspacePath) {
+        opts.push(`<option value="${esc(p.workspacePath)}">${esc(p.name)} — ${esc(p.workspacePath.slice(-38))}</option>`);
+      }
+    }
+    selectEl.innerHTML = opts.join('');
+    if (defaultPathOrId) {
+      const match = [...selectEl.options].find((o) => o.value === defaultPathOrId);
+      if (match) selectEl.value = defaultPathOrId;
+    }
+  }
+
+  function renderAgyTabs() {
+    const bar = document.getElementById('agy-tabs-bar');
+    if (!bar) return;
+    if (!agySessions.length) {
+      bar.innerHTML = `<span class="muted" style="font-size:11px">No active agy PTY sessions yet.</span>`;
+      return;
+    }
+    bar.innerHTML = agySessions.map((s) => (
+      `<button type="button" class="agy-tab ${s.id === activePtyId ? 'active' : ''}" data-agy-tab="${esc(s.id)}">` +
+      `<span class="state-dot ${s.running ? 'working' : 'waiting'}"></span>` +
+      `<span>${esc(s.title || s.id.slice(0, 8))}</span>` +
+      `</button>`
+    )).join('');
+    bar.querySelectorAll('[data-agy-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        activePtyId = btn.dataset.agyTab;
+        renderAgyTabs();
+        renderAgyTerminal();
+      });
+    });
+  }
+
+  function renderAgyTerminal() {
+    const outEl = document.getElementById('agy-terminal-out');
+    if (!outEl) return;
+    if (!activePtyId) {
+      outEl.textContent = 'Start a session above to launch interactive agy CLI (supports /btw, /plan, /swarm, /compact, /model, /effort, /usage and all skills).';
+      return;
+    }
+    const raw = agyBufByPty.get(activePtyId) || '';
+    const nearBottom = outEl.scrollHeight - outEl.scrollTop - outEl.clientHeight < 90;
+    outEl.innerHTML = raw ? ansiToHtml(raw) : '<span class="muted">Waiting for agy output…</span>';
+    if (nearBottom) outEl.scrollTop = outEl.scrollHeight;
+  }
+
+  async function refreshAgyStatus() {
+    const banner = document.getElementById('agy-unavailable-banner');
+    const startBtn = document.getElementById('agy-start-btn');
+    const badge = document.getElementById('agy-status-badge');
+    try {
+      const st = await apiGet('/api/agy/status');
+      agySessions = Array.isArray(st?.sessions) ? st.sessions : [];
+      if (!st?.ptySupported) {
+        if (banner) {
+          banner.classList.remove('hidden');
+          banner.textContent = st?.note || 'Interactive ConPTY agy sessions require the Rust standalone binary (swarm-studio.exe).';
+        }
+        if (startBtn) startBtn.disabled = true;
+        if (badge) { badge.textContent = 'Rust binary required'; badge.className = 'badge waiting'; }
+      } else {
+        if (banner) banner.classList.add('hidden');
+        if (startBtn) startBtn.disabled = false;
+        if (badge) {
+          const live = agySessions.filter((s) => s.running).length;
+          badge.textContent = live > 0 ? `${live} live PTY` : 'ConPTY ready';
+          badge.className = `badge ${live > 0 ? 'done' : 'role'}`;
+        }
+      }
+      if (!activePtyId && agySessions.length) activePtyId = agySessions[0].id;
+      renderAgyTabs();
+    } catch {
+      if (banner) {
+        banner.classList.remove('hidden');
+        banner.textContent = 'Could not reach /api/agy/status. Launch swarm-studio.exe (Rust) for live ConPTY /btw sessions.';
+      }
+    }
+  }
+
+  async function pollAgyOutput() {
+    if (!isAgyModalOpen() || !activePtyId || !state.runtimeInfo?.agyPty) return;
+    const since = agySeqByPty.get(activePtyId) || 0;
+    try {
+      const res = await apiGet(`/api/agy/output?id=${encodeURIComponent(activePtyId)}&since=${since}`);
+      if (Array.isArray(res?.chunks) && res.chunks.length) {
+        const prev = agyBufByPty.get(activePtyId) || '';
+        const merged = (prev + res.chunks.join('')).slice(-256000);
+        agyBufByPty.set(activePtyId, merged);
+        agySeqByPty.set(activePtyId, Number(res.seq) || since);
+        renderAgyTerminal();
+      }
+      const sess = agySessions.find((s) => s.id === activePtyId);
+      if (sess && typeof res?.running === 'boolean' && sess.running !== res.running) {
+        sess.running = res.running;
+        renderAgyTabs();
+      }
+    } catch (err) {
+      if (String(err?.message || '').includes('HTTP 404')) {
+        stopAgyPolling();
+        if (activePtyId) {
+          agyBufByPty.delete(activePtyId);
+          agySeqByPty.delete(activePtyId);
+          activePtyId = '';
+        }
+        renderAgyTabs();
+        renderAgyTerminal();
+      }
+    }
+  }
+
+  function startAgyPolling() {
+    stopAgyPolling();
+    agyPollTimer = setInterval(pollAgyOutput, 320);
+  }
+
+  function stopAgyPolling() {
+    if (agyPollTimer) {
+      clearInterval(agyPollTimer);
+      agyPollTimer = null;
+    }
+  }
+
+  async function startAgySession({ cwd = '', newProject = false } = {}) {
+    const startBtn = document.getElementById('agy-start-btn');
+    const chosenCwd = cwd || document.getElementById('agy-project')?.value || '';
+    const model = document.getElementById('agy-model')?.value || '';
+    const mode = document.getElementById('agy-mode')?.value || '';
+    const effort = document.getElementById('agy-effort')?.value || '';
+    const isNewProj = newProject || Boolean(document.getElementById('agy-new-proj')?.checked);
+    if (startBtn) { startBtn.disabled = true; startBtn.textContent = 'Starting…'; }
+    try {
+      const res = await apiPost('/api/agy/start', { cwd: chosenCwd, model, mode, effort, newProject: isNewProj });
+      if (!res?.ok || !res.session?.id) {
+        showToast(res?.error || 'Could not start agy PTY session', 'error');
+        return;
+      }
+      activePtyId = res.session.id;
+      agySeqByPty.set(activePtyId, 0);
+      agyBufByPty.set(activePtyId, '');
+      await refreshAgyStatus();
+      renderAgyTabs();
+      renderAgyTerminal();
+      startAgyPolling();
+      showToast('agy PTY session started', 'ok');
+      setTimeout(() => document.getElementById('agy-input')?.focus(), 60);
+    } catch (err) {
+      showToast(err?.message || 'Failed to start agy PTY', 'error');
+    } finally {
+      if (startBtn) { startBtn.disabled = false; startBtn.textContent = 'Start Session'; }
+    }
+  }
+
+  async function sendAgyInput(text, { sendEnter = true, rawKey = '' } = {}) {
+    if (!activePtyId) {
+      showToast('Start an agy PTY session first', 'error');
+      return;
+    }
+    let finalText = text;
+    if (!rawKey && agyAttachments.length) {
+      const suffix = agyAttachments.map((a) => `[Attached file: ${a.path}]`).join(' ');
+      finalText = `${String(text || '').trim()} ${suffix}`.trim();
+    }
+    try {
+      const res = await apiPost('/api/agy/input', {
+        id: activePtyId,
+        text: finalText,
+        sendEnter,
+        rawKey,
+      });
+      if (!res?.ok) {
+        showToast(res?.error || 'Failed to send input', 'error');
+        return;
+      }
+      if (!rawKey && finalText) {
+        agyCmdHistory.push(text);
+        if (agyCmdHistory.length > 50) agyCmdHistory.shift();
+        agyHistIdx = agyCmdHistory.length;
+        agyAttachments = [];
+        renderAttachmentChips(document.getElementById('agy-attachments'), agyAttachments, removeAgyAttachment);
+      }
+      setTimeout(pollAgyOutput, 100);
+    } catch (err) {
+      showToast(err?.message || 'Failed to send PTY input', 'error');
+    }
+  }
+
+  function removeAgyAttachment(idx) {
+    agyAttachments.splice(idx, 1);
+    renderAttachmentChips(document.getElementById('agy-attachments'), agyAttachments, removeAgyAttachment);
+  }
+
+  async function openAgyModal({ cwd = '', prefill = '', autoStart = false } = {}) {
+    const modal = document.getElementById('agy-modal');
+    if (!modal) return;
+    populateProjectSelect(document.getElementById('agy-project'), cwd || state.sessionSnap?.workspacePath || '');
+    modal.classList.remove('hidden');
+    await refreshAgyStatus();
+    if (prefill) {
+      const inp = document.getElementById('agy-input');
+      if (inp) { inp.value = prefill; setTimeout(() => inp.focus(), 40); }
+    }
+    if (autoStart && state.runtimeInfo?.agyPty) {
+      await startAgySession({ cwd });
+    } else if (state.runtimeInfo?.agyPty && activePtyId) {
+      startAgyPolling();
+      pollAgyOutput();
+    }
+  }
+
+  function closeAgyModal() {
+    document.getElementById('agy-modal')?.classList.add('hidden');
+    stopAgyPolling();
+  }
+
+  function wireAgyModalEvents() {
+    document.getElementById('agy-close')?.addEventListener('click', closeAgyModal);
+    document.getElementById('agy-modal')?.addEventListener('click', (e) => {
+      if (e.target.id === 'agy-modal') closeAgyModal();
+    });
+    document.getElementById('agy-start-btn')?.addEventListener('click', () => startAgySession());
+    document.getElementById('agy-login-btn')?.addEventListener('click', async () => {
+      try {
+        const res = await apiPost('/api/agy/login', {});
+        showToast(res?.ok ? 'Opened agy sign-in terminal window' : (res?.error || 'Could not launch agy sign-in'), res?.ok ? 'ok' : 'error');
+      } catch (err) {
+        showToast(err?.message || 'Sign-in launcher requires swarm-studio.exe (Rust)', 'error');
+      }
+    });
+    document.getElementById('agy-ctrlc-btn')?.addEventListener('click', () => sendAgyInput('', { rawKey: 'ctrl-c', sendEnter: false }));
+    document.getElementById('agy-clear-btn')?.addEventListener('click', () => {
+      if (activePtyId) agyBufByPty.set(activePtyId, '');
+      renderAgyTerminal();
+    });
+    document.getElementById('agy-stop-btn')?.addEventListener('click', async () => {
+      if (!activePtyId) return;
+      const stoppingId = activePtyId;
+      stopAgyPolling();
+      activePtyId = '';
+      try {
+        await apiPost('/api/agy/stop', { id: stoppingId });
+        agyBufByPty.delete(stoppingId);
+        agySeqByPty.delete(stoppingId);
+        showToast('Session stopped', 'ok');
+        await refreshAgyStatus();
+        renderAgyTerminal();
+      } catch (err) {
+        showToast(err?.message || 'Could not stop session', 'error');
+      }
+    });
+    document.querySelectorAll('[data-agy-quick]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const cmd = btn.dataset.agyQuick || '';
+        const inp = document.getElementById('agy-input');
+        if (cmd.endsWith(' ')) {
+          if (inp) { inp.value = cmd; inp.focus(); }
+        } else {
+          sendAgyInput(cmd, { sendEnter: true });
+        }
+      });
+    });
+
+    const agyInp = document.getElementById('agy-input');
+    const doSend = () => {
+      const val = agyInp?.value || '';
+      if (!val.trim() && !agyAttachments.length) return;
+      sendAgyInput(val, { sendEnter: true });
+      if (agyInp) agyInp.value = '';
+    };
+    document.getElementById('agy-send-btn')?.addEventListener('click', doSend);
+    agyInp?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        doSend();
+      } else if (e.key === 'ArrowUp' && !agyInp.value && agyCmdHistory.length) {
+        agyHistIdx = Math.max(0, agyHistIdx - 1);
+        agyInp.value = agyCmdHistory[agyHistIdx] || '';
+      } else if (e.key === 'ArrowDown' && agyHistIdx >= 0) {
+        agyHistIdx = Math.min(agyCmdHistory.length, agyHistIdx + 1);
+        agyInp.value = agyCmdHistory[agyHistIdx] || '';
+      }
+    });
+
+    document.getElementById('agy-attach-btn')?.addEventListener('click', () => {
+      document.getElementById('agy-file-input')?.click();
+    });
+    document.getElementById('agy-file-input')?.addEventListener('change', async (e) => {
+      const up = await uploadFilesToServer(e.target.files);
+      if (up.length) {
+        agyAttachments.push(...up);
+        renderAttachmentChips(document.getElementById('agy-attachments'), agyAttachments, removeAgyAttachment);
+      }
+      e.target.value = '';
+    });
+    wireDropAndPaste(document.getElementById('agy-modal'), agyInp, async (files) => {
+      const up = await uploadFilesToServer(files);
+      if (up.length) {
+        agyAttachments.push(...up);
+        renderAttachmentChips(document.getElementById('agy-attachments'), agyAttachments, removeAgyAttachment);
+      }
+    });
+    if (agyInp) attachSlashPalette(agyInp, { allowPtyOnly: true });
+  }
+
+  // ---------------------------------------------------------------------------
+  // 5. New Project Modal (`+ Project` + Native Folder Picker)
+  // ---------------------------------------------------------------------------
+
+  function openNewProjectModal() {
+    const modal = document.getElementById('new-project-modal');
+    if (!modal) return;
+    const launchTick = document.getElementById('np-launch-agy');
+    if (launchTick) launchTick.checked = Boolean(state.runtimeInfo?.agyPty);
+    const note = document.getElementById('np-note');
+    if (note) note.textContent = '';
+    modal.classList.remove('hidden');
+    setTimeout(() => document.getElementById('np-path')?.focus(), 30);
+  }
+
+  function closeNewProjectModal() {
+    document.getElementById('new-project-modal')?.classList.add('hidden');
+  }
+
+  function wireNewProjectModalEvents() {
+    document.getElementById('np-close')?.addEventListener('click', closeNewProjectModal);
+    document.getElementById('np-cancel')?.addEventListener('click', closeNewProjectModal);
+    document.getElementById('new-project-modal')?.addEventListener('click', (e) => {
+      if (e.target.id === 'new-project-modal') closeNewProjectModal();
+    });
+    document.getElementById('np-browse-btn')?.addEventListener('click', async () => {
+      const btn = document.getElementById('np-browse-btn');
+      if (btn) { btn.disabled = true; btn.textContent = 'Picking…'; }
+      try {
+        const res = await apiPost('/api/pick-folder', {});
+        if (res?.ok && res.path) {
+          const inp = document.getElementById('np-path');
+          if (inp) inp.value = res.path;
+        } else if (!res?.cancelled && res?.error) {
+          showToast(res.error, 'error');
+        }
+      } catch (err) {
+        showToast(err?.message || 'Folder picker unavailable', 'error');
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = 'Browse…'; }
+      }
+    });
+    document.getElementById('np-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const folderPath = (document.getElementById('np-path')?.value || '').trim();
+      const createDir = Boolean(document.getElementById('np-create-dir')?.checked);
+      const launchAgy = Boolean(document.getElementById('np-launch-agy')?.checked);
+      const btn = document.getElementById('np-submit');
+      if (!folderPath) return;
+      if (btn) { btn.disabled = true; btn.textContent = 'Adding…'; }
+      try {
+        const res = await apiPost('/api/projects/create', { folderPath, createDir, runAgyInit: launchAgy });
+        if (!res?.ok) {
+          showToast(res?.error || 'Could not add project', 'error');
+          return;
+        }
+        if (res.project) {
+          state.projects = state.projects.filter((p) => p.id !== res.project.id);
+          state.projects.unshift(res.project);
+        }
+        closeNewProjectModal();
+        showToast(`Added project "${res.project?.name || folderPath}"`, 'ok');
+        if (agyCallbacks.onProjectsChanged) await agyCallbacks.onProjectsChanged(res.project);
+        if (launchAgy) {
+          await openAgyModal({ cwd: res.project?.workspacePath || folderPath, autoStart: true });
+        }
+      } catch (err) {
+        showToast(err?.message || 'Failed to add project', 'error');
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = 'Add Project'; }
+      }
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // 6. Sidecar External Web / LAN Bridge Popover
+  // ---------------------------------------------------------------------------
+
+  async function refreshBridgeStatus() {
+    const badge = document.getElementById('bridge-status-badge');
+    const toggleBtn = document.getElementById('bridge-toggle-btn');
+    const urlBox = document.getElementById('bridge-url-box');
+    const portInp = document.getElementById('bridge-port');
+    const lanTick = document.getElementById('bridge-lan');
+    try {
+      const st = await apiGet('/api/bridge/status');
+      const running = Boolean(st?.running);
+      if (badge) {
+        badge.textContent = running ? `Live :${st.port}` : 'Stopped';
+        badge.className = `badge ${running ? 'done' : ''}`;
+      }
+      if (toggleBtn) {
+        toggleBtn.textContent = running ? 'Stop Bridge' : 'Start Bridge';
+        toggleBtn.dataset.running = running ? '1' : '0';
+      }
+      if (portInp && !running && st?.port) portInp.value = String(st.port);
+      if (lanTick && !running) lanTick.checked = Boolean(st?.lan);
+      if (urlBox) {
+        if (running && st.localUrl) {
+          const urls = [st.localUrl, ...(st.lanUrls || [])];
+          urlBox.classList.remove('hidden');
+          urlBox.innerHTML = urls.map((u) => (
+            `<div class="bridge-url-row">` +
+            `<code class="mono">${esc(u)}</code>` +
+            `<button type="button" class="btn-ghost sm" data-copy-url="${esc(u)}">Copy</button>` +
+            `</div>`
+          )).join('');
+          urlBox.querySelectorAll('[data-copy-url]').forEach((b) => {
+            b.addEventListener('click', () => {
+              navigator.clipboard?.writeText(b.dataset.copyUrl).then(() => showToast('URL copied', 'ok'));
+            });
+          });
+        } else {
+          urlBox.classList.add('hidden');
+          urlBox.innerHTML = '';
+        }
+      }
+    } catch {
+      // Ignore if backend does not expose bridge endpoints.
+    }
+  }
+
+  function initBridgePopover() {
+    const btn = document.getElementById('bridge-btn');
+    const menu = document.getElementById('bridge-menu');
+    if (!btn || !menu) return;
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const willOpen = menu.classList.contains('hidden');
+      document.querySelectorAll('.popover').forEach((p) => p.classList.add('hidden'));
+      menu.classList.toggle('hidden', !willOpen);
+      btn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+      if (willOpen) refreshBridgeStatus();
+    });
+    document.getElementById('bridge-toggle-btn')?.addEventListener('click', async () => {
+      const tb = document.getElementById('bridge-toggle-btn');
+      const running = tb?.dataset?.running === '1';
+      try {
+        if (running) {
+          await apiPost('/api/bridge/stop', {});
+          showToast('Web bridge stopped', 'ok');
+        } else {
+          const port = Number(document.getElementById('bridge-port')?.value) || 4789;
+          const lan = Boolean(document.getElementById('bridge-lan')?.checked);
+          const res = await apiPost('/api/bridge/start', { port, lan });
+          showToast(res?.ok ? `Web bridge live on :${res.port}` : (res?.error || 'Failed to start bridge'), res?.ok ? 'ok' : 'error');
+        }
+        await refreshBridgeStatus();
+      } catch (err) {
+        showToast(err?.message || 'Bridge toggle failed', 'error');
+      }
+    });
+  }
+
+  function initAgyExtras({ onProjectsChanged } = {}) {
+    agyCallbacks.onProjectsChanged = onProjectsChanged || null;
+    wireAgyModalEvents();
+    wireNewProjectModalEvents();
+    initBridgePopover();
+  }
+
+  Object.assign(SS, {
+    attachSlashPalette,
+    closeAgyModal,
+    closeNewProjectModal,
+    closeSlashPalette,
+    initAgyExtras,
+    isAgyModalOpen,
+    loadSlashCommands,
+    openAgyModal,
+    openNewProjectModal,
+    refreshBridgeStatus,
+    renderAttachmentChips,
+    uploadFilesToServer,
+    wireDropAndPaste,
+  });
+})();

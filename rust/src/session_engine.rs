@@ -1,0 +1,1490 @@
+use crate::brain::{
+    brain_path, describe_tool_call, find_app_data_dirs, format_attachments_suffix,
+    get_cached_conv_meta, get_cached_project, humanize_model, hydrate_meta_cache,
+    infer_project_from_path, is_ui_only_system_message, is_valid_id, now_ms, ok_brain_file,
+    one_line, parse_checklist_steps, parse_rfc3339_ms, safe_readdir, stat_of,
+    summarize_checklist, summarize_transcript, thinking_heading, transcript_path, value_str,
+    within_dir, ChecklistItem, TranscriptSummary,
+};
+use crate::swarm_engine::get_swarm_registry_sets;
+use regex::Regex;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+const DISK_ACTIVE_MAX_AGE_MS: i64 = 5 * 60 * 1000;
+const HEAD_READ_BYTES: usize = 12 * 1024;
+const MAX_FULL_READ_BYTES: u64 = 12 * 1024 * 1024;
+const LARGE_TAIL_BYTES: u64 = 2 * 1024 * 1024;
+const RAW_TAIL_BYTES: u64 = 180 * 1024;
+const TASK_LOG_MAX_BYTES: u64 = 120 * 1024;
+const ARTIFACT_TEXT_MAX_BYTES: usize = 512 * 1024;
+const ARTIFACT_IMG_MAX_BYTES: u64 = 8 * 1024 * 1024;
+const STEP_TEXT_CAP: usize = 4000;
+const STEP_THINKING_CAP: usize = 2500;
+
+#[derive(Debug, Clone, Default)]
+struct SessionHead {
+    title: String,
+    first_model: String,
+    created_at: i64,
+    has_user_input: bool,
+    first_step_index: usize,
+    inferred_path: String,
+}
+
+fn is_meta_tool(name: &str) -> bool {
+    name == "update_focus" || name == "update_steps"
+}
+
+fn btw_index_cache() -> &'static Mutex<Vec<Value>> {
+    static CACHE: OnceLock<Mutex<Vec<Value>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn clip_text(s: &str, cap: usize) -> String {
+    if s.chars().count() <= cap {
+        return s.to_string();
+    }
+    let head: String = s.chars().take(cap).collect();
+    let rem = s.chars().count() - cap;
+    format!("{}\n… [truncated {} chars]", head, rem)
+}
+
+fn strip_user_request_wrapper(raw: &str) -> String {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    if let Some(cap) = RE
+        .get_or_init(|| Regex::new(r"(?is)<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>").unwrap())
+        .captures(raw)
+    {
+        return cap[1].trim().to_string();
+    }
+    if let Some(idx) = raw.find("<ADDITIONAL_METADATA>") {
+        return raw[..idx].trim().to_string();
+    }
+    raw.trim().to_string()
+}
+
+fn resolve_session_status(tr: Option<&TranscriptSummary>, now: i64) -> &'static str {
+    if let Some(t) = tr {
+        if t.key != "none" {
+            if t.background {
+                return "working";
+            }
+            if !t.idle && t.mtime > 0 && now - t.mtime <= DISK_ACTIVE_MAX_AGE_MS {
+                return "working";
+            }
+            if let Some(ref last) = t.last {
+                if last.step_type == "ERROR_MESSAGE" || last.status == "ERROR" {
+                    return "error";
+                }
+            }
+        }
+    }
+    "waiting"
+}
+
+fn locate_conv_app_data(conv_id: &str) -> Option<(PathBuf, PathBuf)> {
+    if !is_valid_id(conv_id) {
+        return None;
+    }
+    for app_data in find_app_data_dirs() {
+        if let Some(tp) = transcript_path(&app_data, conv_id) {
+            if ok_brain_file(&app_data, &tp) {
+                return Some((app_data, tp));
+            }
+        }
+    }
+    None
+}
+
+fn read_session_head(tr_path: &Path) -> SessionHead {
+    let Ok(mut f) = File::open(tr_path) else {
+        return SessionHead::default();
+    };
+    let mut buf = vec![0u8; HEAD_READ_BYTES];
+    let n = f.read(&mut buf).unwrap_or(0);
+    let raw = String::from_utf8_lossy(&buf[..n]);
+    static WS_RE: OnceLock<Regex> = OnceLock::new();
+    let ws_re = WS_RE.get_or_init(|| {
+        Regex::new(r#"([A-Za-z]:[\\/][^\s"'`<>|]{3,80}|/(?:Users|home|workspace|projects)/[^\s"'`<>|]{2,80})"#).unwrap()
+    });
+    let mut head = SessionHead::default();
+    let mut saw_idx = false;
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let Ok(step) = serde_json::from_str::<Value>(t) else {
+            continue;
+        };
+        if !saw_idx {
+            if let Some(si) = step.get("step_index").and_then(|v| v.as_i64()) {
+                head.first_step_index = si.max(0) as usize;
+                saw_idx = true;
+            }
+        }
+        if head.created_at == 0 {
+            if let Some(ca) = step.get("created_at").and_then(|v| v.as_str()) {
+                head.created_at = parse_rfc3339_ms(ca);
+            }
+        }
+        if head.title.is_empty() && step.get("type").and_then(|v| v.as_str()) == Some("USER_INPUT") {
+            if let Some(c) = step.get("content").and_then(|v| v.as_str()) {
+                let cleaned = strip_user_request_wrapper(c);
+                if !cleaned.is_empty() {
+                    head.title = one_line(&cleaned, 96);
+                    head.has_user_input = true;
+                }
+            }
+        }
+        if head.first_model.is_empty() {
+            if let Some(m) = step.get("model").and_then(|v| v.as_str()) {
+                if !m.is_empty() {
+                    head.first_model = m.to_string();
+                }
+            }
+        }
+        if head.inferred_path.is_empty() {
+            if let Some(cap) = ws_re.captures(line) {
+                head.inferred_path = cap[1].to_string();
+            }
+        }
+        if !head.title.is_empty() && !head.first_model.is_empty() && head.created_at > 0 && saw_idx && !head.inferred_path.is_empty() {
+            break;
+        }
+    }
+    head
+}
+
+fn read_subagent_registry(app_data: &Path, conv_id: &str) -> Vec<Value> {
+    let Some(dir) = brain_path(app_data, conv_id, &[".system_generated", "subagents"]) else {
+        return Vec::new();
+    };
+    if !dir.is_dir() || !within_dir(&app_data.join("brain"), &dir) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for f in safe_readdir(&dir) {
+        if !f.ends_with(".json") {
+            continue;
+        }
+        let fp = dir.join(&f);
+        if !ok_brain_file(app_data, &fp) {
+            continue;
+        }
+        if let Ok(raw) = fs::read_to_string(&fp) {
+            if let Ok(j) = serde_json::from_str::<Value>(&raw) {
+                let id = j
+                    .get("conversationId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&f[..f.len() - 5]);
+                if is_valid_id(id) {
+                    let desc = j.get("subagentDescriptor");
+                    let role = desc
+                        .and_then(|d| d.get("role").or_else(|| d.get("typeName")))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&id[..id.len().min(8)]);
+                    let type_name = desc
+                        .and_then(|d| d.get("typeName"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    out.push(json!({ "id": id, "role": role, "typeName": type_name }));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn get_all_subagent_conv_ids() -> HashSet<String> {
+    let mut set = HashSet::new();
+    for app_data in find_app_data_dirs() {
+        let brain_root = app_data.join("brain");
+        for entry in safe_readdir(&brain_root) {
+            if !is_valid_id(&entry) {
+                continue;
+            }
+            for s in read_subagent_registry(&app_data, &entry) {
+                if let Some(id) = s.get("id").and_then(|v| v.as_str()) {
+                    set.insert(id.to_string());
+                }
+            }
+        }
+    }
+    set
+}
+
+fn read_live_swarm_workers(app_data: &Path, conv_id: &str, now: i64) -> Vec<Value> {
+    let Some(mp) = brain_path(app_data, conv_id, &[".system_generated", "swarm", "members.json"]) else {
+        return Vec::new();
+    };
+    if !ok_brain_file(app_data, &mp) {
+        return Vec::new();
+    }
+    let Ok(raw) = fs::read_to_string(&mp) else {
+        return Vec::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    let Some(members) = parsed.get("members").and_then(|v| v.as_object()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (name, m) in members {
+        if m.get("killed").and_then(|v| v.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let cid = m.get("conversation_id").and_then(|v| v.as_str()).unwrap_or("");
+        if cid.is_empty() || cid == conv_id {
+            continue;
+        }
+        let wtr = summarize_transcript(app_data, cid, false);
+        let status = resolve_session_status(Some(&wtr), now);
+        let task = m.get("task").and_then(|v| v.as_str()).unwrap_or("");
+        let act = if wtr.activity.is_empty() {
+            one_line(task, 90)
+        } else {
+            wtr.activity
+        };
+        out.push(json!({
+            "id": cid,
+            "role": name,
+            "typeName": m.get("role").and_then(|v| v.as_str()).unwrap_or("worker"),
+            "kind": "swarm-worker",
+            "status": status,
+            "steps": wtr.steps,
+            "activity": act,
+            "checklist": wtr.checklist_summary,
+            "focus": wtr.focus,
+            "modelLabel": humanize_model(m.get("model").and_then(|v| v.as_str()).unwrap_or("")),
+            "updatedAt": wtr.mtime,
+        }));
+    }
+    out.sort_by(|a, b| {
+        let rank = |s: &str| match s {
+            "working" => 0,
+            "error" => 1,
+            _ => 2,
+        };
+        rank(a.get("status").and_then(|v| v.as_str()).unwrap_or(""))
+            .cmp(&rank(b.get("status").and_then(|v| v.as_str()).unwrap_or("")))
+            .then_with(|| {
+                b.get("updatedAt").and_then(|v| v.as_i64()).unwrap_or(0)
+                    .cmp(&a.get("updatedAt").and_then(|v| v.as_i64()).unwrap_or(0))
+            })
+    });
+    out
+}
+
+pub fn list_sessions(
+    current_conv_id: &str,
+    include_swarms: bool,
+    include_btw: bool,
+    include_subagents: bool,
+    limit: usize,
+) -> Value {
+    hydrate_meta_cache();
+    let safe_limit = limit.clamp(10, 250);
+    let (swarm_ids, worker_ids) = get_swarm_registry_sets();
+    let global_sub_ids = get_all_subagent_conv_ids();
+    let now = now_ms();
+
+    let mut seen = HashSet::new();
+    let mut disk_entries = Vec::new();
+    for app_data in find_app_data_dirs() {
+        let brain_root = app_data.join("brain");
+        for entry in safe_readdir(&brain_root) {
+            if entry.starts_with('.') || entry == "tempmediaStorage" || !is_valid_id(&entry) || !seen.insert(entry.clone()) {
+                continue;
+            }
+            let Some(tp) = transcript_path(&app_data, &entry) else {
+                continue;
+            };
+            if !ok_brain_file(&app_data, &tp) {
+                continue;
+            }
+            let st = stat_of(&tp);
+            if st.size > 0 {
+                disk_entries.push((app_data.clone(), entry, tp, st));
+            }
+        }
+    }
+    disk_entries.sort_by(|a, b| b.3.mtime.cmp(&a.3.mtime));
+
+    let mut sessions = Vec::new();
+    let mut projects_map: HashMap<String, (String, String, usize, usize, usize, i64)> = HashMap::new();
+    let mut btw_index = Vec::new();
+    let mut running = 0usize;
+    let mut idle = 0usize;
+    let mut error = 0usize;
+    let mut btw_count = 0usize;
+
+    for (app_data, id, tp, st) in disk_entries {
+        if sessions.len() >= safe_limit {
+            break;
+        }
+        let is_swarm = swarm_ids.contains(&id);
+        let is_swarm_worker = !is_swarm && worker_ids.contains(&id);
+        let is_known_sub = global_sub_ids.contains(&id) || is_swarm_worker;
+        if !include_swarms && (is_swarm || is_swarm_worker) {
+            continue;
+        }
+        if !include_subagents && is_known_sub && id != current_conv_id {
+            continue;
+        }
+
+        let head = read_session_head(&tp);
+        if !include_subagents && !head.has_user_input && !is_swarm && id != current_conv_id {
+            continue;
+        }
+        let is_btw = !is_swarm && !is_known_sub && head.has_user_input && head.first_step_index > 0;
+        if !include_btw && is_btw && id != current_conv_id {
+            continue;
+        }
+
+        let tr = summarize_transcript(&app_data, &id, false);
+        let mut status = resolve_session_status(Some(&tr), now);
+        let mut activity = tr.activity.clone();
+        let mut activity_kind = tr.activity_kind.clone();
+        let mut eff_updated_at = st.mtime;
+        let mut active_workers_count = 0usize;
+        let mut live_workers_count = 0usize;
+
+        if is_swarm {
+            let lw = read_live_swarm_workers(&app_data, &id, now);
+            live_workers_count = lw.len();
+            let active_w: Vec<&Value> = lw
+                .iter()
+                .filter(|w| w.get("status").and_then(|v| v.as_str()) == Some("working"))
+                .collect();
+            active_workers_count = active_w.len();
+            if !active_w.is_empty() {
+                status = "working";
+                for w in &active_w {
+                    eff_updated_at = eff_updated_at.max(w.get("updatedAt").and_then(|v| v.as_i64()).unwrap_or(0));
+                }
+                if activity.is_empty() || is_meta_tool(&activity) {
+                    let role = active_w[0].get("role").and_then(|v| v.as_str()).unwrap_or("worker");
+                    let wact = active_w[0].get("activity").and_then(|v| v.as_str()).unwrap_or("Working…");
+                    activity = format!("@{}: {}", role, wact);
+                    activity_kind = "worker".into();
+                }
+            }
+        }
+
+        match status {
+            "working" => running += 1,
+            "error" => error += 1,
+            _ => idle += 1,
+        }
+        if is_btw {
+            btw_count += 1;
+        }
+
+        let persisted = get_cached_conv_meta(&id);
+        let mut project_id = persisted
+            .as_ref()
+            .map(|c| c.project_id.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "outside-of-project".into());
+        if project_id == "outside-of-project" && !head.inferred_path.is_empty() {
+            if let Some((pid, _)) = infer_project_from_path(&head.inferred_path) {
+                project_id = pid;
+            }
+        }
+        let proj_info = get_cached_project(&project_id);
+        let title = persisted
+            .as_ref()
+            .map(|c| c.title.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| if !head.title.is_empty() { Some(head.title.clone()) } else { None })
+            .unwrap_or_else(|| format!("Conversation {}", &id[..id.len().min(8)]));
+        let fork_step_index = if is_btw { head.first_step_index } else { 0 };
+        let own_steps = if is_btw && tr.steps > fork_step_index {
+            tr.steps - fork_step_index
+        } else {
+            tr.steps
+        };
+
+        if is_btw {
+            btw_index.push(json!({
+                "id": id,
+                "projectId": project_id,
+                "title": title,
+                "status": status,
+                "steps": own_steps,
+                "forkStepIndex": fork_step_index,
+                "activity": activity,
+                "updatedAt": eff_updated_at,
+            }));
+        }
+
+        let entry = projects_map
+            .entry(project_id.clone())
+            .or_insert_with(|| (proj_info.name.clone(), proj_info.workspace_path.clone(), 0, 0, 0, 0));
+        entry.2 += 1;
+        if status == "working" {
+            entry.3 += 1;
+        }
+        if is_btw {
+            entry.4 += 1;
+        }
+        entry.5 = entry.5.max(eff_updated_at);
+
+        sessions.push(json!({
+            "id": id,
+            "projectId": project_id,
+            "projectName": proj_info.name,
+            "workspacePath": proj_info.workspace_path,
+            "title": title,
+            "summary": "",
+            "status": status,
+            "runState": "",
+            "steps": own_steps,
+            "totalTrajectorySteps": tr.steps,
+            "forkStepIndex": fork_step_index,
+            "activity": activity,
+            "activityKind": activity_kind,
+            "checklist": tr.checklist_summary,
+            "focus": tr.focus,
+            "activeWorkersCount": active_workers_count,
+            "liveWorkersCount": live_workers_count,
+            "modelLabel": humanize_model(&head.first_model),
+            "pinned": false,
+            "starred": false,
+            "tags": [],
+            "isCurrent": !current_conv_id.is_empty() && id == current_conv_id,
+            "isSwarm": is_swarm,
+            "isSwarmWorker": is_swarm_worker,
+            "isSubagent": is_known_sub,
+            "isBtw": is_btw,
+            "parentId": "",
+            "createdAt": head.created_at,
+            "updatedAt": eff_updated_at,
+            "transcriptBytes": st.size,
+        }));
+    }
+
+    if !btw_index.is_empty() {
+        if let Ok(mut g) = btw_index_cache().lock() {
+            *g = btw_index;
+        }
+    }
+
+    let mut projects: Vec<Value> = projects_map
+        .into_iter()
+        .map(|(id, (name, ws, count, run, btw, latest))| {
+            json!({
+                "id": id,
+                "name": name,
+                "workspacePath": ws,
+                "count": count,
+                "runningCount": run,
+                "btwCount": btw,
+                "latestUpdatedAt": latest,
+            })
+        })
+        .collect();
+    projects.sort_by(|a, b| {
+        let ar = a.get("runningCount").and_then(|v| v.as_u64()).unwrap_or(0) > 0;
+        let br = b.get("runningCount").and_then(|v| v.as_u64()).unwrap_or(0) > 0;
+        if ar != br {
+            return br.cmp(&ar);
+        }
+        let ag = a.get("id").and_then(|v| v.as_str()) == Some("outside-of-project");
+        let bg = b.get("id").and_then(|v| v.as_str()) == Some("outside-of-project");
+        if ag != bg {
+            return ag.cmp(&bg);
+        }
+        b.get("latestUpdatedAt").and_then(|v| v.as_i64()).unwrap_or(0)
+            .cmp(&a.get("latestUpdatedAt").and_then(|v| v.as_i64()).unwrap_or(0))
+    });
+
+    sessions.sort_by(|a, b| {
+        let ac = a.get("isCurrent").and_then(|v| v.as_bool()).unwrap_or(false);
+        let bc = b.get("isCurrent").and_then(|v| v.as_bool()).unwrap_or(false);
+        if ac != bc {
+            return bc.cmp(&ac);
+        }
+        let ar = a.get("status").and_then(|v| v.as_str()) == Some("working");
+        let br = b.get("status").and_then(|v| v.as_str()) == Some("working");
+        if ar != br {
+            return br.cmp(&ar);
+        }
+        b.get("updatedAt").and_then(|v| v.as_i64()).unwrap_or(0)
+            .cmp(&a.get("updatedAt").and_then(|v| v.as_i64()).unwrap_or(0))
+    });
+
+    json!({
+        "currentConvId": current_conv_id,
+        "lsConnected": false,
+        "counts": { "running": running, "idle": idle, "error": error, "btw": btw_count, "total": sessions.len() },
+        "projects": projects,
+        "sessions": sessions,
+    })
+}
+
+fn summarize_tool_args(args: &serde_json::Map<String, Value>) -> String {
+    let mut pairs = Vec::new();
+    for (k, v) in args {
+        let val_str = match v {
+            Value::Null => continue,
+            Value::String(s) if s.is_empty() => continue,
+            Value::String(s) => s.clone(),
+            _ => v.to_string(),
+        };
+        let short = if val_str.chars().count() > 160 {
+            format!("{}…", val_str.chars().take(160).collect::<String>())
+        } else {
+            val_str
+        };
+        pairs.push(format!("{}: {}", k, short));
+        if pairs.join("\n").len() > 380 {
+            break;
+        }
+    }
+    pairs.join("\n").chars().take(420).collect()
+}
+
+fn parse_system_message(raw_content: &str) -> (&'static str, String, String) {
+    static HEADER_RE: OnceLock<Regex> = OnceLock::new();
+    static MSG_RE: OnceLock<Regex> = OnceLock::new();
+    let stripped = HEADER_RE
+        .get_or_init(|| Regex::new(r"(?is)^The following is a <SYSTEM_MESSAGE>[\s\S]*?<SYSTEM_MESSAGE>\s*").unwrap())
+        .replace(raw_content.trim(), "")
+        .trim()
+        .to_string();
+    let body = stripped.trim_end_matches("</SYSTEM_MESSAGE>").trim();
+    if let Some(cap) = MSG_RE
+        .get_or_init(|| Regex::new(r"(?s)^\[Message\]\s*(?:timestamp=\S+\s*)?sender=(\S+)\s*(?:priority=\S+\s*)?content=([\s\S]*)$").unwrap())
+        .captures(body)
+    {
+        let sender = &cap[1];
+        let content = cap[2].trim();
+        if sender.to_lowercase().contains("task-") {
+            let short = sender.rsplit('/').next().unwrap_or(sender);
+            return ("task", format!("Task · {}", short), content.to_string());
+        }
+        if is_valid_id(sender) {
+            return ("subagent", format!("Subagent · {}", &sender[..sender.len().min(8)]), content.to_string());
+        }
+        return ("system", format!("System · {}", sender), content.to_string());
+    }
+    if body.to_lowercase().starts_with("[browser_host_facts") {
+        return ("browser", "Browser Facts".into(), body.to_string());
+    }
+    if body.to_lowercase().starts_with("[plan review") || body.to_lowercase().starts_with("plan mode is") {
+        return ("plan", "Plan Review".into(), body.to_string());
+    }
+    ("system", "System".into(), if body.is_empty() { raw_content.to_string() } else { body.to_string() })
+}
+
+fn list_session_artifacts(app_data: &Path, conv_id: &str) -> Vec<Value> {
+    let Some(dir) = brain_path(app_data, conv_id, &[]) else {
+        return Vec::new();
+    };
+    if !dir.is_dir() || !within_dir(&app_data.join("brain"), &dir) {
+        return Vec::new();
+    }
+    let skip = [".system_generated", ".user_uploaded", "browser_sandbox", "scratch", "tempmediaStorage"];
+    let mut out = Vec::new();
+    for name in safe_readdir(&dir) {
+        if name.starts_with('.') || name.ends_with(".metadata.json") || skip.contains(&name.as_str()) {
+            continue;
+        }
+        let full = dir.join(&name);
+        if full.is_file() {
+            let st = stat_of(&full);
+            out.push((st.mtime, json!({ "name": name, "size": st.size.max(0), "mtime": st.mtime })));
+        }
+    }
+    out.sort_by(|a, b| b.0.cmp(&a.0));
+    out.into_iter().take(20).map(|x| x.1).collect()
+}
+
+fn list_session_tasks(app_data: &Path, conv_id: &str) -> Vec<Value> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"^task-[A-Za-z0-9_-]+\.log$").unwrap());
+    let Some(dir) = brain_path(app_data, conv_id, &[".system_generated", "tasks"]) else {
+        return Vec::new();
+    };
+    if !dir.is_dir() || !within_dir(&app_data.join("brain"), &dir) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for name in safe_readdir(&dir) {
+        if !re.is_match(&name) {
+            continue;
+        }
+        let full = dir.join(&name);
+        if full.is_file() {
+            let st = stat_of(&full);
+            out.push((st.mtime, json!({ "name": name, "size": st.size.max(0), "mtime": st.mtime })));
+        }
+    }
+    out.sort_by(|a, b| b.0.cmp(&a.0));
+    out.into_iter().take(15).map(|x| x.1).collect()
+}
+
+pub fn get_session_snapshot(conv_id: &str, tail: usize, before: usize, client_etag: &str, current_conv_id: &str) -> Option<Value> {
+    hydrate_meta_cache();
+    let (app_data, tr_path) = locate_conv_app_data(conv_id)?;
+    let st = stat_of(&tr_path);
+    if st.size <= 0 {
+        return None;
+    }
+    let now = now_ms();
+    let live_workers = read_live_swarm_workers(&app_data, conv_id, now);
+    let w_sig: String = live_workers
+        .iter()
+        .map(|w| {
+            format!(
+                "{}:{}:{}",
+                w.get("role").and_then(|v| v.as_str()).unwrap_or(""),
+                w.get("status").and_then(|v| v.as_str()).unwrap_or(""),
+                w.get("updatedAt").and_then(|v| v.as_i64()).unwrap_or(0)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let safe_tail = tail.clamp(20, 400);
+    let etag = format!("{}:{}:{}:{}", st.sig, w_sig, safe_tail, before);
+    if !client_etag.is_empty() && client_etag == etag {
+        return Some(json!({ "unchanged": true, "etag": etag }));
+    }
+
+    let size_u = st.size as u64;
+    let mut truncated_head = false;
+    let raw = if size_u <= MAX_FULL_READ_BYTES {
+        fs::read_to_string(&tr_path).unwrap_or_default()
+    } else {
+        truncated_head = true;
+        let start = size_u.saturating_sub(LARGE_TAIL_BYTES);
+        let len = (size_u - start) as usize;
+        let mut s = String::new();
+        if let Ok(mut f) = File::open(&tr_path) {
+            let _ = f.seek(SeekFrom::Start(start));
+            let mut buf = vec![0u8; len];
+            let n = f.read(&mut buf).unwrap_or(0);
+            s = String::from_utf8_lossy(&buf[..n]).into_owned();
+            if let Some(nl) = s.find('\n') {
+                s = s[nl + 1..].to_string();
+            }
+        }
+        s
+    };
+
+    static EXIT_RE: OnceLock<Regex> = OnceLock::new();
+    static SUB_RE: OnceLock<Regex> = OnceLock::new();
+    let exit_re = EXIT_RE.get_or_init(|| Regex::new(r"(?i)Command exited with code (-?\d+)").unwrap());
+    let sub_re = SUB_RE.get_or_init(|| Regex::new(r#"(?i)"conversationId"\s*:\s*"([0-9a-f-]{8,})""#).unwrap());
+
+    let mut steps = Vec::new();
+    let mut tool_freq: HashMap<String, usize> = HashMap::new();
+    let mut models_seen: Vec<String> = Vec::new();
+    let mut models_set: HashSet<String> = HashSet::new();
+    let mut sub_meta: HashMap<String, Value> = HashMap::new();
+
+    let mut planner_calls: Vec<Value> = Vec::new();
+    let mut planner_index: Option<i64> = None;
+    let mut planner_results = 0usize;
+
+    let mut user_turns = 0usize;
+    let mut planner_turns = 0usize;
+    let mut total_tool_calls = 0usize;
+    let mut error_count = 0usize;
+    let mut checkpoint_count = 0usize;
+    let mut tok_in = 0i64;
+    let mut tok_cache = 0i64;
+    let mut tok_out = 0i64;
+    let mut latest_model = String::new();
+    let mut started_at = 0i64;
+    let mut updated_at = st.mtime;
+    let mut max_step_index = 0usize;
+    let mut first_step_index: Option<usize> = None;
+    let mut prev_ts = 0i64;
+    let mut fallback_title = String::new();
+
+    let mut checklist: Option<Value> = None;
+    let mut checklist_runs: Vec<(String, Value)> = Vec::new();
+    let mut live_focus: Option<Value> = None;
+    let mut latest_thinking: Option<Value> = None;
+
+    for (i, line) in raw.lines().enumerate() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let Ok(step) = serde_json::from_str::<Value>(t) else {
+            continue;
+        };
+        if !step.is_object() || is_ui_only_system_message(&step) {
+            continue;
+        }
+        let step_index = step.get("step_index").and_then(|v| v.as_i64()).unwrap_or(i as i64).max(0) as usize;
+        if first_step_index.is_none() {
+            first_step_index = Some(step_index);
+        }
+        max_step_index = max_step_index.max(step_index);
+        let ts = step.get("created_at").and_then(|v| v.as_str()).map(parse_rfc3339_ms).unwrap_or(0);
+        if ts > 0 {
+            if started_at == 0 {
+                started_at = ts;
+            }
+            updated_at = updated_at.max(ts);
+        }
+        let duration_ms = if ts > 0 && prev_ts > 0 && ts >= prev_ts { ts - prev_ts } else { 0 };
+        if ts > 0 {
+            prev_ts = ts;
+        }
+
+        let model_raw = step.get("model").and_then(|v| v.as_str()).unwrap_or("");
+        if !model_raw.is_empty() {
+            latest_model = model_raw.to_string();
+            let hm = humanize_model(model_raw);
+            if models_set.insert(hm.clone()) && models_seen.len() < 6 {
+                models_seen.push(hm);
+            }
+        }
+
+        let in_t = step.get("input_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
+        let cache_t = step.get("cache_read_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
+        let out_t = step.get("output_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
+        tok_in += in_t;
+        tok_cache += cache_t;
+        tok_out += out_t;
+        let tokens_val = if in_t > 0 || cache_t > 0 || out_t > 0 {
+            json!({ "input": in_t, "cacheRead": cache_t, "output": out_t })
+        } else {
+            Value::Null
+        };
+
+        let status = step.get("status").and_then(|v| v.as_str()).unwrap_or("DONE");
+        let typ = step.get("type").and_then(|v| v.as_str()).unwrap_or("UNKNOWN");
+        let error = step.get("error").and_then(|v| v.as_str()).map(|s| clip_text(s, 800)).unwrap_or_default();
+        if typ == "ERROR_MESSAGE" || status == "ERROR" {
+            error_count += 1;
+        }
+
+        match typ {
+            "USER_INPUT" => {
+                user_turns += 1;
+                let clean = strip_user_request_wrapper(step.get("content").and_then(|v| v.as_str()).unwrap_or(""));
+                if fallback_title.is_empty() && !clean.is_empty() {
+                    fallback_title = one_line(&clean, 96);
+                }
+                steps.push(json!({
+                    "index": step_index,
+                    "type": typ,
+                    "category": "user",
+                    "status": status,
+                    "ts": ts,
+                    "durationMs": 0,
+                    "model": "",
+                    "tokens": Value::Null,
+                    "thinking": "",
+                    "thinkingTitle": "",
+                    "text": clip_text(&clean, STEP_TEXT_CAP),
+                    "toolName": "",
+                    "toolSummary": "",
+                    "exitCode": Value::Null,
+                    "toolCalls": [],
+                    "subagentId": "",
+                    "subagentRole": "",
+                    "error": error,
+                }));
+            }
+            "PLANNER_RESPONSE" => {
+                planner_turns += 1;
+                let calls = step.get("tool_calls").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                planner_calls = calls.clone();
+                planner_index = Some(step_index as i64);
+                planner_results = 0;
+
+                let mut badges = Vec::new();
+                for tc in &calls {
+                    let name = tc.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    if name.is_empty() {
+                        continue;
+                    }
+                    total_tool_calls += 1;
+                    *tool_freq.entry(name.to_string()).or_insert(0) += 1;
+                    let args_obj = tc.get("args").and_then(|v| v.as_object());
+                    if name == "update_steps" {
+                        let parsed_items: Vec<ChecklistItem> = parse_checklist_steps(args_obj.and_then(|a| a.get("steps")));
+                        if !parsed_items.is_empty() {
+                            if let Some(sum) = summarize_checklist(&parsed_items) {
+                                let cl_val = json!({
+                                    "items": parsed_items,
+                                    "done": sum.done,
+                                    "inProgress": sum.in_progress,
+                                    "failed": sum.failed,
+                                    "skipped": sum.skipped,
+                                    "total": sum.total,
+                                    "currentTitle": sum.current_title,
+                                    "stepIndex": step_index,
+                                    "ts": ts,
+                                });
+                                checklist = Some(cl_val.clone());
+                                let run_key = parsed_items.iter().map(|x| x.title.as_str()).collect::<Vec<_>>().join("\n");
+                                if let Some(last) = checklist_runs.last_mut() {
+                                    if last.0 == run_key {
+                                        last.1 = cl_val;
+                                    } else {
+                                        checklist_runs.push((run_key, cl_val));
+                                    }
+                                } else {
+                                    checklist_runs.push((run_key, cl_val));
+                                }
+                                if checklist_runs.len() > 8 {
+                                    checklist_runs.remove(0);
+                                }
+                                let sum_txt = if sum.current_title.is_empty() {
+                                    format!("{}/{}", sum.done, sum.total)
+                                } else {
+                                    format!("{}/{} · {}", sum.done, sum.total, sum.current_title)
+                                };
+                                badges.push(json!({
+                                    "name": name,
+                                    "summary": sum_txt,
+                                    "role": "",
+                                    "argsPreview": "",
+                                    "checklist": parsed_items,
+                                }));
+                                continue;
+                            }
+                        }
+                    } else if name == "update_focus" {
+                        let f = value_str(args_obj.and_then(|a| a.get("focus")));
+                        let fl = one_line(&f, 140);
+                        if !fl.is_empty() {
+                            live_focus = Some(json!({ "text": fl, "stepIndex": step_index, "ts": ts }));
+                            badges.push(json!({ "name": name, "summary": fl, "role": "", "argsPreview": "" }));
+                            continue;
+                        }
+                    }
+                    let summary = describe_tool_call(tc);
+                    let role = if name == "invoke_subagent" {
+                        value_str(args_obj.and_then(|a| a.get("Role")))
+                    } else {
+                        String::new()
+                    };
+                    let args_preview = args_obj.map(summarize_tool_args).unwrap_or_default();
+                    badges.push(json!({
+                        "name": name,
+                        "summary": if summary == name { "" } else { &summary },
+                        "role": role,
+                        "argsPreview": args_preview,
+                    }));
+                }
+
+                let thinking_raw = step.get("thinking").and_then(|v| v.as_str()).unwrap_or("");
+                let thinking = if thinking_raw.trim().is_empty() {
+                    String::new()
+                } else {
+                    clip_text(thinking_raw.trim(), STEP_THINKING_CAP)
+                };
+                let think_title = thinking_heading(thinking_raw);
+                if !thinking.is_empty() {
+                    latest_thinking = Some(json!({
+                        "title": if think_title.is_empty() { "Thinking" } else { &think_title },
+                        "text": thinking,
+                        "stepIndex": step_index,
+                        "ts": ts,
+                        "durationMs": duration_ms,
+                    }));
+                }
+                let text = clip_text(step.get("content").and_then(|v| v.as_str()).unwrap_or("").trim(), STEP_TEXT_CAP);
+                let cat = if !error.is_empty() || status == "ERROR" { "error" } else { "model" };
+                steps.push(json!({
+                    "index": step_index,
+                    "type": typ,
+                    "category": cat,
+                    "status": status,
+                    "ts": ts,
+                    "durationMs": duration_ms,
+                    "model": humanize_model(model_raw),
+                    "tokens": tokens_val,
+                    "thinking": thinking,
+                    "thinkingTitle": think_title,
+                    "text": text,
+                    "toolName": "",
+                    "toolSummary": "",
+                    "exitCode": Value::Null,
+                    "toolCalls": badges,
+                    "subagentId": "",
+                    "subagentRole": "",
+                    "error": error,
+                }));
+            }
+            "GENERIC" => {
+                let call_idx = if let Some(pi) = planner_index {
+                    (step_index as i64 - pi - 1) as isize
+                } else {
+                    planner_results as isize
+                };
+                let call = if call_idx >= 0 && (call_idx as usize) < planner_calls.len() {
+                    Some(&planner_calls[call_idx as usize])
+                } else {
+                    None
+                };
+                planner_results += 1;
+                let tool_name = call.and_then(|c| c.get("name")).and_then(|v| v.as_str()).unwrap_or("");
+                let tool_summary = call.map(describe_tool_call).unwrap_or_default();
+                let content = step.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                let exit_code = step
+                    .get("exit_code")
+                    .and_then(|v| v.as_i64())
+                    .or_else(|| exit_re.captures(content).and_then(|c| c[1].parse::<i64>().ok()));
+
+                let mut sub_id = String::new();
+                let mut sub_role = String::new();
+                if tool_name == "invoke_subagent" {
+                    if let Some(cap) = sub_re.captures(content) {
+                        sub_id = cap[1].to_string();
+                        let args_obj = call.and_then(|c| c.get("args")).and_then(|v| v.as_object());
+                        sub_role = value_str(args_obj.and_then(|a| a.get("Role").or_else(|| a.get("TypeName"))));
+                        if sub_role.is_empty() {
+                            sub_role = "Subagent".into();
+                        }
+                        sub_meta.insert(
+                            sub_id.clone(),
+                            json!({
+                                "id": sub_id,
+                                "role": sub_role,
+                                "typeName": value_str(args_obj.and_then(|a| a.get("TypeName"))),
+                                "spawnedAt": ts,
+                                "spawnStep": step_index,
+                            }),
+                        );
+                    }
+                }
+                let is_err = status == "ERROR" || exit_code.map(|c| c != 0).unwrap_or(false);
+                if is_err && status != "ERROR" {
+                    error_count += 1;
+                }
+                steps.push(json!({
+                    "index": step_index,
+                    "type": typ,
+                    "category": if is_err { "error" } else { "tool" },
+                    "status": status,
+                    "ts": ts,
+                    "durationMs": duration_ms,
+                    "model": "",
+                    "tokens": Value::Null,
+                    "thinking": "",
+                    "thinkingTitle": "",
+                    "text": clip_text(content, STEP_TEXT_CAP),
+                    "toolName": tool_name,
+                    "toolSummary": tool_summary,
+                    "isMetaTool": !is_err && is_meta_tool(tool_name),
+                    "exitCode": exit_code,
+                    "toolCalls": [],
+                    "subagentId": sub_id,
+                    "subagentRole": sub_role,
+                    "error": error,
+                }));
+            }
+            "CHECKPOINT" => {
+                checkpoint_count += 1;
+                let content = step.get("content").and_then(|v| v.as_str()).unwrap_or("Context checkpoint created");
+                steps.push(json!({
+                    "index": step_index,
+                    "type": typ,
+                    "category": "checkpoint",
+                    "status": status,
+                    "ts": ts,
+                    "durationMs": 0,
+                    "model": "",
+                    "tokens": Value::Null,
+                    "thinking": "",
+                    "thinkingTitle": "",
+                    "text": clip_text(content, 1200),
+                    "toolName": "",
+                    "toolSummary": "Context checkpoint",
+                    "exitCode": Value::Null,
+                    "toolCalls": [],
+                    "subagentId": "",
+                    "subagentRole": "",
+                    "error": error,
+                }));
+            }
+            "ERROR_MESSAGE" => {
+                let content = step.get("content").and_then(|v| v.as_str()).unwrap_or(if error.is_empty() { "Error" } else { &error });
+                steps.push(json!({
+                    "index": step_index,
+                    "type": typ,
+                    "category": "error",
+                    "status": if status.is_empty() { "ERROR" } else { status },
+                    "ts": ts,
+                    "durationMs": duration_ms,
+                    "model": humanize_model(model_raw),
+                    "tokens": Value::Null,
+                    "thinking": "",
+                    "thinkingTitle": "",
+                    "text": clip_text(content, STEP_TEXT_CAP),
+                    "toolName": "",
+                    "toolSummary": "",
+                    "exitCode": Value::Null,
+                    "toolCalls": [],
+                    "subagentId": "",
+                    "subagentRole": "",
+                    "error": error,
+                }));
+            }
+            _ => {
+                let content = step.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if content.is_empty() && error.is_empty() {
+                    continue;
+                }
+                let (sys_kind, sys_label, sys_text) = parse_system_message(content);
+                steps.push(json!({
+                    "index": step_index,
+                    "type": typ,
+                    "category": "system",
+                    "systemKind": sys_kind,
+                    "toolSummary": sys_label,
+                    "status": status,
+                    "ts": ts,
+                    "durationMs": duration_ms,
+                    "model": "",
+                    "tokens": Value::Null,
+                    "thinking": "",
+                    "thinkingTitle": "",
+                    "text": clip_text(&sys_text, 2400),
+                    "toolName": "",
+                    "exitCode": Value::Null,
+                    "toolCalls": [],
+                    "subagentId": "",
+                    "subagentRole": "",
+                    "error": error,
+                }));
+            }
+        }
+    }
+
+    let first_idx = first_step_index.unwrap_or(0);
+    let tr = summarize_transcript(&app_data, conv_id, false);
+    let (swarm_ids, worker_ids) = get_swarm_registry_sets();
+    let global_subs = get_all_subagent_conv_ids();
+    let is_btw = !swarm_ids.contains(conv_id) && !worker_ids.contains(conv_id) && !global_subs.contains(conv_id) && first_idx > 0;
+
+    let mut tool_breakdown: Vec<(String, usize)> = tool_freq.into_iter().collect();
+    tool_breakdown.sort_by(|a, b| b.1.cmp(&a.1));
+    let tool_breakdown_json: Vec<Value> = tool_breakdown
+        .into_iter()
+        .take(10)
+        .map(|(name, count)| json!({ "name": name, "count": count }))
+        .collect();
+
+    let raw_total_steps = steps.len().max(max_step_index + 1);
+    let own_total_steps = if is_btw {
+        steps.len().max(raw_total_steps.saturating_sub(first_idx))
+    } else {
+        raw_total_steps
+    };
+
+    let checklist_history: Vec<Value> = if checklist_runs.len() > 1 {
+        checklist_runs[..checklist_runs.len() - 1]
+            .iter()
+            .rev()
+            .take(6)
+            .map(|r| r.1.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let total_visible = steps.len();
+    let end = if before > 0 { before.min(total_visible) } else { total_visible };
+    let start = end.saturating_sub(safe_tail);
+    let slice = steps[start..end].to_vec();
+
+    let mut seen_sub = HashSet::new();
+    let mut subagents_all = Vec::new();
+    for w in &live_workers {
+        if let Some(id) = w.get("id").and_then(|v| v.as_str()) {
+            if seen_sub.insert(id.to_string()) {
+                subagents_all.push(w.clone());
+            }
+        }
+    }
+    for sub in sub_meta.values() {
+        let sid = sub.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        if sid.is_empty() || !seen_sub.insert(sid.to_string()) {
+            continue;
+        }
+        let sub_tr = summarize_transcript(&app_data, sid, false);
+        subagents_all.push(json!({
+            "id": sid,
+            "role": sub.get("role").cloned().unwrap_or(json!("Subagent")),
+            "typeName": sub.get("typeName").cloned().unwrap_or(json!("")),
+            "kind": "subagent",
+            "status": resolve_session_status(Some(&sub_tr), now),
+            "steps": sub_tr.steps,
+            "activity": sub_tr.activity,
+            "updatedAt": if sub_tr.mtime > 0 { sub_tr.mtime } else { sub.get("spawnedAt").and_then(|v| v.as_i64()).unwrap_or(0) },
+        }));
+    }
+    for sub in read_subagent_registry(&app_data, conv_id) {
+        let sid = sub.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        if sid.is_empty() || !seen_sub.insert(sid.to_string()) {
+            continue;
+        }
+        let sub_tr = summarize_transcript(&app_data, sid, false);
+        subagents_all.push(json!({
+            "id": sid,
+            "role": sub.get("role").cloned().unwrap_or(json!("Subagent")),
+            "typeName": sub.get("typeName").cloned().unwrap_or(json!("")),
+            "kind": "subagent",
+            "status": resolve_session_status(Some(&sub_tr), now),
+            "steps": sub_tr.steps,
+            "activity": sub_tr.activity,
+            "updatedAt": sub_tr.mtime,
+        }));
+    }
+    let subagents_total = subagents_all.len();
+    subagents_all.truncate(30);
+
+    let mut status = resolve_session_status(Some(&tr), now);
+    let mut activity = tr.activity.clone();
+    let mut activity_kind = tr.activity_kind.clone();
+    let mut active_worker_name = String::new();
+    if let Some(aw) = subagents_all
+        .iter()
+        .find(|s| s.get("status").and_then(|v| v.as_str()) == Some("working"))
+    {
+        if status != "working" {
+            status = "working";
+            active_worker_name = aw.get("role").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if activity.is_empty() || is_meta_tool(&activity) {
+                let wa = aw.get("activity").and_then(|v| v.as_str()).unwrap_or("Working…");
+                activity = format!("@{}: {}", active_worker_name, wa);
+                activity_kind = "worker".into();
+            }
+        }
+    }
+
+    let persisted = get_cached_conv_meta(conv_id);
+    let project_id = persisted
+        .as_ref()
+        .map(|c| c.project_id.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "outside-of-project".into());
+    let project_info = get_cached_project(&project_id);
+    let title = persisted
+        .as_ref()
+        .map(|c| c.title.clone())
+        .filter(|s| !s.is_empty())
+        .or_else(|| if !fallback_title.is_empty() { Some(fallback_title.clone()) } else { None })
+        .unwrap_or_else(|| format!("Conversation {}", &conv_id[..conv_id.len().min(8)]));
+
+    let btw_threads: Vec<Value> = if is_btw || project_id == "outside-of-project" {
+        Vec::new()
+    } else {
+        btw_index_cache()
+            .lock()
+            .ok()
+            .map(|list| {
+                list.iter()
+                    .filter(|b| {
+                        b.get("id").and_then(|v| v.as_str()) != Some(conv_id)
+                            && b.get("projectId").and_then(|v| v.as_str()) == Some(project_id.as_str())
+                            && b.get("forkStepIndex").and_then(|v| v.as_u64()).unwrap_or(0) as usize <= raw_total_steps + 250
+                    })
+                    .take(15)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    Some(json!({
+        "sessionId": conv_id,
+        "projectId": project_id,
+        "projectName": project_info.name,
+        "workspacePath": project_info.workspace_path,
+        "title": title,
+        "summary": "",
+        "isCurrent": !current_conv_id.is_empty() && conv_id == current_conv_id,
+        "isSwarm": swarm_ids.contains(conv_id),
+        "isBtw": is_btw,
+        "forkStepIndex": if is_btw { first_idx } else { 0 },
+        "parentConversationId": "",
+        "pinned": false,
+        "starred": false,
+        "tags": [],
+        "status": status,
+        "runState": "",
+        "activity": activity,
+        "activityKind": activity_kind,
+        "activeWorkerName": active_worker_name,
+        "stats": {
+            "totalSteps": own_total_steps,
+            "parsedSteps": steps.len(),
+            "userTurns": user_turns,
+            "plannerTurns": planner_turns,
+            "toolCalls": total_tool_calls,
+            "errorCount": error_count,
+            "checkpointCount": checkpoint_count,
+            "tokens": {
+                "input": tok_in,
+                "cacheRead": tok_cache,
+                "output": tok_out,
+                "total": tok_in + tok_out,
+            },
+            "latestModel": humanize_model(&latest_model),
+            "models": models_seen,
+            "startedAt": started_at,
+            "updatedAt": updated_at,
+            "toolBreakdown": tool_breakdown_json,
+        },
+        "checklist": checklist,
+        "checklistHistory": checklist_history,
+        "liveFocus": live_focus,
+        "latestThinking": latest_thinking,
+        "subagents": subagents_all,
+        "subagentsTotal": subagents_total,
+        "btwThreads": btw_threads,
+        "tasks": list_session_tasks(&app_data, conv_id),
+        "artifacts": list_session_artifacts(&app_data, conv_id),
+        "truncatedHead": truncated_head,
+        "offset": start,
+        "before": end,
+        "totalVisibleSteps": total_visible,
+        "steps": slice,
+        "etag": etag,
+        "updatedAt": updated_at,
+    }))
+}
+
+pub fn get_session_raw(conv_id: &str) -> Option<Value> {
+    let (_app_data, tp) = locate_conv_app_data(conv_id)?;
+    let st = stat_of(&tp);
+    let size_u = st.size.max(0) as u64;
+    let len = size_u.min(RAW_TAIL_BYTES) as usize;
+    let start = size_u.saturating_sub(len as u64);
+    let truncated = start > 0;
+    let mut tail = String::new();
+    if len > 0 {
+        if let Ok(mut f) = File::open(&tp) {
+            let _ = f.seek(SeekFrom::Start(start));
+            let mut buf = vec![0u8; len];
+            let n = f.read(&mut buf).unwrap_or(0);
+            tail = String::from_utf8_lossy(&buf[..n]).into_owned();
+            if truncated {
+                if let Some(nl) = tail.find('\n') {
+                    tail = tail[nl + 1..].to_string();
+                }
+            }
+        }
+    }
+    Some(json!({
+        "sessionId": conv_id,
+        "transcriptTail": tail,
+        "totalBytes": size_u,
+        "truncated": truncated,
+    }))
+}
+
+pub fn read_session_artifact(conv_id: &str, file_name: &str) -> Result<Value, (u16, String)> {
+    let safe = file_name.trim();
+    if !is_valid_id(conv_id) || safe.is_empty() || safe.contains('/') || safe.contains('\\') || safe.contains("..") || safe.starts_with('.') {
+        return Err((400, "Invalid artifact filename".into()));
+    }
+    let Some((app_data, _)) = locate_conv_app_data(conv_id) else {
+        return Err((404, "Conversation not found".into()));
+    };
+    let Some(target) = brain_path(&app_data, conv_id, &[safe]) else {
+        return Err((404, "Artifact not found".into()));
+    };
+    if !ok_brain_file(&app_data, &target) {
+        return Err((404, "Artifact not found".into()));
+    }
+    let meta = fs::metadata(&target).map_err(|_| (404, "Artifact not found".into()))?;
+    let lower = safe.to_lowercase();
+    let img_ct = if lower.ends_with(".png") {
+        Some("image/png")
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        Some("image/jpeg")
+    } else if lower.ends_with(".webp") {
+        Some("image/webp")
+    } else if lower.ends_with(".gif") {
+        Some("image/gif")
+    } else if lower.ends_with(".svg") {
+        Some("image/svg+xml")
+    } else {
+        None
+    };
+    if let Some(ct) = img_ct {
+        if meta.len() > ARTIFACT_IMG_MAX_BYTES {
+            return Err((413, "Image too large".into()));
+        }
+        return Ok(json!({ "kind": "image", "name": safe, "contentType": ct, "size": meta.len(), "_path": target.to_string_lossy() }));
+    }
+    let mut f = File::open(&target).map_err(|_| (500, "Could not read artifact".into()))?;
+    let to_read = (meta.len() as usize).min(ARTIFACT_TEXT_MAX_BYTES);
+    let mut buf = vec![0u8; to_read];
+    let n = f.read(&mut buf).unwrap_or(0);
+    let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+    Ok(json!({
+        "kind": "text",
+        "name": safe,
+        "size": meta.len(),
+        "truncated": meta.len() as usize > ARTIFACT_TEXT_MAX_BYTES,
+        "text": text,
+    }))
+}
+
+pub fn read_session_task_log(conv_id: &str, file_name: &str) -> Result<Value, (u16, String)> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let safe = file_name.trim();
+    if !is_valid_id(conv_id) || !RE.get_or_init(|| Regex::new(r"^task-[A-Za-z0-9_-]+\.log$").unwrap()).is_match(safe) {
+        return Err((400, "Invalid task log name".into()));
+    }
+    let Some((app_data, _)) = locate_conv_app_data(conv_id) else {
+        return Err((404, "Conversation not found".into()));
+    };
+    let Some(target) = brain_path(&app_data, conv_id, &[".system_generated", "tasks", safe]) else {
+        return Err((404, "Task log not found".into()));
+    };
+    if !ok_brain_file(&app_data, &target) {
+        return Err((404, "Task log not found".into()));
+    }
+    let st = stat_of(&target);
+    let size_u = st.size.max(0) as u64;
+    let len = size_u.min(TASK_LOG_MAX_BYTES) as usize;
+    let start = size_u.saturating_sub(len as u64);
+    let truncated = start > 0;
+    let mut text = String::new();
+    if len > 0 {
+        if let Ok(mut f) = File::open(&target) {
+            let _ = f.seek(SeekFrom::Start(start));
+            let mut buf = vec![0u8; len];
+            let n = f.read(&mut buf).unwrap_or(0);
+            text = String::from_utf8_lossy(&buf[..n]).into_owned();
+            if truncated {
+                if let Some(nl) = text.find('\n') {
+                    text = text[nl + 1..].to_string();
+                }
+            }
+        }
+    }
+    Ok(json!({
+        "name": safe,
+        "totalBytes": size_u,
+        "truncated": truncated,
+        "text": text,
+    }))
+}
+
+pub async fn create_session(payload: &Value) -> (u16, Value) {
+    let addr = std::env::var("ANTIGRAVITY_LS_ADDRESS").unwrap_or_default();
+    let token = std::env::var("ANTIGRAVITY_CSRF_TOKEN").unwrap_or_default();
+    if addr.is_empty() || token.is_empty() {
+        return (503, json!({ "ok": false, "error": "Desktop ConversationService not connected in standalone mode. Use 'agy PTY' to start interactive CLI conversations!" }));
+    }
+    let attachments: Vec<String> = payload
+        .get("attachments")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default();
+    let suffix = format_attachments_suffix(&attachments);
+    let mut body = serde_json::Map::new();
+    if let Some(pid) = payload.get("projectId").and_then(|v| v.as_str()) {
+        if !pid.is_empty() && pid != "outside-of-project" && !pid.starts_with("local-") && is_valid_id(pid) {
+            body.insert("projectId".into(), json!(pid));
+        }
+    }
+    if let Some(title) = payload.get("title").and_then(|v| v.as_str()) {
+        if !title.trim().is_empty() {
+            body.insert("title".into(), json!(title.trim()));
+        }
+    }
+    if let Some(model) = payload.get("model").and_then(|v| v.as_str()) {
+        if matches!(model, "flash_lite" | "flash" | "pro") {
+            body.insert("model".into(), json!(model));
+        }
+    }
+    let prompt_txt = format!("{}{}", payload.get("prompt").and_then(|v| v.as_str()).unwrap_or("").trim(), suffix);
+    if !prompt_txt.trim().is_empty() {
+        body.insert("prompt".into(), json!([{ "text": prompt_txt.trim() }]));
+    }
+    let json_body = serde_json::to_string(&body).unwrap_or_else(|_| "{}".into());
+    match ls_post_raw(&addr, &token, "CreateConversation", &json_body).await {
+        Ok(val) => {
+            let conv = val.get("conversation").cloned().unwrap_or(val);
+            (200, json!({ "ok": true, "conversation": conv }))
+        }
+        Err(e) => (502, json!({ "ok": false, "error": e })),
+    }
+}
+
+pub async fn send_session_message(payload: &Value) -> (u16, Value) {
+    let conv_id = payload.get("conversationId").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let msg = payload.get("message").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let model = payload.get("model").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let attachments: Vec<String> = payload
+        .get("attachments")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default();
+    if !is_valid_id(conv_id) {
+        return (400, json!({ "ok": false, "error": "Invalid conversationId." }));
+    }
+    let full_msg = format!("{}{}", msg, format_attachments_suffix(&attachments)).trim().to_string();
+    if full_msg.is_empty() {
+        return (400, json!({ "ok": false, "error": "Message cannot be empty." }));
+    }
+    if std::env::var("ANTIGRAVITY_LS_ADDRESS").unwrap_or_default().is_empty()
+        || std::env::var("ANTIGRAVITY_CSRF_TOKEN").unwrap_or_default().is_empty()
+    {
+        return (503, json!({ "ok": false, "error": "Live Desktop Antigravity connection not in env. Use 'agy PTY' for interactive messaging & /btw!" }));
+    }
+    let exe = std::env::var("ANTIGRAVITY_AGENTAPI_EXE").unwrap_or_default();
+    let mut cmd = if exe.is_empty() {
+        let mut c = tokio::process::Command::new("agentapi");
+        c.arg("send-message").arg("--as-user");
+        c
+    } else {
+        let mut c = tokio::process::Command::new(&exe);
+        c.arg("agentapi").arg("send-message").arg("--as-user");
+        c
+    };
+    if matches!(model, "flash_lite" | "flash" | "pro") {
+        cmd.arg(format!("--model={}", model));
+    }
+    cmd.arg(conv_id).arg(&full_msg);
+    match cmd.output().await {
+        Ok(out) if out.status.success() => (200, json!({ "ok": true })),
+        Ok(out) => (502, json!({ "ok": false, "error": String::from_utf8_lossy(&out.stderr).trim().to_string() })),
+        Err(e) => (502, json!({ "ok": false, "error": e.to_string() })),
+    }
+}
+
+async fn ls_post_raw(addr: &str, token: &str, method: &str, json_body: &str) -> Result<Value, String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .map_err(|e| format!("LS connect error: {}", e))?;
+    let req = format!(
+        "POST /product.v1.ConversationService/{} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nConnect-Protocol-Version: 1\r\nx-antigravity-csrf-token: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        method,
+        addr,
+        token,
+        json_body.len(),
+        json_body
+    );
+    stream.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).await.map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&resp);
+    let body = text.split("\r\n\r\n").nth(1).unwrap_or("{}");
+    serde_json::from_str::<Value>(body).map_err(|e| format!("Invalid LS JSON: {}", e))
+}

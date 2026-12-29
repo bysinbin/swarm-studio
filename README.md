@@ -29,21 +29,38 @@ Every theme supports **Dark**, **Light**, and **Auto (Host)** color polarity, pe
 - **Interactive Graph & Swimlane Timeline + Replay**: Zoom/pan SVG communication & org graph with live animated sender→recipient beams & traveling signal packets, single-playhead swimlane timeline, and synchronized Replay controls.
 - **Direct Messaging**: Send messages directly to any swarm agent, conversation, or subagent from the pinned composer.
 
-## Standalone Web App & PWA (Outside Antigravity)
-Swarm Studio also runs as a standalone, installable Web App (Chrome/Edge "Install App"):
+## Standalone Native Rust Binary (`swarm-studio.exe`) & PWA
+Swarm Studio now ships a native **Rust** standalone binary with **Windows System Tray**, **embedded web assets**, **native folder picker**, and a live **Windows ConPTY `agy` bridge** (enabling real interactive `/btw`, `/plan`, `/swarm`, `/compact`, `/model`, `/effort`, and `/usage` commands).
+
 ```powershell
-# Windows (opens http://127.0.0.1:4789 automatically)
+# Build release binary once (requires Rust / cargo)
+powershell -ExecutionPolicy Bypass -File .\build-rust.ps1
+
+# Launch (auto-uses swarm-studio.exe with System Tray when built, falls back to Node.js)
 powershell -ExecutionPolicy Bypass -File .\start-web.ps1
 
 # LAN / phone access (auto-generates a secure access token!)
 powershell -ExecutionPolicy Bypass -File .\start-web.ps1 -Lan
+
+# Headless without tray / browser auto-open
+.\rust\target\release\swarm-studio.exe --no-tray --no-open --port 4789
 ```
 ```bash
-# macOS / Linux / npm
+# macOS / Linux / Node.js fallback
 npm run web
 # LAN mode
 npm run web:lan
 ```
+
+> **Tip:** Run `agy` once (or click **Sign in (agy)** inside the `agy PTY` modal / tray menu) to authenticate `agy` CLI for interactive `/btw` sessions.
+> **Live Sidecar Bridge:** When running inside Antigravity, click the globe icon in the top bar (**Web / LAN Bridge**) to expose your live Desktop App session to your browser or phone with optional auto-generated token auth.
+
+## New Power Features
+- **Real `--as-user` messaging** via `agentapi send-message --as-user` (including optional model selection).
+- **`/` Slash Command & Skill Palette**: Type `/` in the bottom composer, New Conversation modal, or `agy PTY` terminal to autocomplete built-in commands (`/btw`, `/plan`, `/swarm`, `/boost`, `/goal`, `/compact`, etc.) and all installed skills.
+- **Image & File Attachments**: Use the `📎` button, drag-and-drop, or `Ctrl+V` clipboard paste (max 8 MB) in the composer, New Conversation modal, or `agy PTY`.
+- **New Project Creator (`+ Project`)**: Pick or create a folder natively via Windows folder dialog (`rfd` in Rust / `FolderBrowserDialog` in Node) and optionally launch an `agy PTY` session inside it.
+- **Live Antigravity Checklist (`update_steps`)**: Renders the exact `done` / `in_progress` / `pending` checklist box, focus bar, progress bar, inline `Thinking`, and `Previous checklists`.
 
 ## Install as Antigravity Plugin
 ```powershell

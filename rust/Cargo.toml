@@ -1,0 +1,37 @@
+[package]
+name = "swarm-studio"
+version = "0.5.0"
+edition = "2021"
+description = "Native Rust standalone Web App, System Tray & ConPTY agy bridge for Swarm Studio"
+
+[[bin]]
+name = "swarm-studio"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "process", "signal"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+rand = "0.8"
+sha2 = "0.10"
+chrono = { version = "0.4", features = ["clock"] }
+regex = "1"
+portable-pty = "0.8"
+local-ip-address = "0.6"
+rfd = "0.15"
+
+[target.'cfg(windows)'.dependencies]
+tray-icon = "0.19"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Console",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

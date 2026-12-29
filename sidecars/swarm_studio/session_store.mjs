@@ -9,8 +9,10 @@
  * Web App mode.
  */
 import { execFile } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { createHash, randomBytes } from 'node:crypto';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, dirname, isAbsolute, join, resolve as resolvePath, sep } from 'node:path';
 import { promisify } from 'node:util';
 import {
   brainPath,
@@ -50,6 +52,8 @@ const STEP_TEXT_CAP = 4000;
 const STEP_THINKING_CAP = 2500;
 const META_TOOLS = new Set(['update_focus', 'update_steps']);
 const ALLOWED_MODELS = new Set(['', 'flash_lite', 'flash', 'pro']);
+const UPLOAD_MAX_BYTES = 8 * 1024 * 1024;
+const UPLOAD_FILE_RE = /^\d+-[0-9a-f]{8}-[A-Za-z0-9._-]+$/;
 const TASK_LOG_RE = /^task-[A-Za-z0-9_-]+\.log$/;
 const IMG_EXT_MAP = {
   '.png': 'image/png',
@@ -1632,25 +1636,332 @@ export function getSessionRaw(convId) {
   return { sessionId: safeId, transcriptTail, totalBytes, truncated };
 }
 
+function getUploadsDir() {
+  const dirs = findAppDataDirs();
+  if (!dirs.length) return '';
+  return join(dirs[0], 'sidecar_data', 'swarm-studio', 'uploads');
+}
+
+function isWithinDir(baseDir, candidate) {
+  if (!baseDir || !candidate) return false;
+  try {
+    const realBase = realpathSync(baseDir);
+    const realTarget = realpathSync(candidate);
+    const prefix = realBase.endsWith(sep) ? realBase : realBase + sep;
+    return process.platform === 'win32'
+      ? realTarget.toLowerCase().startsWith(prefix.toLowerCase())
+      : realTarget.startsWith(prefix);
+  } catch {
+    return false;
+  }
+}
+
+function formatAttachmentsSuffix(attachments) {
+  if (!Array.isArray(attachments) || !attachments.length) return '';
+  const uploadsDir = getUploadsDir();
+  if (!uploadsDir) return '';
+  const lines = [];
+  for (const item of attachments.slice(0, 10)) {
+    const rawPath = typeof item === 'string' ? item : item?.path;
+    if (!rawPath || typeof rawPath !== 'string' || rawPath.includes('\0')) continue;
+    const resolved = resolvePath(rawPath);
+    if (!isWithinDir(uploadsDir, resolved)) continue;
+    lines.push(`[Attached file: ${resolved}]`);
+  }
+  return lines.length ? `\n\n${lines.join('\n')}` : '';
+}
+
+export function findAgyBinary() {
+  const candidates = [];
+  if (process.platform === 'win32') {
+    if (process.env.LOCALAPPDATA) {
+      candidates.push(join(process.env.LOCALAPPDATA, 'agy', 'bin', 'agy.exe'));
+    }
+    candidates.push(join(homedir(), 'AppData', 'Local', 'agy', 'bin', 'agy.exe'));
+    candidates.push('agy.exe', 'agy');
+  } else {
+    candidates.push(join(homedir(), '.local', 'bin', 'agy'));
+    candidates.push('/usr/local/bin/agy', '/opt/homebrew/bin/agy', 'agy');
+  }
+  for (const c of candidates) {
+    if (isAbsolute(c)) {
+      if (existsSync(c)) return c;
+    } else {
+      const pathDirs = String(process.env.PATH || '').split(process.platform === 'win32' ? ';' : ':');
+      for (const dir of pathDirs) {
+        if (!dir) continue;
+        const full = join(dir, c);
+        if (existsSync(full)) return full;
+      }
+    }
+  }
+  return '';
+}
+
+function parseSkillFrontmatter(filePath, fallbackName) {
+  let raw = '';
+  try {
+    const fd = openSync(filePath, 'r');
+    try {
+      const buf = Buffer.allocUnsafe(2048);
+      const n = readSync(fd, buf, 0, 2048, 0);
+      raw = buf.subarray(0, n).toString('utf-8');
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+  let name = fallbackName;
+  let description = '';
+  const fmMatch = /^---\r?\n([\s\S]*?)\r?\n---/.exec(raw);
+  if (fmMatch) {
+    const fm = fmMatch[1];
+    const nm = /^name:\s*(.+)$/m.exec(fm);
+    if (nm) name = unquote(nm[1].trim()) || name;
+    const dm = /^description:\s*(.+)$/m.exec(fm);
+    if (dm) {
+      const val = dm[1].trim();
+      if (val && val !== '>' && val !== '>-' && val !== '|') {
+        description = unquote(val);
+      } else {
+        const idx = fm.indexOf(dm[0]);
+        const rest = fm.slice(idx + dm[0].length).split(/\r?\n/);
+        const acc = [];
+        for (const l of rest) {
+          if (/^\s+\S/.test(l)) acc.push(l.trim());
+          else if (l.trim()) break;
+        }
+        description = acc.join(' ');
+      }
+    }
+  }
+  return {
+    cmd: `/${name}`,
+    name,
+    description: oneLine(description || `Installed skill: ${name}`, 140),
+    category: 'skill',
+    ptyOnly: false,
+  };
+}
+
+export function listSlashCommands() {
+  const commands = [
+    { cmd: '/btw', name: 'btw', description: 'Ask a quick parallel side question without pausing main work (requires agy PTY)', category: 'command', ptyOnly: true },
+    { cmd: '/plan', name: 'plan', description: 'Create a careful step-by-step plan before making edits', category: 'command', ptyOnly: false },
+    { cmd: '/swarm', name: 'swarm', description: 'Coordinate multiple parallel agents on a shared board', category: 'command', ptyOnly: false },
+    { cmd: '/boost', name: 'boost', description: 'Deep thinking, strategic planning, and rigorous verification', category: 'command', ptyOnly: false },
+    { cmd: '/goal', name: 'goal', description: 'Autonomously work until the goal is fully achieved', category: 'command', ptyOnly: false },
+    { cmd: '/grill-me', name: 'grill-me', description: 'Align on design decisions through an interactive interview', category: 'command', ptyOnly: false },
+    { cmd: '/compact', name: 'compact', description: 'Summarize long context to free up the context window', category: 'command', ptyOnly: false },
+    { cmd: '/schedule', name: 'schedule', description: 'Run an instruction on a recurring schedule or one-time timer', category: 'command', ptyOnly: false },
+    { cmd: '/learn', name: 'learn', description: 'Persist lessons or setup instructions for future tasks', category: 'command', ptyOnly: false },
+    { cmd: '/teamwork', name: 'teamwork', description: 'Delegate a large project across a team of autonomous agents', category: 'command', ptyOnly: false },
+    { cmd: '/browser', name: 'browser', description: 'Browse, search, or interact with live web pages', category: 'command', ptyOnly: false },
+    { cmd: '/model', name: 'model', description: 'Switch the active model mid-session (agy PTY)', category: 'command', ptyOnly: true },
+    { cmd: '/effort', name: 'effort', description: 'Adjust reasoning effort level: low/medium/high/xhigh/max (agy PTY)', category: 'command', ptyOnly: true },
+    { cmd: '/usage', name: 'usage', description: 'Show plan quota and usage summary (agy PTY)', category: 'command', ptyOnly: true },
+    { cmd: '/clear', name: 'clear', description: 'Start a fresh session in agy CLI (agy PTY)', category: 'command', ptyOnly: true },
+  ];
+
+  const seenSkills = new Set();
+  const skills = [];
+  const cfgRoot = join(homedir(), '.gemini', 'config');
+
+  const scanSkillRoot = (rootDir) => {
+    for (const entry of safeReaddir(rootDir)) {
+      if (entry.startsWith('.') || seenSkills.has(entry)) continue;
+      const skillFile = join(rootDir, entry, 'SKILL.md');
+      if (!existsSync(skillFile)) continue;
+      const parsed = parseSkillFrontmatter(skillFile, entry);
+      if (parsed && !seenSkills.has(parsed.name)) {
+        seenSkills.add(parsed.name);
+        skills.push(parsed);
+      }
+    }
+  };
+
+  scanSkillRoot(join(cfgRoot, 'skills'));
+  const pluginsRoot = join(cfgRoot, 'plugins');
+  for (const pluginName of safeReaddir(pluginsRoot)) {
+    if (pluginName.startsWith('.')) continue;
+    scanSkillRoot(join(pluginsRoot, pluginName, 'skills'));
+  }
+  skills.sort((a, b) => a.name.localeCompare(b.name));
+  return { commands, skills };
+}
+
+export function saveUpload({ name = 'attachment', mimeType = 'application/octet-stream', dataBase64 = '' } = {}) {
+  const uploadsDir = getUploadsDir();
+  if (!uploadsDir) return { ok: false, status: 500, error: 'AppData directory unavailable.' };
+  const rawB64 = String(dataBase64 || '').replace(/^data:[^;]+;base64,/i, '').trim();
+  if (!rawB64) return { ok: false, status: 400, error: 'Missing file data.' };
+
+  let buf;
+  try {
+    buf = Buffer.from(rawB64, 'base64');
+  } catch {
+    return { ok: false, status: 400, error: 'Invalid base64 payload.' };
+  }
+  if (!buf.length) return { ok: false, status: 400, error: 'Uploaded file is empty.' };
+  if (buf.length > UPLOAD_MAX_BYTES) {
+    return { ok: false, status: 413, error: 'File exceeds 8 MB upload limit.' };
+  }
+
+  const safeOrig = basename(String(name || 'file')).replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^\.+/, '').slice(0, 80) || 'file';
+  const fileName = `${Date.now()}-${randomBytes(4).toString('hex')}-${safeOrig}`;
+  try {
+    mkdirSync(uploadsDir, { recursive: true });
+    const fullPath = join(uploadsDir, fileName);
+    writeFileSync(fullPath, buf);
+    const cleanMime = String(mimeType || 'application/octet-stream').slice(0, 120);
+    const isImage = /^image\//i.test(cleanMime) || /\.(png|jpe?g|webp|gif|svg)$/i.test(safeOrig);
+    return {
+      ok: true,
+      status: 200,
+      fileName,
+      name: safeOrig,
+      path: fullPath,
+      size: buf.length,
+      mimeType: cleanMime,
+      isImage,
+      previewUrl: isImage ? `/api/uploads/preview?name=${encodeURIComponent(fileName)}` : '',
+    };
+  } catch (err) {
+    return { ok: false, status: 500, error: err?.message || 'Could not save uploaded file.' };
+  }
+}
+
+export function readUploadPreview(fileName) {
+  const safeName = String(fileName || '').trim();
+  if (!safeName || !UPLOAD_FILE_RE.test(safeName)) {
+    return { error: 'Invalid upload filename', status: 400 };
+  }
+  const uploadsDir = getUploadsDir();
+  if (!uploadsDir) return null;
+  const fullPath = join(uploadsDir, safeName);
+  if (!existsSync(fullPath) || !isWithinDir(uploadsDir, fullPath)) return null;
+  try {
+    const st = statSync(fullPath);
+    if (!st.isFile() || st.size > UPLOAD_MAX_BYTES) return null;
+    const dot = safeName.lastIndexOf('.');
+    const ext = dot >= 0 ? safeName.slice(dot).toLowerCase() : '';
+    const contentType = IMG_EXT_MAP[ext] || 'application/octet-stream';
+    return { buffer: readFileSync(fullPath), contentType, size: st.size, name: safeName };
+  } catch {
+    return null;
+  }
+}
+
+export async function createProject({ folderPath = '', createDir = false, runAgyInit = false } = {}) {
+  hydrateMetaCache();
+  const raw = String(folderPath || '').trim();
+  if (!raw || raw.includes('\0')) {
+    return { ok: false, status: 400, error: 'Project folder path is required.' };
+  }
+  if (!isAbsolute(raw)) {
+    return { ok: false, status: 400, error: 'Folder path must be absolute.' };
+  }
+  const segs = raw.split(/[\\/]+/);
+  if (segs.includes('..')) {
+    return { ok: false, status: 400, error: 'Path traversal segments (..) are not allowed.' };
+  }
+  const resolved = resolvePath(raw);
+  try {
+    if (!existsSync(resolved)) {
+      if (createDir) {
+        mkdirSync(resolved, { recursive: true });
+      } else {
+        return { ok: false, status: 400, error: 'Folder does not exist. Check "Create folder if missing".' };
+      }
+    }
+    if (!statSync(resolved).isDirectory()) {
+      return { ok: false, status: 400, error: 'Selected path is not a directory.' };
+    }
+  } catch (err) {
+    return { ok: false, status: 400, error: err?.message || 'Invalid folder path.' };
+  }
+
+  const norm = resolved.replace(/\\/g, '/').toLowerCase();
+  const projectId = `local-${createHash('sha256').update(norm).digest('hex').slice(0, 12)}`;
+  const name = basename(resolved) || resolved;
+  const info = { name, workspacePath: resolved };
+  projectMetaCache.set(projectId, info);
+  scheduleSaveMetaCache();
+
+  let agyNote = '';
+  if (runAgyInit) {
+    const agyBin = findAgyBinary();
+    if (!agyBin) {
+      agyNote = 'Saved locally. agy binary not found in PATH.';
+    } else {
+      agyNote = 'Saved locally. Launch agy PTY in this project to initialize an interactive CLI project.';
+    }
+  }
+
+  return {
+    ok: true,
+    status: 200,
+    project: {
+      id: projectId,
+      name,
+      workspacePath: resolved,
+      count: 0,
+      runningCount: 0,
+      btwCount: 0,
+      latestUpdatedAt: Date.now(),
+    },
+    agyNote,
+  };
+}
+
+export async function pickFolderNative() {
+  if (process.platform !== 'win32') {
+    return { ok: false, status: 501, error: 'Native folder picker is supported on Windows.' };
+  }
+  const psScript = [
+    'Add-Type -AssemblyName System.Windows.Forms',
+    '$dlg = New-Object System.Windows.Forms.FolderBrowserDialog',
+    "$dlg.Description = 'Select project folder for Swarm Studio'",
+    '$dlg.ShowNewFolderButton = $true',
+    'if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dlg.SelectedPath }',
+  ].join('; ');
+  try {
+    const { stdout } = await execFileAsync(
+      'powershell.exe',
+      ['-NoProfile', '-STA', '-Command', psScript],
+      { timeout: 60000, windowsHide: false }
+    );
+    const picked = String(stdout || '').trim();
+    if (!picked) return { ok: false, cancelled: true, status: 200 };
+    return { ok: true, path: picked, status: 200 };
+  } catch (err) {
+    return { ok: false, status: 500, error: err?.message || 'Folder picker failed.' };
+  }
+}
+
 export async function createSession({
   projectId = '',
   title = '',
   model = '',
   prompt = '',
+  attachments = [],
 } = {}) {
   const cleanModel = String(model || '').trim();
   if (!ALLOWED_MODELS.has(cleanModel)) {
     return { ok: false, status: 400, error: 'Unsupported model selection.' };
   }
   const cleanProj = String(projectId || '').trim();
-  if (cleanProj && cleanProj !== 'outside-of-project' && !isValidId(cleanProj)) {
+  const isLocalProj = /^local-[0-9a-f]{12}$/i.test(cleanProj);
+  if (cleanProj && cleanProj !== 'outside-of-project' && !isLocalProj && !isValidId(cleanProj)) {
     return { ok: false, status: 400, error: 'Invalid projectId.' };
   }
   const cleanTitle = String(title || '').trim().slice(0, 160);
-  const cleanPrompt = String(prompt || '').trim().slice(0, 12000);
+  const attachSuffix = formatAttachmentsSuffix(attachments);
+  const cleanPrompt = `${String(prompt || '').trim()}${attachSuffix}`.trim().slice(0, 14000);
 
   const payload = {};
-  if (cleanProj && cleanProj !== 'outside-of-project') payload.projectId = cleanProj;
+  if (cleanProj && cleanProj !== 'outside-of-project' && !isLocalProj) payload.projectId = cleanProj;
   if (cleanTitle) payload.title = cleanTitle;
   if (cleanModel) payload.model = cleanModel;
   if (cleanPrompt) payload.prompt = [{ text: cleanPrompt }];
@@ -1662,26 +1973,36 @@ export async function createSession({
   lsListCache.at = 0;
   diskScanCache.at = 0;
   const conversation = res.conversation || res;
+  if (isLocalProj && conversation?.id) {
+    rememberConvMeta(conversation.id, { projectId: cleanProj });
+  }
   return { ok: true, status: 200, conversation };
 }
 
-export async function sendSessionMessage({ conversationId = '', message = '' } = {}) {
+export async function sendSessionMessage({ conversationId = '', message = '', model = '', attachments = [] } = {}) {
   const safeId = String(conversationId || '').trim();
-  const cleanMsg = String(message || '').trim().slice(0, 12000);
+  const attachSuffix = formatAttachmentsSuffix(attachments);
+  const cleanMsg = `${String(message || '').trim()}${attachSuffix}`.trim().slice(0, 14000);
+  const cleanModel = String(model || '').trim();
   if (!safeId || !isValidId(safeId)) {
     return { ok: false, status: 400, error: 'Invalid conversationId.' };
   }
   if (!cleanMsg) {
     return { ok: false, status: 400, error: 'Message cannot be empty.' };
   }
+  if (cleanModel && !ALLOWED_MODELS.has(cleanModel)) {
+    return { ok: false, status: 400, error: 'Unsupported model selection.' };
+  }
   if (!process.env.ANTIGRAVITY_LS_ADDRESS || !process.env.ANTIGRAVITY_CSRF_TOKEN) {
     return { ok: false, status: 503, error: 'Live Antigravity connection not available in this Web session.' };
   }
   const exe = process.env.ANTIGRAVITY_AGENTAPI_EXE;
   const file = exe || 'agentapi';
-  const args = exe ? ['agentapi', 'send-message', safeId, cleanMsg] : ['send-message', safeId, cleanMsg];
+  const args = exe ? ['agentapi', 'send-message', '--as-user'] : ['send-message', '--as-user'];
+  if (cleanModel) args.push(`--model=${cleanModel}`);
+  args.push(safeId, cleanMsg);
   try {
-    await execFileAsync(file, args, { timeout: 8000, windowsHide: true });
+    await execFileAsync(file, args, { timeout: 10000, windowsHide: true });
     return { ok: true, status: 200 };
   } catch (err) {
     return { ok: false, status: 502, error: err?.message || 'Failed to send message.' };

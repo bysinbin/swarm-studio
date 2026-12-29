@@ -88,6 +88,37 @@
             </button>
           </div>
 
+          <div class="bridge-wrap hidden" id="bridge-wrap">
+            <button id="bridge-btn" type="button" class="icon-btn" aria-haspopup="dialog" aria-expanded="false" title="Share live Web / LAN bridge" aria-label="Web bridge">
+              <svg class="icon-sm" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M2.2 8h11.6M8 2a9 9 0 0 1 0 12M8 2a9 9 0 0 0 0 12"/></svg>
+            </button>
+            <div id="bridge-menu" class="popover bridge-menu hidden" role="dialog" aria-label="Sidecar Web / LAN Bridge">
+              <div class="popover-head">
+                <span class="popover-title">Web / LAN Bridge</span>
+                <span id="bridge-status-badge" class="badge">Stopped</span>
+              </div>
+              <div class="bridge-controls">
+                <label class="nc-field" style="flex:1">
+                  <span>Port</span>
+                  <input id="bridge-port" type="number" min="1024" max="65535" value="4789">
+                </label>
+                <label class="nc-check" style="padding-top:16px">
+                  <input id="bridge-lan" type="checkbox">
+                  <span>LAN (with token)</span>
+                </label>
+              </div>
+              <div style="display:flex;gap:6px;margin-top:8px">
+                <button id="bridge-toggle-btn" type="button" class="send-btn" style="flex:1;height:28px;font-size:11.5px">Start Bridge</button>
+              </div>
+              <div id="bridge-url-box" class="bridge-url-box hidden"></div>
+            </div>
+          </div>
+
+          <button id="agy-pty-btn" type="button" class="btn-ghost sm agy-top-btn hidden" title="Interactive agy PTY Terminal (/btw & all slash commands)">
+            <svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="m3 4.5 3.5 3.5L3 11.5M8 11.5h5"/></svg>
+            <span>agy PTY</span>
+          </button>
+
           <button id="new-chat-btn" type="button" class="icon-btn" title="New conversation (N)" aria-label="New conversation">
             <svg class="icon-sm" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg>
           </button>
@@ -199,13 +230,19 @@
 
     <!-- Pinned Direct Message Composer -->
     <footer class="composer" id="composer">
+      <div id="slash-popover" class="slash-palette hidden" role="listbox" aria-label="Slash commands and skills"></div>
+      <div id="composer-attachments" class="attachments-strip hidden"></div>
       <div class="composer-inner">
         <div class="composer-target-wrap">
           <label class="sr-only" for="composer-target">Recipient agent</label>
           <span class="composer-to">To:</span>
           <select id="composer-target" class="composer-target" aria-label="Recipient agent"></select>
         </div>
-        <textarea id="composer-input" class="composer-input" rows="1" placeholder="Message @coordinator…" aria-label="Direct message text"></textarea>
+        <button id="composer-attach-btn" type="button" class="icon-btn" title="Attach image or file (drag & drop or Ctrl+V)" aria-label="Attach file">
+          <svg class="icon-sm" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.2 7.4 7.7 12.9a3.1 3.1 0 0 1-4.4-4.4l6.2-6.2a2.1 2.1 0 0 1 3 3l-6 6a1.1 1.1 0 0 1-1.5-1.5l5.4-5.4"/></svg>
+        </button>
+        <input id="composer-file-input" type="file" multiple class="hidden" aria-hidden="true">
+        <textarea id="composer-input" class="composer-input" rows="1" placeholder="Message @coordinator… (type / for commands & skills)" aria-label="Direct message text"></textarea>
         <button id="composer-send" type="button" class="send-btn" title="Send message (Enter)">
           <span>Send</span>
           <svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8l12-5-3.5 10-2.7-3.6L2 8Z"/></svg>
@@ -251,7 +288,10 @@
       <form id="nc-form" class="nc-form">
         <div class="nc-row-2">
           <label class="nc-field">
-            <span>Project</span>
+            <span style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+              <span>Project</span>
+              <button id="nc-new-project-btn" type="button" class="link-btn" title="Define a new project folder">+ New Project</button>
+            </span>
             <select id="nc-project" aria-label="Project"></select>
           </label>
           <label class="nc-field">
@@ -268,9 +308,14 @@
           <span>Title (optional)</span>
           <input id="nc-title" type="text" maxlength="160" placeholder="Auto-generated from first message if empty">
         </label>
-        <label class="nc-field">
-          <span>Initial prompt (optional)</span>
+        <label class="nc-field" style="position:relative">
+          <span style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+            <span>Initial prompt (optional — type / for commands)</span>
+            <button id="nc-attach-btn" type="button" class="link-btn" title="Attach image or file">📎 Attach</button>
+          </span>
           <textarea id="nc-prompt" rows="4" placeholder="What would you like to work on? Leave blank for an empty chat."></textarea>
+          <input id="nc-file-input" type="file" multiple class="hidden" aria-hidden="true">
+          <div id="nc-attachments" class="attachments-strip hidden" style="padding:4px 0 0"></div>
         </label>
         <label class="nc-check">
           <input id="nc-open-in-ag" type="checkbox" checked>
@@ -305,6 +350,120 @@
     </div>
   </div>
 
+  <!-- New Project Modal -->
+  <div id="new-project-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="new-project-title">
+    <div class="modal-card new-chat-modal-card">
+      <div class="modal-head">
+        <h3 id="new-project-title">New Project</h3>
+        <div class="modal-actions">
+          <button id="np-close" type="button" class="icon-btn" aria-label="Close">
+            <svg class="icon-sm" viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+          </button>
+        </div>
+      </div>
+      <form id="np-form" class="nc-form">
+        <label class="nc-field">
+          <span>Project Folder (absolute path)</span>
+          <div class="np-path-row">
+            <input id="np-path" type="text" placeholder="C:\Projects\my-new-app" required>
+            <button id="np-browse-btn" type="button" class="btn-ghost" style="height:32px;flex-shrink:0">Browse…</button>
+          </div>
+        </label>
+        <label class="nc-check">
+          <input id="np-create-dir" type="checkbox" checked>
+          <span>Create folder if missing</span>
+        </label>
+        <label class="nc-check">
+          <input id="np-launch-agy" type="checkbox">
+          <span>Launch interactive agy PTY session in this project</span>
+        </label>
+        <div id="np-note" class="muted" style="font-size:11px"></div>
+        <div class="nc-footer">
+          <button id="np-cancel" type="button" class="btn-ghost">Cancel</button>
+          <button id="np-submit" type="submit" class="send-btn">Add Project</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Interactive agy ConPTY Terminal Modal (/btw & Slash Commands) -->
+  <div id="agy-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="agy-modal-title">
+    <div class="modal-card agy-modal-card">
+      <div class="modal-head">
+        <div style="display:flex;align-items:center;gap:8px;min-width:0">
+          <h3 id="agy-modal-title">agy Interactive Terminal</h3>
+          <span id="agy-status-badge" class="badge">/btw &amp; slash ready</span>
+        </div>
+        <div class="modal-actions">
+          <button id="agy-login-btn" type="button" class="btn-ghost sm" title="Open agy sign-in terminal window">Sign in (agy)</button>
+          <button id="agy-close" type="button" class="icon-btn" aria-label="Close">
+            <svg class="icon-sm" viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div id="agy-unavailable-banner" class="agy-banner hidden"></div>
+
+      <div class="agy-tabs-row">
+        <div id="agy-tabs-bar" class="agy-tabs"></div>
+      </div>
+
+      <div class="agy-launch-bar">
+        <select id="agy-project" class="sess-project-select" style="flex:1.4" aria-label="Project directory"></select>
+        <select id="agy-model" class="sess-project-select" aria-label="Model">
+          <option value="">Default model</option>
+          <option value="flash">flash</option>
+          <option value="pro">pro</option>
+          <option value="flash_lite">flash_lite</option>
+        </select>
+        <select id="agy-mode" class="sess-project-select" aria-label="Execution mode">
+          <option value="">Default mode</option>
+          <option value="plan">plan</option>
+          <option value="accept-edits">accept-edits</option>
+          <option value="auto">auto</option>
+        </select>
+        <select id="agy-effort" class="sess-project-select" aria-label="Reasoning effort">
+          <option value="">Default effort</option>
+          <option value="low">low</option>
+          <option value="medium">medium</option>
+          <option value="high">high</option>
+          <option value="xhigh">xhigh</option>
+          <option value="max">max</option>
+        </select>
+        <label class="sess-mini-tick" title="Initialize as a new agy project (--new-project)">
+          <input id="agy-new-proj" type="checkbox">
+          <span>New proj</span>
+        </label>
+        <button id="agy-start-btn" type="button" class="send-btn" style="height:26px;padding:0 11px;font-size:11px">Start Session</button>
+      </div>
+
+      <div class="agy-quick-bar">
+        <button type="button" class="btn-ghost sm" data-agy-quick="/btw ">/btw</button>
+        <button type="button" class="btn-ghost sm" data-agy-quick="/plan ">/plan</button>
+        <button type="button" class="btn-ghost sm" data-agy-quick="/swarm ">/swarm</button>
+        <button type="button" class="btn-ghost sm" data-agy-quick="/compact">/compact</button>
+        <button type="button" class="btn-ghost sm" data-agy-quick="/usage">/usage</button>
+        <button type="button" class="btn-ghost sm" data-agy-quick="/model">/model</button>
+        <span class="spacer"></span>
+        <button type="button" class="btn-ghost sm" id="agy-ctrlc-btn" title="Send Ctrl+C">Ctrl+C</button>
+        <button type="button" class="btn-ghost sm" id="agy-clear-btn" title="Clear terminal output">Clear</button>
+        <button type="button" class="btn-ghost sm" id="agy-stop-btn" title="Stop active PTY session">Stop</button>
+      </div>
+
+      <pre id="agy-terminal-out" class="agy-terminal mono">Start a session above to launch interactive agy CLI (supports /btw, /plan, /swarm, /compact, /model, /effort, /usage and all skills).</pre>
+
+      <div id="agy-attachments" class="attachments-strip hidden" style="padding:4px 12px 0"></div>
+      <div class="agy-input-row">
+        <button id="agy-attach-btn" type="button" class="icon-btn" title="Attach image or file">
+          <svg class="icon-sm" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.2 7.4 7.7 12.9a3.1 3.1 0 0 1-4.4-4.4l6.2-6.2a2.1 2.1 0 0 1 3 3l-6 6a1.1 1.1 0 0 1-1.5-1.5l5.4-5.4"/></svg>
+        </button>
+        <input id="agy-file-input" type="file" multiple class="hidden" aria-hidden="true">
+        <textarea id="agy-input" class="composer-input" rows="1" placeholder="Type message or /btw <question>, /plan, /compact… (Enter to send)"></textarea>
+        <button id="agy-send-btn" type="button" class="send-btn" style="height:30px">Send</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast Notifications -->
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
@@ -315,6 +474,7 @@
   <script src="/js/graph.js"></script>
   <script src="/js/timeline.js"></script>
   <script src="/js/sessions.js"></script>
+  <script src="/js/agy.js"></script>
   <script src="/js/app.js"></script>
 </body>
 </html>
