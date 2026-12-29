@@ -1421,7 +1421,14 @@ export async function getSessionSnapshot(convId, {
     parsed.fallbackTitle ||
     `Conversation ${safeId.slice(0, 8)}`;
 
-  const btwThreads = isBtw ? [] : findMatchingBtwThreads(safeId, projectId, parsed.stats.totalSteps);
+  const stats = isBtw
+    ? {
+        ...parsed.stats,
+        totalSteps: Math.max(parsed.steps.length, parsed.stats.totalSteps - parsed.firstStepIndex),
+      }
+    : parsed.stats;
+
+  const btwThreads = isBtw ? [] : findMatchingBtwThreads(safeId, projectId, stats.totalSteps);
 
   return {
     sessionId: safeId,
@@ -1443,7 +1450,7 @@ export async function getSessionSnapshot(convId, {
     activity,
     activityKind,
     activeWorkerName,
-    stats: parsed.stats,
+    stats,
     subagents,
     subagentsTotal: subagentsAll.length,
     btwThreads,
