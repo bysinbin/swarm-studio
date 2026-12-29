@@ -6,6 +6,7 @@
   const {
     THEMES,
     apiGet,
+    apiPost,
     applyTheme,
     clearMarkdownCache,
     esc,
@@ -183,6 +184,7 @@
           `</div>` +
           `<div class="swarm-item-meta">` +
           `<span class="mono">${fmtNum(s.steps)} steps</span>` +
+          (s.projectName ? `<span class="badge" style="padding:0 5px;font-size:9.5px">${esc(s.projectName)}</span>` : '') +
           (s.modelLabel ? `<span class="mono">${esc(s.modelLabel)}</span>` : '') +
           `<span>${esc(fmtRel(s.updatedAt))}</span>` +
           (s.isCurrent ? `<span class="badge role" style="padding:0 5px">current</span>` : '') +
@@ -797,6 +799,8 @@
         state.sessionRenderLimit = (state.sessionRenderLimit || 80) + 120;
         renderAll({ force: true });
       });
+    } else if (evt.type === 'openNewChat') {
+      openNewChatModal(evt.projectId || '');
     }
   }
 
@@ -955,7 +959,7 @@
         el.classList.toggle('active', active);
       }
       const sess = state.sessionSnap;
-      const sig = `${sess?.sessionId || ''}:${sess?.etag || ''}:${state.sessionAllSteps.length}:${state.sessions.length}:${state.sessionsRunningCount}:${state.sessionsApiUnavailable ? 1 : 0}:${state.theme}`;
+      const sig = `${sess?.sessionId || ''}:${sess?.etag || ''}:${state.sessionAllSteps.length}:${state.sessions.length}:${state.projects.length}:${state.sessionsRunningCount}:${state.sessionsApiUnavailable ? 1 : 0}:${state.theme}`;
       if (!force && lastTabSig.tab === 'sessions' && lastTabSig.sig === sig) return;
       renderSessionsTab(panels.sessions, handleAction);
       lastTabSig = { tab: 'sessions', sig };
@@ -1087,6 +1091,7 @@
       const data = await apiGet(`/api/sessions?${qs.toString()}`);
       state.sessionsApiUnavailable = false;
       state.sessions = data.sessions || [];
+      state.projects = data.projects || [];
       state.sessionsRunningCount = data.counts?.running || 0;
       if (!state.selectedSessionId && state.sessions.length) {
         const cur = conv && state.sessions.find((s) => s.id === conv);
@@ -1193,6 +1198,68 @@
       meta.textContent = `Showing tail of board.jsonl (${fmtNum(rawData.boardTotalBytes)} bytes total)`;
     } else {
       meta.textContent = `${activeRawKey} · ${fmtNum(text.length)} chars`;
+    }
+  }
+
+  async function openNewChatModal(defaultProjectId = '') {
+    const modal = $('new-chat-modal');
+    const projSel = $('nc-project');
+    if (!modal || !projSel) return;
+    if (!state.projects.length && !state.sessionsApiUnavailable) {
+      await fetchSessionsList();
+    }
+    const opts = (state.projects || []).map((p) => (
+      `<option value="${esc(p.id)}">${esc(p.name)}${p.workspacePath ? ` — ${esc(p.workspacePath.slice(-36))}` : ''}</option>`
+    ));
+    if (!state.projects.some((p) => p.id === 'outside-of-project')) {
+      opts.push(`<option value="outside-of-project">General (No project)</option>`);
+    }
+    projSel.innerHTML = opts.join('');
+    const pick = defaultProjectId || state.sessionProjectFilter || state.sessionSnap?.projectId || state.projects[0]?.id || 'outside-of-project';
+    projSel.value = [...projSel.options].some((o) => o.value === pick) ? pick : (projSel.options[0]?.value || 'outside-of-project');
+    if ($('nc-title')) $('nc-title').value = '';
+    if ($('nc-prompt')) $('nc-prompt').value = '';
+    modal.classList.remove('hidden');
+    setTimeout(() => $('nc-prompt')?.focus(), 20);
+  }
+
+  function closeNewChatModal() {
+    $('new-chat-modal')?.classList.add('hidden');
+  }
+
+  async function submitNewChat(e) {
+    if (e) e.preventDefault();
+    const submitBtn = $('nc-submit');
+    const projectId = $('nc-project')?.value || '';
+    const model = $('nc-model')?.value || '';
+    const title = ($('nc-title')?.value || '').trim();
+    const prompt = ($('nc-prompt')?.value || '').trim();
+    const openInAg = Boolean($('nc-open-in-ag')?.checked);
+
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = 'Creating…';
+    }
+    try {
+      const res = await apiPost('/api/sessions/create', { projectId, model, title, prompt });
+      const convId = res?.conversation?.id || '';
+      closeNewChatModal();
+      showToast(title ? `Created "${title}"` : 'Conversation created', 'ok');
+      await fetchSessionsList();
+      if (convId) {
+        switchTab('sessions');
+        await selectSession(convId);
+        if (openInAg && window.sidecar?.ui?.toggleConversation) {
+          window.sidecar.ui.toggleConversation(convId);
+        }
+      }
+    } catch (err) {
+      showToast(err?.message || 'Failed to create conversation', 'error');
+    } finally {
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = 'Create & Open';
+      }
     }
   }
 
@@ -1323,6 +1390,25 @@
       if (state.swarmId) await fetchSwarm(true);
       showToast('Refreshed', 'ok');
     });
+    $('new-chat-btn')?.addEventListener('click', () => openNewChatModal());
+    $('switcher-new-chat-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      closeAllPopovers();
+      openNewChatModal();
+    });
+    $('nc-close')?.addEventListener('click', closeNewChatModal);
+    $('nc-cancel')?.addEventListener('click', closeNewChatModal);
+    $('new-chat-modal')?.addEventListener('click', (e) => {
+      if (e.target.id === 'new-chat-modal') closeNewChatModal();
+    });
+    $('nc-form')?.addEventListener('submit', submitNewChat);
+    $('nc-prompt')?.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault();
+        submitNewChat();
+      }
+    });
+
     $('raw-btn')?.addEventListener('click', openRawModal);
     $('raw-close')?.addEventListener('click', () => $('raw-modal')?.classList.add('hidden'));
     $('raw-modal')?.addEventListener('click', (e) => {
@@ -1361,12 +1447,17 @@
         if (e.key === 'Escape') {
           e.target.blur();
           closeAllPopovers();
+          closeNewChatModal();
+          $('raw-modal')?.classList.add('hidden');
         }
         return;
       }
       if (e.key === 'Escape') {
         closeAllPopovers();
         $('raw-modal')?.classList.add('hidden');
+        closeNewChatModal();
+      } else if (e.key.toLowerCase() === 'n') {
+        openNewChatModal();
       } else if (e.key.toLowerCase() === 't') {
         renderThemeMenu();
         togglePopover('theme-menu', 'theme-btn');

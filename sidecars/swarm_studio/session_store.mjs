@@ -6,8 +6,12 @@
  * users can track regular conversations, tool calls, thinking blocks, errors,
  * token usage, artifacts, and spawned subagents alongside Swarms.
  */
+import { execFile } from 'node:child_process';
 import { closeSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 import {
   brainPath,
   describeToolCall,
@@ -38,8 +42,104 @@ const RAW_TAIL_BYTES = 180 * 1024;
 const STEP_TEXT_CAP = 4000;
 const STEP_THINKING_CAP = 2500;
 const META_TOOLS = new Set(['update_focus', 'update_steps']);
+const ALLOWED_MODELS = new Set(['', 'flash_lite', 'flash', 'pro']);
 
 const swarmMembersCache = new Map();
+const projectMetaCache = new Map();
+
+function decodeWorkspaceUri(uri) {
+  if (!uri || typeof uri !== 'string') return '';
+  let s = uri.trim();
+  if (!s) return '';
+  if (s.toLowerCase().startsWith('file:///')) {
+    s = s.slice(8);
+  } else if (s.toLowerCase().startsWith('file://')) {
+    s = s.slice(7);
+  }
+  try {
+    s = decodeURIComponent(s);
+  } catch {
+    // Keep partially decoded value if invalid escape sequence exists.
+  }
+  s = s.replace(/[\\/]+$/, '');
+  return s;
+}
+
+function parseProjectFromMetadata(meta, projectId) {
+  if (!projectId || projectId === 'outside-of-project') {
+    return { name: 'General', workspacePath: '' };
+  }
+  const uri =
+    (Array.isArray(meta?.workspaceUris) && meta.workspaceUris[0]) ||
+    (Array.isArray(meta?.workspaces) && meta.workspaces[0]?.workspaceFolderAbsoluteUri) ||
+    '';
+  const wsPath = decodeWorkspaceUri(uri);
+  if (wsPath) {
+    const clean = wsPath.replace(/\\/g, '/');
+    const name = basename(clean) || clean;
+    return { name, workspacePath: wsPath };
+  }
+  const reported = Array.isArray(meta?.workspaces) && meta.workspaces[0]?.repository?.reportedName;
+  return {
+    name: reported || `Project ${projectId.slice(0, 8)}`,
+    workspacePath: '',
+  };
+}
+
+async function resolveOneProject(projectId, sampleConvId) {
+  if (!projectId || projectId === 'outside-of-project') {
+    return { name: 'General', workspacePath: '' };
+  }
+  if (projectMetaCache.has(projectId)) return projectMetaCache.get(projectId);
+  if (!sampleConvId || !isValidId(sampleConvId)) {
+    const fb = { name: `Project ${projectId.slice(0, 8)}`, workspacePath: '' };
+    projectMetaCache.set(projectId, fb);
+    return fb;
+  }
+  const exe = process.env.ANTIGRAVITY_AGENTAPI_EXE;
+  const file = exe || 'agentapi';
+  const args = exe ? ['agentapi', 'get-conversation-metadata', sampleConvId] : ['get-conversation-metadata', sampleConvId];
+  try {
+    const { stdout } = await execFileAsync(file, args, {
+      timeout: 2500,
+      maxBuffer: 2 * 1024 * 1024,
+      windowsHide: true,
+    });
+    const parsed = JSON.parse(String(stdout || '{}'));
+    const meta =
+      parsed?.response?.conversationMetadata?.metadata ||
+      parsed?.response?.conversation_metadata?.metadata ||
+      null;
+    const info = parseProjectFromMetadata(meta, projectId);
+    projectMetaCache.set(projectId, info);
+    return info;
+  } catch {
+    const fb = { name: `Project ${projectId.slice(0, 8)}`, workspacePath: '' };
+    projectMetaCache.set(projectId, fb);
+    return fb;
+  }
+}
+
+async function resolveProjectNames(projectSamples) {
+  const missing = [];
+  for (const [pid, convId] of projectSamples.entries()) {
+    if (!pid || pid === 'outside-of-project' || projectMetaCache.has(pid)) continue;
+    missing.push([pid, convId]);
+  }
+  if (!missing.length) return;
+  const concurrency = 5;
+  for (let i = 0; i < missing.length; i += concurrency) {
+    const batch = missing.slice(i, i + concurrency);
+    await Promise.all(batch.map(([pid, cid]) => resolveOneProject(pid, cid)));
+  }
+}
+
+function getCachedProjectInfo(projectId) {
+  if (!projectId || projectId === 'outside-of-project') {
+    return { name: 'General', workspacePath: '' };
+  }
+  return projectMetaCache.get(projectId) || { name: `Project ${projectId.slice(0, 8)}`, workspacePath: '' };
+}
 
 function resolveSessionStatus({ lsRunState = '', tr = null, now = Date.now() } = {}) {
   if (lsRunState === 'RUN_STATE_RUNNING' || lsRunState === 'RUN_STATE_CANCELLING') {
@@ -337,6 +437,7 @@ export async function listSessions({
   });
 
   const now = Date.now();
+  const projectSamples = new Map();
   const sessions = [];
   let running = 0;
   let idle = 0;
@@ -382,6 +483,11 @@ export async function listSessions({
     else if (status === 'error') error++;
     else idle++;
 
+    const projectId = lsMeta?.metadata?.projectId || 'outside-of-project';
+    if (projectId !== 'outside-of-project' && !projectSamples.has(projectId)) {
+      projectSamples.set(projectId, id);
+    }
+
     const title =
       lsMeta?.annotations?.title ||
       oneLine(lsMeta?.state?.summary || '', 84) ||
@@ -393,6 +499,9 @@ export async function listSessions({
 
     sessions.push({
       id,
+      projectId,
+      projectName: '',
+      workspacePath: '',
       title,
       summary: summary !== title ? summary : '',
       status,
@@ -417,6 +526,40 @@ export async function listSessions({
     });
   }
 
+  await resolveProjectNames(projectSamples);
+
+  const projectMap = new Map();
+  for (const s of sessions) {
+    const info = getCachedProjectInfo(s.projectId);
+    s.projectName = info.name;
+    s.workspacePath = info.workspacePath;
+    let p = projectMap.get(s.projectId);
+    if (!p) {
+      p = {
+        id: s.projectId,
+        name: info.name,
+        workspacePath: info.workspacePath,
+        count: 0,
+        runningCount: 0,
+        latestUpdatedAt: 0,
+      };
+      projectMap.set(s.projectId, p);
+    }
+    p.count++;
+    if (s.status === 'working') p.runningCount++;
+    if (s.updatedAt > p.latestUpdatedAt) p.latestUpdatedAt = s.updatedAt;
+  }
+
+  const projects = [...projectMap.values()].sort((a, b) => {
+    const aRun = a.runningCount > 0;
+    const bRun = b.runningCount > 0;
+    if (aRun !== bRun) return aRun ? -1 : 1;
+    const aGen = a.id === 'outside-of-project';
+    const bGen = b.id === 'outside-of-project';
+    if (aGen !== bGen) return aGen ? 1 : -1;
+    return b.latestUpdatedAt - a.latestUpdatedAt;
+  });
+
   sessions.sort((a, b) => {
     if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1;
     const aRun = a.status === 'working';
@@ -430,6 +573,7 @@ export async function listSessions({
     currentConvId,
     lsConnected: lsRes.connected,
     counts: { running, idle, error, total: sessions.length },
+    projects,
     sessions,
   };
 }
@@ -872,6 +1016,12 @@ export async function getSessionSnapshot(convId, {
     }
   }
 
+  const projectId = lsConv?.metadata?.projectId || 'outside-of-project';
+  if (projectId !== 'outside-of-project' && !projectMetaCache.has(projectId)) {
+    await resolveOneProject(projectId, safeId);
+  }
+  const projectInfo = getCachedProjectInfo(projectId);
+
   const title =
     lsConv?.annotations?.title ||
     oneLine(lsConv?.state?.summary || '', 84) ||
@@ -880,6 +1030,9 @@ export async function getSessionSnapshot(convId, {
 
   return {
     sessionId: safeId,
+    projectId,
+    projectName: projectInfo.name,
+    workspacePath: projectInfo.workspacePath,
     title,
     summary: oneLine(lsConv?.state?.summary || '', 160),
     isCurrent: safeId === currentConvId,
@@ -939,4 +1092,37 @@ export function getSessionRaw(convId) {
     }
   }
   return { sessionId: safeId, transcriptTail, totalBytes, truncated };
+}
+
+export async function createSession({
+  projectId = '',
+  title = '',
+  model = '',
+  prompt = '',
+} = {}) {
+  const cleanModel = String(model || '').trim();
+  if (!ALLOWED_MODELS.has(cleanModel)) {
+    return { ok: false, status: 400, error: 'Unsupported model selection.' };
+  }
+  const cleanProj = String(projectId || '').trim();
+  if (cleanProj && cleanProj !== 'outside-of-project' && !isValidId(cleanProj)) {
+    return { ok: false, status: 400, error: 'Invalid projectId.' };
+  }
+  const cleanTitle = String(title || '').trim().slice(0, 160);
+  const cleanPrompt = String(prompt || '').trim().slice(0, 12000);
+
+  const payload = {};
+  if (cleanProj && cleanProj !== 'outside-of-project') payload.projectId = cleanProj;
+  if (cleanTitle) payload.title = cleanTitle;
+  if (cleanModel) payload.model = cleanModel;
+  if (cleanPrompt) payload.prompt = [{ text: cleanPrompt }];
+
+  const res = await lsPost('CreateConversation', payload, 5000);
+  if (!res) {
+    return { ok: false, status: 503, error: 'Could not reach Antigravity ConversationService.' };
+  }
+  lsListCache.at = 0;
+  diskScanCache.at = 0;
+  const conversation = res.conversation || res;
+  return { ok: true, status: 200, conversation };
 }

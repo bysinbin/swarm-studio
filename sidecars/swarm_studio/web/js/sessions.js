@@ -25,8 +25,11 @@
     fmtTokens,
     rebuildAllSessionSteps,
     renderMarkdown,
+    setSessionsGroupByProject,
     state,
   } = SS;
+
+  const FOLDER_ICON = `<svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4.2a1.2 1.2 0 0 1 1.2-1.2h3.1l1.4 1.6h5.1A1.2 1.2 0 0 1 14 5.8v6A1.2 1.2 0 0 1 12.8 13H3.2A1.2 1.2 0 0 1 2 11.8Z"/></svg>`;
 
   let listSearchTimer = null;
   let stepSearchTimer = null;
@@ -74,13 +77,43 @@
   }
 
   function matchesSessionListFilter(s) {
+    if (state.sessionProjectFilter && (s.projectId || 'outside-of-project') !== state.sessionProjectFilter) return false;
     if (state.sessionStatusFilter === 'working' && s.status !== 'working') return false;
     if (state.sessionSearch) {
       const q = state.sessionSearch.toLowerCase();
-      const hay = `${s.title} ${s.summary} ${s.id} ${s.modelLabel} ${s.activity}`.toLowerCase();
+      const hay = `${s.title} ${s.summary} ${s.projectName || ''} ${s.id} ${s.modelLabel} ${s.activity}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
+  }
+
+  function renderSessionItemCard(s, canOpen, showProjectChip = false) {
+    const selected = s.id === state.selectedSessionId;
+    return (
+      `<div class="session-item ${selected ? 'selected' : ''} ${esc(s.status)}" data-pick-session="${esc(s.id)}" role="button" tabindex="0">` +
+      `<div class="session-item-top">` +
+      `<span class="state-dot ${statusDotClass(s.status)}"></span>` +
+      `<span class="session-item-title" title="${esc(s.title)}">${esc(s.title)}</span>` +
+      (canOpen
+        ? `<button type="button" class="agent-act-btn" data-open-conv="${esc(s.id)}" title="Open in Antigravity" style="width:19px;height:19px">${OPEN_ICON}</button>`
+        : '') +
+      `</div>` +
+      (s.status === 'working' && s.activity
+        ? `<div class="session-item-activity activity-shimmer">${esc(s.activity)}</div>`
+        : '') +
+      `<div class="session-item-meta">` +
+      `<span class="mono">${fmtNum(s.steps)}s</span>` +
+      (showProjectChip && s.projectName ? `<span class="badge" style="padding:0 5px;font-size:9.5px">${esc(s.projectName)}</span>` : '') +
+      (s.modelLabel ? `<span class="badge model" style="padding:0 5px;font-size:9.5px">${esc(s.modelLabel)}</span>` : '') +
+      (s.isCurrent ? `<span class="badge role" style="padding:0 5px;font-size:9.5px">current</span>` : '') +
+      (s.activeWorkersCount > 0
+        ? `<span class="badge done" style="padding:0 5px;font-size:9.5px">${s.activeWorkersCount} active</span>`
+        : (s.isSwarm ? `<span class="badge" style="padding:0 5px;font-size:9.5px">swarm</span>` : '')) +
+      `<span class="spacer"></span>` +
+      `<span>${esc(fmtRel(s.updatedAt))}</span>` +
+      `</div>` +
+      `</div>`
+    );
   }
 
   function matchesStepFilter(st) {
@@ -126,6 +159,20 @@
       searchEl.value = state.sessionSearch;
     }
 
+    const projSelect = container.querySelector('#sess-project-filter');
+    if (projSelect) {
+      const desired =
+        `<option value="">All projects (${state.sessions.length})</option>` +
+        (state.projects || []).map((p) => (
+          `<option value="${esc(p.id)}">${esc(p.name)} (${p.count})${p.runningCount > 0 ? ` · ${p.runningCount} live` : ''}</option>`
+        )).join('');
+      if (projSelect.innerHTML !== desired) projSelect.innerHTML = desired;
+      projSelect.value = state.sessionProjectFilter || '';
+    }
+
+    const groupBtn = container.querySelector('#sess-group-btn');
+    if (groupBtn) groupBtn.classList.toggle('active', Boolean(state.sessionsGroupByProject));
+
     const filtered = state.sessions.filter(matchesSessionListFilter);
     if (!filtered.length) {
       if (state.sessionStatusFilter === 'working') {
@@ -141,33 +188,54 @@
     }
 
     const canOpen = Boolean(window.sidecar?.ui?.toggleConversation);
-    slot.innerHTML = filtered.map((s) => {
-      const selected = s.id === state.selectedSessionId;
-      return (
-        `<div class="session-item ${selected ? 'selected' : ''} ${esc(s.status)}" data-pick-session="${esc(s.id)}" role="button" tabindex="0">` +
-        `<div class="session-item-top">` +
-        `<span class="state-dot ${statusDotClass(s.status)}"></span>` +
-        `<span class="session-item-title" title="${esc(s.title)}">${esc(s.title)}</span>` +
-        (canOpen
-          ? `<button type="button" class="agent-act-btn" data-open-conv="${esc(s.id)}" title="Open in Antigravity" style="width:19px;height:19px">${OPEN_ICON}</button>`
-          : '') +
-        `</div>` +
-        (s.status === 'working' && s.activity
-          ? `<div class="session-item-activity activity-shimmer">${esc(s.activity)}</div>`
-          : '') +
-        `<div class="session-item-meta">` +
-        `<span class="mono">${fmtNum(s.steps)} steps</span>` +
-        (s.modelLabel ? `<span class="badge model" style="padding:0 5px;font-size:9.5px">${esc(s.modelLabel)}</span>` : '') +
-        (s.isCurrent ? `<span class="badge role" style="padding:0 5px;font-size:9.5px">current</span>` : '') +
-        (s.activeWorkersCount > 0
-          ? `<span class="badge done" style="padding:0 5px;font-size:9.5px">${s.activeWorkersCount} active</span>`
-          : (s.isSwarm ? `<span class="badge" style="padding:0 5px;font-size:9.5px">swarm</span>` : '')) +
-        `<span class="spacer"></span>` +
-        `<span>${esc(fmtRel(s.updatedAt))}</span>` +
-        `</div>` +
-        `</div>`
-      );
-    }).join('');
+    if (state.sessionsGroupByProject && !state.sessionProjectFilter) {
+      const groups = new Map();
+      for (const s of filtered) {
+        const pid = s.projectId || 'outside-of-project';
+        let g = groups.get(pid);
+        if (!g) {
+          g = {
+            id: pid,
+            name: s.projectName || (pid === 'outside-of-project' ? 'General' : pid.slice(0, 8)),
+            workspacePath: s.workspacePath || '',
+            items: [],
+            running: 0,
+            latest: 0,
+          };
+          groups.set(pid, g);
+        }
+        g.items.push(s);
+        if (s.status === 'working') g.running++;
+        if (s.updatedAt > g.latest) g.latest = s.updatedAt;
+      }
+      const orderedGroups = [...groups.values()].sort((a, b) => {
+        const aRun = a.running > 0;
+        const bRun = b.running > 0;
+        if (aRun !== bRun) return aRun ? -1 : 1;
+        const aGen = a.id === 'outside-of-project';
+        const bGen = b.id === 'outside-of-project';
+        if (aGen !== bGen) return aGen ? 1 : -1;
+        return b.latest - a.latest;
+      });
+      slot.innerHTML = orderedGroups.map((g) => {
+        const collapsed = state.collapsedProjects.has(g.id);
+        return (
+          `<div class="project-group">` +
+          `<div class="project-group-head" data-toggle-project="${esc(g.id)}" title="${esc(g.workspacePath || g.name)}">` +
+          `<span class="project-group-chev">${collapsed ? '▸' : '▾'}</span>` +
+          FOLDER_ICON +
+          `<span class="project-group-name">${esc(g.name)}</span>` +
+          (g.running > 0 ? `<span class="state-dot working" title="${g.running} running"></span>` : '') +
+          `<span class="chip-count mono">${g.items.length}</span>` +
+          `<button type="button" class="project-new-btn" data-new-in-project="${esc(g.id)}" title="New conversation in ${esc(g.name)}">+</button>` +
+          `</div>` +
+          (collapsed ? '' : `<div class="project-group-items">${g.items.map((s) => renderSessionItemCard(s, canOpen, false)).join('')}</div>`) +
+          `</div>`
+        );
+      }).join('');
+    } else {
+      slot.innerHTML = filtered.map((s) => renderSessionItemCard(s, canOpen, !state.sessionProjectFilter)).join('');
+    }
   }
 
   function renderSessionHeaderSlot(container) {
@@ -258,6 +326,7 @@
       `<span class="status-pill ${snap.status === 'working' ? 'live' : snap.status === 'error' ? 'err' : 'archived'}" style="height:20px;font-size:10px;padding:0 7px">` +
       `<span class="status-dot"></span>${esc(statusLabel(snap.status))}` +
       `</span>` +
+      (snap.projectName ? `<span class="badge" title="${esc(snap.workspacePath || snap.projectName)}">${esc(snap.projectName)}</span>` : '') +
       `<h3 class="session-title" title="${esc(snap.title)}">${esc(snap.title)}</h3>` +
       `</div>` +
       (snap.status === 'working' && snap.activity
@@ -457,11 +526,18 @@
         `<aside class="card sessions-sidebar">` +
         `<div class="card-head" style="margin-bottom:8px">` +
         `<span class="card-title">Conversations</span>` +
+        `<div style="display:flex;align-items:center;gap:5px">` +
         `<span id="sess-list-badge" class="badge">0</span>` +
+        `<button type="button" class="btn-ghost sm" id="sess-new-chat-btn" style="height:21px;padding:0 7px;font-size:10.5px" title="New conversation">+ New</button>` +
         `</div>` +
-        `<div class="search-box" style="width:100%;margin-bottom:7px">` +
+        `</div>` +
+        `<div class="search-box" style="width:100%;margin-bottom:6px">` +
         `<svg class="icon-xs" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.2"/><path d="M10.4 10.4L13.5 13.5"/></svg>` +
         `<input id="sess-list-search" type="search" placeholder="Search conversations…" value="${esc(state.sessionSearch)}">` +
+        `</div>` +
+        `<div class="sess-project-bar">` +
+        `<select id="sess-project-filter" class="sess-project-select" aria-label="Filter by project"><option value="">All projects</option></select>` +
+        `<button type="button" class="btn-ghost sm ${state.sessionsGroupByProject ? 'active' : ''}" id="sess-group-btn" title="Group conversations by project">By project</button>` +
         `</div>` +
         `<div class="sess-sidebar-controls">` +
         `<div class="segmented" role="group" aria-label="Conversation status">` +
@@ -527,7 +603,38 @@
         container.__ssSessAction?.({ type: 'toggleSessionsIncludeSwarms', value: e.target.checked });
       });
 
+      container.querySelector('#sess-new-chat-btn')?.addEventListener('click', () => {
+        container.__ssSessAction?.({
+          type: 'openNewChat',
+          projectId: state.sessionProjectFilter || state.sessionSnap?.projectId || '',
+        });
+      });
+
+      container.querySelector('#sess-project-filter')?.addEventListener('change', (e) => {
+        state.sessionProjectFilter = e.target.value;
+        renderSessionListSlot(container);
+      });
+
+      container.querySelector('#sess-group-btn')?.addEventListener('click', () => {
+        setSessionsGroupByProject(!state.sessionsGroupByProject);
+        renderSessionListSlot(container);
+      });
+
       container.querySelector('#sess-list-slot')?.addEventListener('click', (e) => {
+        const newInProjBtn = e.target.closest('[data-new-in-project]');
+        if (newInProjBtn) {
+          e.stopPropagation();
+          container.__ssSessAction?.({ type: 'openNewChat', projectId: newInProjBtn.dataset.newInProject });
+          return;
+        }
+        const toggleProjHead = e.target.closest('[data-toggle-project]');
+        if (toggleProjHead) {
+          const pid = toggleProjHead.dataset.toggleProject;
+          if (state.collapsedProjects.has(pid)) state.collapsedProjects.delete(pid);
+          else state.collapsedProjects.add(pid);
+          renderSessionListSlot(container);
+          return;
+        }
         const showAllBtn = e.target.closest('#sess-show-all-btn');
         if (showAllBtn) {
           state.sessionStatusFilter = 'all';

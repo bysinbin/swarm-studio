@@ -38,8 +38,11 @@
             </button>
             <div id="swarm-switcher-menu" class="popover swarm-menu hidden" role="listbox" aria-label="Select swarm">
               <div class="popover-head">
-                <span class="popover-title">Swarms</span>
-                <span id="swarm-menu-count" class="muted mono"></span>
+                <span class="popover-title">Swarms &amp; Chats</span>
+                <div style="display:flex;align-items:center;gap:6px">
+                  <span id="swarm-menu-count" class="muted mono" style="font-size:11px"></span>
+                  <button id="switcher-new-chat-btn" type="button" class="btn-ghost sm" style="height:20px;padding:0 7px;font-size:10.5px" title="New conversation">+ New</button>
+                </div>
               </div>
               <div class="menu-search-wrap">
                 <svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.2"/><path d="M10.4 10.4L13.5 13.5"/></svg>
@@ -80,6 +83,10 @@
               <span>Light</span>
             </button>
           </div>
+
+          <button id="new-chat-btn" type="button" class="icon-btn" title="New conversation (N)" aria-label="New conversation">
+            <svg class="icon-sm" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg>
+          </button>
 
           <button id="refresh-btn" type="button" class="icon-btn" title="Refresh now" aria-label="Refresh">
             <svg class="icon-sm" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.2 8a5.2 5.2 0 1 1-1.5-3.66M13.2 2.8v2.9h-2.9"/></svg>
@@ -223,6 +230,53 @@
       </div>
       <div id="raw-meta" class="raw-meta muted mono"></div>
       <pre id="raw-code" class="raw-code mono"></pre>
+    </div>
+  </div>
+
+  <!-- New Conversation Modal -->
+  <div id="new-chat-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="new-chat-title">
+    <div class="modal-card new-chat-modal-card">
+      <div class="modal-head">
+        <h3 id="new-chat-title">New Conversation</h3>
+        <div class="modal-actions">
+          <button id="nc-close" type="button" class="icon-btn" aria-label="Close">
+            <svg class="icon-sm" viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+          </button>
+        </div>
+      </div>
+      <form id="nc-form" class="nc-form">
+        <div class="nc-row-2">
+          <label class="nc-field">
+            <span>Project</span>
+            <select id="nc-project" aria-label="Project"></select>
+          </label>
+          <label class="nc-field">
+            <span>Model</span>
+            <select id="nc-model" aria-label="Model">
+              <option value="">Default (Auto)</option>
+              <option value="flash">Flash</option>
+              <option value="pro">Pro</option>
+              <option value="flash_lite">Flash Lite</option>
+            </select>
+          </label>
+        </div>
+        <label class="nc-field">
+          <span>Title (optional)</span>
+          <input id="nc-title" type="text" maxlength="160" placeholder="Auto-generated from first message if empty">
+        </label>
+        <label class="nc-field">
+          <span>Initial prompt (optional)</span>
+          <textarea id="nc-prompt" rows="4" placeholder="What would you like to work on? Leave blank for an empty chat."></textarea>
+        </label>
+        <label class="nc-check">
+          <input id="nc-open-in-ag" type="checkbox" checked>
+          <span>Open in Antigravity window after creating</span>
+        </label>
+        <div class="nc-footer">
+          <button id="nc-cancel" type="button" class="btn-ghost">Cancel</button>
+          <button id="nc-submit" type="submit" class="send-btn">Create &amp; Open</button>
+        </div>
+      </form>
     </div>
   </div>
 

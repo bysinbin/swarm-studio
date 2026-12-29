@@ -73,6 +73,7 @@
   const LS_SCHEME = 'swarm-studio.scheme';
   const LS_SWARM = 'swarm-studio.lastSwarm';
   const LS_INCLUDE_CHATS = 'swarm-studio.includeChats';
+  const LS_GROUP_PROJECTS = 'swarm-studio.groupProjects';
 
   const VALID_THEMES = new Set(THEMES.map((t) => t.id));
   const VALID_SCHEMES = new Set(['dark', 'light', 'auto']);
@@ -139,6 +140,10 @@
     // Normal conversation & step tracking state
     includeConversations: safeGet(LS_INCLUDE_CHATS) !== '0',
     sessionsIncludeSwarms: true,
+    sessionsGroupByProject: safeGet(LS_GROUP_PROJECTS) !== '0',
+    projects: [],
+    sessionProjectFilter: '',
+    collapsedProjects: new Set(),
     sessions: [],
     sessionsRunningCount: 0,
     sessionsApiUnavailable: false,
@@ -211,6 +216,10 @@
     state.includeConversations = Boolean(val);
     safeSet(LS_INCLUDE_CHATS, state.includeConversations ? '1' : '0');
   }
+  function setSessionsGroupByProject(val) {
+    state.sessionsGroupByProject = Boolean(val);
+    safeSet(LS_GROUP_PROJECTS, state.sessionsGroupByProject ? '1' : '0');
+  }
 
   function rebuildAllSessionSteps() {
     const snapSteps = state.sessionSnap?.steps || [];
@@ -253,6 +262,26 @@
     const res = await f(path, { method: 'GET' });
     if (!res.ok) throw new Error(`${path} -> HTTP ${res.status}`);
     return res.json();
+  }
+
+  async function apiPost(path, body) {
+    const f = window.sidecar?.fetch ? window.sidecar.fetch.bind(window.sidecar) : fetch;
+    const res = await f(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body || {}),
+    });
+    const text = await res.text();
+    let data = {};
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = { error: text };
+      }
+    }
+    if (!res.ok) throw new Error(data?.error || `${path} -> HTTP ${res.status}`);
+    return data;
   }
 
   function getCurrentConvId() {
@@ -348,7 +377,9 @@
     getLastSwarmId,
     setLastSwarmId,
     setIncludeConversations,
+    setSessionsGroupByProject,
     apiGet,
+    apiPost,
     getCurrentConvId,
     rebuildAllMessages,
     rebuildAllSessionSteps,

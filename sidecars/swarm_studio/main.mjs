@@ -13,6 +13,7 @@ import { createServer } from 'node:http';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  createSession,
   getSessionRaw,
   getSessionSnapshot,
   listSessions,
@@ -149,6 +150,7 @@ function createHandlers(defaultConvFn) {
       if (!sessionId) return { sessionId: null, error: 'Conversation not found' };
       return getSessionRaw(sessionId) || { sessionId: null, error: 'Conversation not found' };
     },
+    createSession: (data) => createSession(data || {}),
   };
 }
 
@@ -183,6 +185,16 @@ async function startSidecar() {
   app.api('/api/sessions', (data) => h.sessions(data), 'GET');
   app.api('/api/session', (data) => h.session(data), 'GET');
   app.api('/api/session/raw', (data) => h.sessionRaw(data), 'GET');
+  app.api('/api/sessions/create', async (data) => {
+    const out = await h.createSession(data);
+    if (!out.ok && out.status) {
+      return new Response(JSON.stringify(out), {
+        status: out.status,
+        contentType: 'application/json; charset=utf-8',
+      });
+    }
+    return out;
+  }, 'POST');
   app.api('/api/frame', (data) => {
     const img = h.frame(data);
     if (!img) return new Response('Not found', { status: 404 });
@@ -232,6 +244,34 @@ function startStandalone() {
         }
         res.writeHead(200, { 'Content-Type': img.contentType, 'Cache-Control': 'private, max-age=3600' });
         res.end(img.buffer);
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/api/sessions/create') {
+        const chunks = [];
+        let total = 0;
+        for await (const chunk of req) {
+          total += chunk.length;
+          if (total > 64 * 1024) {
+            res.writeHead(413, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, error: 'Payload too large' }));
+            return;
+          }
+          chunks.push(chunk);
+        }
+        const rawBody = Buffer.concat(chunks).toString('utf-8').trim();
+        let bodyObj = {};
+        if (rawBody) {
+          try {
+            bodyObj = JSON.parse(rawBody);
+          } catch {
+            res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, error: 'Invalid JSON body' }));
+            return;
+          }
+        }
+        const out = await h.createSession(bodyObj);
+        res.writeHead(out.status || 200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' });
+        res.end(JSON.stringify(out));
         return;
       }
       const routeMap = {
