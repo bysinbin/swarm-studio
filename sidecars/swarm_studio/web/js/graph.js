@@ -312,10 +312,12 @@
       const [c1, c2] = orbPalette[i % orbPalette.length];
       const r = m.role === 'coordinator' ? 9.5 : (m.status === 'working' ? 9 : 7.5);
       return (
-        `<g class="orb-node" data-orb-agent="${esc(m.name)}" transform="translate(${p.x},${p.y})">` +
+        `<g class="orb-node" data-orb-agent="${esc(m.name)}" data-orb-info="${esc(m.status)} · ${m.posts} posts" transform="translate(${p.x},${p.y})">` +
         `<title>${esc(m.name)} (${esc(m.status)} · ${m.posts} posts)</title>` +
+        `<g class="orb-inner">` +
         `<circle r="${r + 7}" fill="${c1}" opacity="0.16"/>` +
         `<circle r="${r}" fill="url(#orb-g-${i})" filter="url(#orb-glow)"/>` +
+        `</g>` +
         `</g>`
       );
     }).join('');
@@ -339,13 +341,24 @@
 
     container.innerHTML =
       `<div class="orb-constellation-wrap" title="Click any node to open full Graph">` +
+      `<div class="orb-hover-tip hidden" id="orb-hover-tip"></div>` +
       `<svg class="orb-svg" viewBox="0 0 510 156" preserveAspectRatio="xMidYMid meet">${defs}${edgePaths}${orbNodes}</svg>` +
       `</div>`;
 
+    const tip = container.querySelector('#orb-hover-tip');
     container.querySelector('.orb-constellation-wrap')?.addEventListener('click', () => {
       onAction?.({ type: 'switchTab', tab: 'graph' });
     });
     container.querySelectorAll('[data-orb-agent]').forEach((el) => {
+      el.addEventListener('mouseenter', () => {
+        if (tip) {
+          tip.textContent = `@${el.dataset.orbAgent} · ${el.dataset.orbInfo || ''}`;
+          tip.classList.remove('hidden');
+        }
+      });
+      el.addEventListener('mouseleave', () => {
+        tip?.classList.add('hidden');
+      });
       el.addEventListener('click', (e) => {
         e.stopPropagation();
         state.graphSelected = el.dataset.orbAgent;

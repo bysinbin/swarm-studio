@@ -1856,8 +1856,23 @@ button, input, select, textarea {
   display: block;
   overflow: visible;
 }
-.orb-node { cursor: pointer; transition: transform 160ms; }
-.orb-node:hover { transform: scale(1.12); }
+.orb-node { cursor: pointer; }
+.orb-inner { transform-box: fill-box; transform-origin: center; transition: transform 160ms ease; }
+.orb-node:hover .orb-inner { transform: scale(1.22); }
+.orb-hover-tip {
+  position: absolute;
+  top: 4px;
+  right: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-family: var(--ss-font-mono);
+  background: var(--ss-surface-2);
+  border: 1px solid var(--ss-border-strong);
+  color: var(--ss-text);
+  pointer-events: none;
+  z-index: 4;
+}
 
 .orb-scrubber {
   display: flex;
