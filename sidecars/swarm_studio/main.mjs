@@ -13,6 +13,11 @@ import { createServer } from 'node:http';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  getSessionRaw,
+  getSessionSnapshot,
+  listSessions,
+} from './session_store.mjs';
+import {
   findAppDataDirs,
   getEarlierMessages,
   getRawFiles,
@@ -34,6 +39,7 @@ const STATIC_FILES = {
   '/js/board.js': ['js/board.js', 'application/javascript; charset=utf-8'],
   '/js/graph.js': ['js/graph.js', 'application/javascript; charset=utf-8'],
   '/js/timeline.js': ['js/timeline.js', 'application/javascript; charset=utf-8'],
+  '/js/sessions.js': ['js/sessions.js', 'application/javascript; charset=utf-8'],
   '/js/app.js': ['js/app.js', 'application/javascript; charset=utf-8'],
 };
 
@@ -115,6 +121,34 @@ function createHandlers(defaultConvFn) {
       if (!swarmId || !data.path) return null;
       return readFrameImage(swarmId, data.path);
     },
+    sessions: async (data) => {
+      const conv = data.conversationId || defaultConvFn() || '';
+      return listSessions({
+        currentConvId: conv,
+        includeSwarms: data.includeSwarms === '1' || data.includeSwarms === 'true',
+        includeSubagents: data.includeSubagents === '1' || data.includeSubagents === 'true',
+        limit: Number(data.limit) || 80,
+      });
+    },
+    session: async (data) => {
+      const conv = data.conversationId || defaultConvFn() || '';
+      const sessionId = String(data.sessionId || conv || '').trim();
+      if (!sessionId) return { sessionId: null, empty: true };
+      const snap = await getSessionSnapshot(sessionId, {
+        tail: Number(data.tail) || 120,
+        before: Number(data.before) || 0,
+        etag: typeof data.etag === 'string' ? data.etag : '',
+        currentConvId: conv,
+      });
+      if (!snap) return { sessionId: null, empty: true, error: 'Conversation not found' };
+      return snap;
+    },
+    sessionRaw: (data) => {
+      const conv = data.conversationId || defaultConvFn() || '';
+      const sessionId = String(data.sessionId || conv || '').trim();
+      if (!sessionId) return { sessionId: null, error: 'Conversation not found' };
+      return getSessionRaw(sessionId) || { sessionId: null, error: 'Conversation not found' };
+    },
   };
 }
 
@@ -146,6 +180,9 @@ async function startSidecar() {
   app.api('/api/swarm', (data) => h.swarm(data), 'GET');
   app.api('/api/swarm/messages', (data) => h.messages(data), 'GET');
   app.api('/api/swarm/raw', (data) => h.raw(data), 'GET');
+  app.api('/api/sessions', (data) => h.sessions(data), 'GET');
+  app.api('/api/session', (data) => h.session(data), 'GET');
+  app.api('/api/session/raw', (data) => h.sessionRaw(data), 'GET');
   app.api('/api/frame', (data) => {
     const img = h.frame(data);
     if (!img) return new Response('Not found', { status: 404 });
@@ -165,7 +202,7 @@ function startStandalone() {
   const host = '127.0.0.1';
   const h = createHandlers(() => '');
 
-  const server = createServer((req, res) => {
+  const server = createServer(async (req, res) => {
     const url = new URL(req.url || '/', `http://${host}:${port}`);
     const data = Object.fromEntries(url.searchParams.entries());
 
@@ -203,9 +240,12 @@ function startStandalone() {
         '/api/swarm': h.swarm,
         '/api/swarm/messages': h.messages,
         '/api/swarm/raw': h.raw,
+        '/api/sessions': h.sessions,
+        '/api/session': h.session,
+        '/api/session/raw': h.sessionRaw,
       };
       if (routeMap[url.pathname]) {
-        const payload = routeMap[url.pathname](data);
+        const payload = await routeMap[url.pathname](data);
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' });
         res.end(JSON.stringify(payload));
         return;

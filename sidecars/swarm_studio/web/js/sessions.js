@@ -1,0 +1,600 @@
+/**
+ * Normal Conversations & Live Step Tracker view (`Steps` tab).
+ *
+ * Features:
+ * - Stable 2-column layout (conversation list + step-by-step inspector)
+ * - Debounced search on both lists (never loses input focus during polling)
+ * - Live KPIs (steps, tool calls, errors, token usage, model)
+ * - Tool breakdown chips (click to filter steps)
+ * - Spawned subagents drill-down with `<- Back` breadcrumb stack
+ * - Artifacts strip
+ * - Windowed step cards with paired tool calls, collapsible thinking blocks,
+ *   exit code pills, in-place Show more/less, and event delegation
+ * - Graceful notice when an older sidecar backend lacks `/api/sessions`
+ */
+(() => {
+  const SS = window.SwarmStudio;
+  const {
+    apiGet,
+    esc,
+    fmtClockOnly,
+    fmtDuration,
+    fmtFull,
+    fmtNum,
+    fmtRel,
+    fmtTokens,
+    rebuildAllSessionSteps,
+    renderMarkdown,
+    state,
+  } = SS;
+
+  let listSearchTimer = null;
+  let stepSearchTimer = null;
+  let loadingEarlierSteps = false;
+
+  const OPEN_ICON = `<svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M7 3.5H4.2a1 1 0 0 0-1 1v7.3a1 1 0 0 0 1 1h7.3a1 1 0 0 0 1-1V9"/><path d="M9.5 3h3.5v3.5M13 3L7.5 8.5"/></svg>`;
+
+  function statusLabel(st) {
+    if (st === 'working') return 'Running';
+    if (st === 'error') return 'Error';
+    return 'Idle';
+  }
+
+  function statusDotClass(st) {
+    if (st === 'working') return 'working';
+    if (st === 'error') return 'error';
+    return 'waiting';
+  }
+
+  function fmtBytes(bytes) {
+    const b = Number(bytes || 0);
+    if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+    if (b >= 1024) return `${(b / 1024).toFixed(1)} KB`;
+    return `${b} B`;
+  }
+
+  async function loadEarlierSessionSteps() {
+    if (loadingEarlierSteps || !state.sessionSnap || state.sessionOffset <= 0) return;
+    loadingEarlierSteps = true;
+    try {
+      const qs = new URLSearchParams({
+        sessionId: state.sessionSnap.sessionId,
+        before: String(state.sessionOffset),
+        tail: '120',
+      });
+      const data = await apiGet(`/api/session?${qs.toString()}`);
+      if (Array.isArray(data?.steps) && data.steps.length) {
+        state.sessionExtraSteps = [...data.steps, ...state.sessionExtraSteps];
+        state.sessionOffset = Number(data.offset) || 0;
+        rebuildAllSessionSteps();
+      }
+    } finally {
+      loadingEarlierSteps = false;
+    }
+  }
+
+  function matchesSessionListFilter(s) {
+    if (state.sessionStatusFilter === 'working' && s.status !== 'working') return false;
+    if (state.sessionSearch) {
+      const q = state.sessionSearch.toLowerCase();
+      const hay = `${s.title} ${s.summary} ${s.id} ${s.modelLabel} ${s.activity}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  }
+
+  function matchesStepFilter(st) {
+    if (state.sessionStepType === 'user' && st.category !== 'user') return false;
+    if (state.sessionStepType === 'model' && st.category !== 'model') return false;
+    if (state.sessionStepType === 'tool' && st.category !== 'tool') return false;
+    if (state.sessionStepType === 'error' && st.category !== 'error') return false;
+    if (state.sessionStepSearch) {
+      const q = state.sessionStepSearch.toLowerCase();
+      const toolCallsStr = (st.toolCalls || []).map((tc) => `${tc.name} ${tc.summary} ${tc.role}`).join(' ');
+      const hay = `${st.toolName} ${st.toolSummary} ${toolCallsStr} ${st.text} ${st.thinkingTitle} ${st.error} #${st.index}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  }
+
+  function renderSessionListSlot(container) {
+    const slot = container.querySelector('#sess-list-slot');
+    if (!slot) return;
+
+    const badge = container.querySelector('#sess-list-badge');
+    if (badge) {
+      badge.textContent = state.sessionsRunningCount > 0
+        ? `${state.sessionsRunningCount} live`
+        : String(state.sessions.length);
+      badge.className = `badge ${state.sessionsRunningCount > 0 ? 'done' : ''}`;
+    }
+
+    container.querySelectorAll('[data-sfilter]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.sfilter === state.sessionStatusFilter);
+    });
+
+    const swTick = container.querySelector('#sess-include-swarms');
+    if (swTick && swTick.checked !== Boolean(state.sessionsIncludeSwarms)) {
+      swTick.checked = Boolean(state.sessionsIncludeSwarms);
+    }
+
+    const searchEl = container.querySelector('#sess-list-search');
+    if (searchEl && document.activeElement !== searchEl && searchEl.value !== state.sessionSearch) {
+      searchEl.value = state.sessionSearch;
+    }
+
+    const filtered = state.sessions.filter(matchesSessionListFilter);
+    if (!filtered.length) {
+      slot.innerHTML = `<p class="muted" style="text-align:center;padding:18px 8px;font-size:11.5px">No matching conversations.</p>`;
+      return;
+    }
+
+    const canOpen = Boolean(window.sidecar?.ui?.toggleConversation);
+    slot.innerHTML = filtered.map((s) => {
+      const selected = s.id === state.selectedSessionId;
+      return (
+        `<div class="session-item ${selected ? 'selected' : ''} ${esc(s.status)}" data-pick-session="${esc(s.id)}" role="button" tabindex="0">` +
+        `<div class="session-item-top">` +
+        `<span class="state-dot ${statusDotClass(s.status)}"></span>` +
+        `<span class="session-item-title" title="${esc(s.title)}">${esc(s.title)}</span>` +
+        (canOpen
+          ? `<button type="button" class="agent-act-btn" data-open-conv="${esc(s.id)}" title="Open in Antigravity" style="width:19px;height:19px">${OPEN_ICON}</button>`
+          : '') +
+        `</div>` +
+        (s.status === 'working' && s.activity
+          ? `<div class="session-item-activity activity-shimmer">${esc(s.activity)}</div>`
+          : '') +
+        `<div class="session-item-meta">` +
+        `<span class="mono">${fmtNum(s.steps)} steps</span>` +
+        (s.modelLabel ? `<span class="badge model" style="padding:0 5px;font-size:9.5px">${esc(s.modelLabel)}</span>` : '') +
+        (s.isCurrent ? `<span class="badge role" style="padding:0 5px;font-size:9.5px">current</span>` : '') +
+        (s.isSwarm ? `<span class="badge" style="padding:0 5px;font-size:9.5px">swarm</span>` : '') +
+        `<span class="spacer"></span>` +
+        `<span>${esc(fmtRel(s.updatedAt))}</span>` +
+        `</div>` +
+        `</div>`
+      );
+    }).join('');
+  }
+
+  function renderSessionHeaderSlot(container) {
+    const slot = container.querySelector('#sess-header-slot');
+    if (!slot) return;
+    const snap = state.sessionSnap;
+    if (!snap) {
+      slot.innerHTML =
+        `<div class="card session-header-card">` +
+        `<p class="muted" style="text-align:center;padding:18px 0">Select a conversation on the left to inspect its live steps.</p>` +
+        `</div>`;
+      return;
+    }
+
+    const st = snap.stats || {};
+    const toks = st.tokens || {};
+    const canOpen = Boolean(window.sidecar?.ui?.toggleConversation);
+    const parentTop = state.sessionParentStack.length
+      ? state.sessionParentStack[state.sessionParentStack.length - 1]
+      : null;
+
+    const breadcrumbHtml = parentTop
+      ? `<div class="session-breadcrumb">` +
+        `<button type="button" class="btn-ghost sm" id="sess-back-parent">← Back to ${esc(parentTop.title || 'parent')}</button>` +
+        `<span class="muted mono" style="font-size:10.5px">Subagent · ${esc(snap.sessionId.slice(0, 8))}</span>` +
+        `</div>`
+      : '';
+
+    const toolsHtml = (st.toolBreakdown || []).length
+      ? `<div class="session-chips-row">` +
+        `<span class="session-row-label">Tools</span>` +
+        st.toolBreakdown.map((tb) => (
+          `<button type="button" class="tool-freq-chip ${state.sessionStepSearch === tb.name ? 'active' : ''}" data-tool-chip="${esc(tb.name)}" title="Filter steps by ${esc(tb.name)}">` +
+          `<span class="mono">${esc(tb.name)}</span>` +
+          `<span class="chip-count">${tb.count}</span>` +
+          `</button>`
+        )).join('') +
+        `</div>`
+      : '';
+
+    const subagentsHtml = (snap.subagents || []).length
+      ? `<div class="session-chips-row">` +
+        `<span class="session-row-label">Subagents (${snap.subagents.length})</span>` +
+        snap.subagents.map((sub) => (
+          `<button type="button" class="subagent-chip ${esc(sub.status)}" data-drill-sub="${esc(sub.id)}" title="${esc(sub.role)} (${esc(statusLabel(sub.status))} · ${sub.steps} steps)">` +
+          `<span class="state-dot ${statusDotClass(sub.status)}"></span>` +
+          `<span>${esc(sub.role || sub.id.slice(0, 8))}</span>` +
+          `<span class="chip-count mono">${sub.steps}</span>` +
+          `</button>`
+        )).join('') +
+        `</div>`
+      : '';
+
+    const artifactsHtml = (snap.artifacts || []).length
+      ? `<div class="session-chips-row">` +
+        `<span class="session-row-label">Artifacts (${snap.artifacts.length})</span>` +
+        snap.artifacts.slice(0, 10).map((art) => (
+          `<span class="artifact-chip mono" title="${esc(art.name)} · ${esc(fmtBytes(art.size))}">${esc(art.name)}</span>`
+        )).join('') +
+        `</div>`
+      : '';
+
+    slot.innerHTML =
+      `<div class="card session-header-card">` +
+      breadcrumbHtml +
+      `<div class="session-head-top">` +
+      `<div style="min-width:0;flex:1">` +
+      `<div class="session-title-row">` +
+      `<span class="status-pill ${snap.status === 'working' ? 'live' : snap.status === 'error' ? 'err' : 'archived'}" style="height:20px;font-size:10px;padding:0 7px">` +
+      `<span class="status-dot"></span>${esc(statusLabel(snap.status))}` +
+      `</span>` +
+      `<h3 class="session-title" title="${esc(snap.title)}">${esc(snap.title)}</h3>` +
+      `</div>` +
+      (snap.status === 'working' && snap.activity
+        ? `<div class="pulse-live-line" style="padding:3px 0 0"><span class="state-dot working"></span><span class="activity-shimmer">${esc(snap.activity)}</span></div>`
+        : snap.summary && snap.summary !== snap.title
+        ? `<div class="card-subtitle" style="margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(snap.summary)}</div>`
+        : '') +
+      `</div>` +
+      (canOpen
+        ? `<button type="button" class="btn-ghost sm" data-open-conv="${esc(snap.sessionId)}" style="flex-shrink:0">${OPEN_ICON}<span>Open</span></button>`
+        : '') +
+      `</div>` +
+      `<div class="session-kpis">` +
+      `<div class="session-kpi"><div class="val mono">${fmtNum(st.totalSteps || 0)}</div><div class="lbl">Steps</div></div>` +
+      `<div class="session-kpi"><div class="val mono">${fmtNum(st.toolCalls || 0)}</div><div class="lbl">Tool calls</div></div>` +
+      `<div class="session-kpi ${st.errorCount > 0 ? 'has-error' : ''}"><div class="val mono">${fmtNum(st.errorCount || 0)}</div><div class="lbl">Errors</div></div>` +
+      `<div class="session-kpi" title="Input: ${fmtNum(toks.input)} · Cache read: ${fmtNum(toks.cacheRead)} · Output: ${fmtNum(toks.output)}"><div class="val mono">${fmtTokens(toks.total || 0)}</div><div class="lbl">Tokens</div></div>` +
+      `<div class="session-kpi"><div class="val mono" style="font-size:12px">${esc(st.latestModel || '—')}</div><div class="lbl">Model</div></div>` +
+      `</div>` +
+      toolsHtml +
+      subagentsHtml +
+      artifactsHtml +
+      `</div>`;
+  }
+
+  function renderStepCard(st, sessionId) {
+    const key = `${st.index}:${st.type}`;
+    const expanded = state.expandedSteps.has(key);
+    const catLabelMap = {
+      user: 'User',
+      model: 'Assistant',
+      tool: st.toolName || 'Tool',
+      error: st.toolName ? `${st.toolName} · Error` : 'Error',
+      checkpoint: 'Checkpoint',
+      system: 'System',
+    };
+    const catLabel = catLabelMap[st.category] || st.type;
+    const isLongText = (st.text || '').length > 520 || (st.text || '').split('\n').length > 10;
+    const showThinking = state.sessionShowThinking && Boolean(st.thinking);
+
+    const toolCallsHtml = (st.toolCalls || []).length
+      ? `<div class="step-tool-calls">` +
+        st.toolCalls.map((tc) => (
+          `<span class="tool-call-badge mono" title="${esc(tc.summary || tc.name)}">` +
+          `<strong>${esc(tc.name)}</strong>` +
+          (tc.summary ? `<span class="tc-sum">${esc(tc.summary)}</span>` : '') +
+          (tc.role ? `<span class="tc-role">${esc(tc.role)}</span>` : '') +
+          `</span>`
+        )).join('') +
+        `</div>`
+      : '';
+
+    const thinkingHtml = showThinking
+      ? `<details class="step-thinking">` +
+        `<summary>${esc(st.thinkingTitle || 'Thinking')}</summary>` +
+        `<pre class="step-think-pre">${esc(st.thinking)}</pre>` +
+        `</details>`
+      : '';
+
+    let bodyHtml = '';
+    if (st.text) {
+      if (st.category === 'tool' || st.category === 'error') {
+        bodyHtml = `<pre class="step-code-out mono">${esc(st.text)}</pre>`;
+      } else {
+        const cacheKey = `sess:${sessionId}:${st.index}:${st.text.length}`;
+        bodyHtml = renderMarkdown(st.text, { cacheKey });
+      }
+    }
+
+    const errHtml = st.error && (!st.text || !st.text.includes(st.error.slice(0, 40)))
+      ? `<div class="step-error-box mono">${esc(st.error)}</div>`
+      : '';
+
+    const subagentJumpHtml = st.subagentId
+      ? `<button type="button" class="btn-ghost sm" data-drill-sub="${esc(st.subagentId)}" style="margin-top:6px">Inspect subagent ${esc(st.subagentRole || st.subagentId.slice(0, 8))} →</button>`
+      : '';
+
+    const durStr = fmtDuration(st.durationMs);
+    const tokStr = st.tokens ? `${fmtTokens(st.tokens.input)}+${fmtTokens(st.tokens.output)} tok` : '';
+
+    return (
+      `<article class="step-card cat-${esc(st.category)}" data-step-key="${esc(key)}">` +
+      `<div class="step-head">` +
+      `<span class="step-index mono">#${st.index}</span>` +
+      `<span class="badge step-cat-badge ${esc(st.category)}">${esc(catLabel)}</span>` +
+      (st.toolSummary && st.toolSummary !== st.toolName
+        ? `<span class="step-tool-sum" title="${esc(st.toolSummary)}">${esc(st.toolSummary)}</span>`
+        : '') +
+      (st.model ? `<span class="badge model">${esc(st.model)}</span>` : '') +
+      (st.exitCode !== null && st.exitCode !== undefined
+        ? `<span class="badge ${st.exitCode === 0 ? 'done' : 'blocked'} mono">exit ${st.exitCode}</span>`
+        : '') +
+      `<span class="spacer"></span>` +
+      (tokStr ? `<span class="muted mono" style="font-size:10px" title="Input+Output tokens">${esc(tokStr)}</span>` : '') +
+      (durStr ? `<span class="muted mono" style="font-size:10px">${esc(durStr)}</span>` : '') +
+      (st.ts ? `<span class="muted mono" style="font-size:10px" title="${esc(fmtFull(st.ts))}">${esc(fmtClockOnly(st.ts))}</span>` : '') +
+      `</div>` +
+      toolCallsHtml +
+      thinkingHtml +
+      errHtml +
+      (bodyHtml ? `<div class="step-body ${isLongText && !expanded ? 'collapsed' : ''}">${bodyHtml}</div>` : '') +
+      subagentJumpHtml +
+      (isLongText
+        ? `<button type="button" class="show-more-btn" data-toggle-step="${esc(key)}">${expanded ? 'Show less' : 'Show more'}</button>`
+        : '') +
+      `</article>`
+    );
+  }
+
+  function renderSessionStepsSlot(container) {
+    const slot = container.querySelector('#sess-steps-slot');
+    if (!slot) return;
+    const snap = state.sessionSnap;
+
+    container.querySelectorAll('[data-stype]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.stype === state.sessionStepType);
+    });
+    const orderBtn = container.querySelector('#sess-order-btn');
+    if (orderBtn) orderBtn.textContent = state.sessionNewestFirst ? 'Newest ↓' : 'Oldest ↑';
+    const thinkBtn = container.querySelector('#sess-thinking-btn');
+    if (thinkBtn) thinkBtn.classList.toggle('active', Boolean(state.sessionShowThinking));
+    const stepSearchEl = container.querySelector('#sess-step-search');
+    if (stepSearchEl && document.activeElement !== stepSearchEl && stepSearchEl.value !== state.sessionStepSearch) {
+      stepSearchEl.value = state.sessionStepSearch;
+    }
+
+    if (!snap) {
+      slot.innerHTML = '';
+      const cnt = container.querySelector('#sess-step-count');
+      if (cnt) cnt.textContent = '0 steps';
+      return;
+    }
+
+    const filtered = state.sessionAllSteps.filter(matchesStepFilter);
+    const ordered = state.sessionNewestFirst ? [...filtered].reverse() : filtered;
+    const limit = Math.max(80, state.sessionRenderLimit || 80);
+    const visible = ordered.length > limit ? ordered.slice(0, limit) : ordered;
+    const hiddenWindow = Math.max(0, ordered.length - visible.length);
+
+    const cnt = container.querySelector('#sess-step-count');
+    if (cnt) {
+      cnt.textContent = `${filtered.length}/${snap.totalVisibleSteps || state.sessionAllSteps.length} steps`;
+    }
+
+    const earlierBtnHtml = state.sessionOffset > 0
+      ? `<button type="button" class="btn-ghost load-earlier-btn" id="sess-load-earlier">${loadingEarlierSteps ? 'Loading…' : `Load earlier transcript (${state.sessionOffset} older)`}</button>`
+      : '';
+    const moreWinHtml = hiddenWindow > 0
+      ? `<button type="button" class="btn-ghost load-earlier-btn" id="sess-show-more-window">Show ${Math.min(80, hiddenWindow)} more steps (${hiddenWindow} remaining)</button>`
+      : '';
+
+    const cardsHtml = visible.map((st) => renderStepCard(st, snap.sessionId)).join('');
+    slot.innerHTML =
+      (state.sessionNewestFirst ? '' : earlierBtnHtml) +
+      (cardsHtml
+        ? `<div class="steps-list">${cardsHtml}</div>`
+        : `<div class="card" style="text-align:center;color:var(--ss-text-muted);padding:24px">No steps match current filter.</div>`) +
+      moreWinHtml +
+      (state.sessionNewestFirst ? earlierBtnHtml : '');
+  }
+
+  function renderSessionsTab(container, onAction) {
+    container.__ssSessAction = onAction;
+
+    if (state.sessionsApiUnavailable) {
+      delete container.dataset.sessShell;
+      container.innerHTML =
+        `<div class="card" style="text-align:center;padding:30px 20px;max-width:560px;margin:18px auto">` +
+        `<h3 style="margin:0 0 8px">Restart required to enable Step Tracking</h3>` +
+        `<p class="muted" style="margin:0 0 14px;font-size:12.5px">The running Swarm Studio backend does not expose <code>/api/sessions</code> yet. Toggle Swarm Studio off/on in the Plugins Manager (or reload Antigravity) to load the updated backend.</p>` +
+        `<button type="button" class="btn-ghost" id="sess-retry-api">Retry</button>` +
+        `</div>`;
+      container.querySelector('#sess-retry-api')?.addEventListener('click', () => {
+        container.__ssSessAction?.({ type: 'retrySessions' });
+      });
+      return;
+    }
+
+    if (!container.querySelector('[data-sessions-shell]') || !container.dataset.sessShell) {
+      container.innerHTML =
+        `<div class="sessions-layout" data-sessions-shell="1">` +
+        `<aside class="card sessions-sidebar">` +
+        `<div class="card-head" style="margin-bottom:8px">` +
+        `<span class="card-title">Conversations</span>` +
+        `<span id="sess-list-badge" class="badge">0</span>` +
+        `</div>` +
+        `<div class="search-box" style="width:100%;margin-bottom:7px">` +
+        `<svg class="icon-xs" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.2"/><path d="M10.4 10.4L13.5 13.5"/></svg>` +
+        `<input id="sess-list-search" type="search" placeholder="Search conversations…" value="${esc(state.sessionSearch)}">` +
+        `</div>` +
+        `<div class="sess-sidebar-controls">` +
+        `<div class="segmented" role="group" aria-label="Conversation status">` +
+        `<button type="button" class="seg-btn ${state.sessionStatusFilter === 'all' ? 'active' : ''}" data-sfilter="all">All</button>` +
+        `<button type="button" class="seg-btn ${state.sessionStatusFilter === 'working' ? 'active' : ''}" data-sfilter="working">Running</button>` +
+        `</div>` +
+        `<label class="sess-mini-tick" for="sess-include-swarms" title="Also show Swarm coordinator/worker conversations">` +
+        `<input id="sess-include-swarms" type="checkbox" ${state.sessionsIncludeSwarms ? 'checked' : ''}>` +
+        `<span>Swarms</span>` +
+        `</label>` +
+        `</div>` +
+        `<div id="sess-list-slot" class="sessions-list"></div>` +
+        `</aside>` +
+        `<div class="sessions-detail">` +
+        `<div id="sess-header-slot"></div>` +
+        `<div class="card steps-toolbar-card">` +
+        `<div class="toolbar-row" style="margin-bottom:0">` +
+        `<div class="filter-group" style="flex:1;min-width:180px">` +
+        `<div class="search-box" style="flex:1;max-width:300px">` +
+        `<svg class="icon-xs" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.2"/><path d="M10.4 10.4L13.5 13.5"/></svg>` +
+        `<input id="sess-step-search" type="search" placeholder="Filter steps, tools, #idx…" value="${esc(state.sessionStepSearch)}">` +
+        `</div>` +
+        `<div class="segmented" role="group" aria-label="Step type">` +
+        `<button type="button" class="seg-btn" data-stype="all">All</button>` +
+        `<button type="button" class="seg-btn" data-stype="user">User</button>` +
+        `<button type="button" class="seg-btn" data-stype="model">Model</button>` +
+        `<button type="button" class="seg-btn" data-stype="tool">Tools</button>` +
+        `<button type="button" class="seg-btn" data-stype="error">Errors</button>` +
+        `</div>` +
+        `</div>` +
+        `<div class="filter-group">` +
+        `<button type="button" class="btn-ghost sm" id="sess-thinking-btn">Thinking</button>` +
+        `<button type="button" class="btn-ghost sm" id="sess-order-btn">Newest ↓</button>` +
+        `<span id="sess-step-count" class="muted mono" style="font-size:11px">0 steps</span>` +
+        `</div>` +
+        `</div>` +
+        `</div>` +
+        `<div id="sess-steps-slot"></div>` +
+        `</div>` +
+        `</div>`;
+
+      container.dataset.sessShell = '1';
+
+      container.querySelector('#sess-list-search')?.addEventListener('input', (e) => {
+        const val = e.target.value;
+        if (listSearchTimer) clearTimeout(listSearchTimer);
+        listSearchTimer = setTimeout(() => {
+          listSearchTimer = null;
+          state.sessionSearch = val;
+          renderSessionListSlot(container);
+        }, 140);
+      });
+
+      container.querySelectorAll('[data-sfilter]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          state.sessionStatusFilter = btn.dataset.sfilter;
+          renderSessionListSlot(container);
+        });
+      });
+
+      container.querySelector('#sess-include-swarms')?.addEventListener('change', (e) => {
+        container.__ssSessAction?.({ type: 'toggleSessionsIncludeSwarms', value: e.target.checked });
+      });
+
+      container.querySelector('#sess-list-slot')?.addEventListener('click', (e) => {
+        const openBtn = e.target.closest('[data-open-conv]');
+        if (openBtn) {
+          e.stopPropagation();
+          window.sidecar?.ui?.toggleConversation?.(openBtn.dataset.openConv);
+          return;
+        }
+        const row = e.target.closest('[data-pick-session]');
+        if (row) {
+          container.__ssSessAction?.({ type: 'selectSession', id: row.dataset.pickSession });
+        }
+      });
+
+      container.querySelector('#sess-header-slot')?.addEventListener('click', (e) => {
+        const backBtn = e.target.closest('#sess-back-parent');
+        if (backBtn) {
+          container.__ssSessAction?.({ type: 'popSessionParent' });
+          return;
+        }
+        const openBtn = e.target.closest('[data-open-conv]');
+        if (openBtn) {
+          window.sidecar?.ui?.toggleConversation?.(openBtn.dataset.openConv);
+          return;
+        }
+        const toolChip = e.target.closest('[data-tool-chip]');
+        if (toolChip) {
+          const name = toolChip.dataset.toolChip;
+          state.sessionStepSearch = state.sessionStepSearch === name ? '' : name;
+          state.sessionRenderLimit = 80;
+          const inp = container.querySelector('#sess-step-search');
+          if (inp) inp.value = state.sessionStepSearch;
+          renderSessionHeaderSlot(container);
+          renderSessionStepsSlot(container);
+          return;
+        }
+        const subChip = e.target.closest('[data-drill-sub]');
+        if (subChip) {
+          container.__ssSessAction?.({
+            type: 'drillSubagent',
+            id: subChip.dataset.drillSub,
+            parentId: state.sessionSnap?.sessionId || '',
+            parentTitle: state.sessionSnap?.title || 'Parent',
+          });
+        }
+      });
+
+      container.querySelector('#sess-step-search')?.addEventListener('input', (e) => {
+        const val = e.target.value;
+        if (stepSearchTimer) clearTimeout(stepSearchTimer);
+        stepSearchTimer = setTimeout(() => {
+          stepSearchTimer = null;
+          state.sessionStepSearch = val;
+          state.sessionRenderLimit = 80;
+          renderSessionHeaderSlot(container);
+          renderSessionStepsSlot(container);
+        }, 140);
+      });
+
+      container.querySelectorAll('[data-stype]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          state.sessionStepType = btn.dataset.stype;
+          state.sessionRenderLimit = 80;
+          renderSessionStepsSlot(container);
+        });
+      });
+
+      container.querySelector('#sess-order-btn')?.addEventListener('click', () => {
+        state.sessionNewestFirst = !state.sessionNewestFirst;
+        renderSessionStepsSlot(container);
+      });
+
+      container.querySelector('#sess-thinking-btn')?.addEventListener('click', () => {
+        state.sessionShowThinking = !state.sessionShowThinking;
+        renderSessionStepsSlot(container);
+      });
+
+      container.querySelector('#sess-steps-slot')?.addEventListener('click', (e) => {
+        const toggleBtn = e.target.closest('[data-toggle-step]');
+        if (toggleBtn) {
+          const key = toggleBtn.dataset.toggleStep;
+          const nowExp = !state.expandedSteps.has(key);
+          if (nowExp) state.expandedSteps.add(key);
+          else state.expandedSteps.delete(key);
+          const body = toggleBtn.closest('.step-card')?.querySelector('.step-body');
+          if (body) body.classList.toggle('collapsed', !nowExp);
+          toggleBtn.textContent = nowExp ? 'Show less' : 'Show more';
+          return;
+        }
+        const subBtn = e.target.closest('[data-drill-sub]');
+        if (subBtn) {
+          container.__ssSessAction?.({
+            type: 'drillSubagent',
+            id: subBtn.dataset.drillSub,
+            parentId: state.sessionSnap?.sessionId || '',
+            parentTitle: state.sessionSnap?.title || 'Parent',
+          });
+          return;
+        }
+        const moreBtn = e.target.closest('#sess-show-more-window');
+        if (moreBtn) {
+          state.sessionRenderLimit = (state.sessionRenderLimit || 80) + 80;
+          renderSessionStepsSlot(container);
+          return;
+        }
+        const earlierBtn = e.target.closest('#sess-load-earlier');
+        if (earlierBtn) {
+          earlierBtn.textContent = 'Loading…';
+          container.__ssSessAction?.({ type: 'loadEarlierSteps' });
+        }
+      });
+    }
+
+    renderSessionListSlot(container);
+    renderSessionHeaderSlot(container);
+    renderSessionStepsSlot(container);
+  }
+
+  Object.assign(SS, { renderSessionsTab, loadEarlierSessionSteps });
+})();

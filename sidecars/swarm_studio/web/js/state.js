@@ -72,6 +72,7 @@
   const LS_THEME = 'swarm-studio.theme';
   const LS_SCHEME = 'swarm-studio.scheme';
   const LS_SWARM = 'swarm-studio.lastSwarm';
+  const LS_INCLUDE_CHATS = 'swarm-studio.includeChats';
 
   const VALID_THEMES = new Set(THEMES.map((t) => t.id));
   const VALID_SCHEMES = new Set(['dark', 'light', 'auto']);
@@ -88,7 +89,7 @@
   const state = {
     theme: VALID_THEMES.has(savedTheme) ? savedTheme : 'obsidian',
     scheme: VALID_SCHEMES.has(savedScheme) ? savedScheme : 'dark',
-    tab: ['overview', 'hierarchy', 'board', 'graph', 'timeline'].includes(urlParams.get('tab'))
+    tab: ['overview', 'hierarchy', 'board', 'graph', 'timeline', 'sessions'].includes(urlParams.get('tab'))
       ? urlParams.get('tab')
       : 'overview',
     swarmId: urlParams.get('swarmId') || '',
@@ -134,6 +135,28 @@
     replaySpeed: 1,
 
     composerTarget: '',
+
+    // Normal conversation & step tracking state
+    includeConversations: safeGet(LS_INCLUDE_CHATS) !== '0',
+    sessionsIncludeSwarms: false,
+    sessions: [],
+    sessionsRunningCount: 0,
+    sessionsApiUnavailable: false,
+    selectedSessionId: urlParams.get('sessionId') || '',
+    sessionParentStack: [],
+    sessionSnap: null,
+    sessionExtraSteps: [],
+    sessionAllSteps: [],
+    sessionOffset: 0,
+    sessionEtag: '',
+    sessionSearch: '',
+    sessionStatusFilter: 'all',
+    sessionStepType: 'all',
+    sessionStepSearch: '',
+    sessionNewestFirst: true,
+    sessionShowThinking: true,
+    sessionRenderLimit: 80,
+    expandedSteps: new Set(),
   };
 
   const listeners = new Set();
@@ -183,6 +206,46 @@
   }
   function setLastSwarmId(id) {
     if (id) safeSet(LS_SWARM, id);
+  }
+  function setIncludeConversations(val) {
+    state.includeConversations = Boolean(val);
+    safeSet(LS_INCLUDE_CHATS, state.includeConversations ? '1' : '0');
+  }
+
+  function rebuildAllSessionSteps() {
+    const snapSteps = state.sessionSnap?.steps || [];
+    if (!state.sessionExtraSteps.length) {
+      state.sessionAllSteps = snapSteps;
+      state.sessionOffset = state.sessionSnap?.offset || 0;
+      return;
+    }
+    const seen = new Set();
+    const merged = [];
+    for (const s of [...state.sessionExtraSteps, ...snapSteps]) {
+      const k = `${s.index}:${s.type}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      merged.push(s);
+    }
+    merged.sort((a, b) => a.index - b.index);
+    state.sessionAllSteps = merged;
+  }
+
+  function fmtTokens(n) {
+    const v = Number(n || 0);
+    if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
+    if (v >= 1_000) return `${(v / 1_000).toFixed(1)}K`;
+    return String(v);
+  }
+
+  function fmtDuration(ms) {
+    const v = Number(ms || 0);
+    if (v <= 0) return '';
+    if (v < 1000) return `${Math.round(v)}ms`;
+    const s = v / 1000;
+    if (s < 60) return `${s.toFixed(1)}s`;
+    const m = Math.floor(s / 60);
+    return `${m}m ${Math.round(s % 60)}s`;
   }
 
   async function apiGet(path) {
@@ -284,9 +347,11 @@
     applyTheme,
     getLastSwarmId,
     setLastSwarmId,
+    setIncludeConversations,
     apiGet,
     getCurrentConvId,
     rebuildAllMessages,
+    rebuildAllSessionSteps,
     getEffectiveShowKilled,
     getEffectiveGraphHideInactive,
     getEffectiveTimelineHideInactive,
@@ -297,5 +362,7 @@
     fmtFull,
     fmtRel,
     fmtNum,
+    fmtTokens,
+    fmtDuration,
   });
 })();

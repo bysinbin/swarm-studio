@@ -16,7 +16,9 @@
     isGraphInteracting,
     isTimelineScrubbing,
     loadEarlier,
+    loadEarlierSessionSteps,
     rebuildAllMessages,
+    rebuildAllSessionSteps,
     renderBoardTab,
     renderCompactBoard,
     renderCompactHierarchy,
@@ -26,7 +28,9 @@
     renderMiniGraph,
     renderOrbConstellation,
     renderOrgDiagram,
+    renderSessionsTab,
     renderTimelineTab,
+    setIncludeConversations,
     setLastSwarmId,
     state,
     stopReplayTimer,
@@ -124,13 +128,32 @@
   function renderSwarmMenu(filter = '') {
     const list = $('swarm-menu-list');
     const countEl = $('swarm-menu-count');
+    const chatsBadge = $('switcher-chats-badge');
+    const tick = $('switcher-include-chats');
+    if (tick && tick.checked !== Boolean(state.includeConversations)) {
+      tick.checked = Boolean(state.includeConversations);
+    }
+    if (chatsBadge) {
+      const c = state.sessionsRunningCount > 0 ? state.sessionsRunningCount : state.sessions.length;
+      chatsBadge.textContent = state.sessionsRunningCount > 0 ? `${state.sessionsRunningCount} live` : String(c);
+      chatsBadge.classList.toggle('hidden', c === 0);
+    }
     if (!list) return;
     const q = filter.trim().toLowerCase();
-    const filtered = state.swarms.filter((s) => !q || `${s.title} ${s.goalTitle} ${s.id}`.toLowerCase().includes(q));
-    if (countEl) countEl.textContent = `${filtered.length}`;
-    list.innerHTML = filtered.length
-      ? filtered.map((s) => (
-        `<button type="button" class="swarm-item ${s.id === state.swarmId ? 'selected' : ''}" data-pick-swarm="${esc(s.id)}">` +
+    const filteredSwarms = state.swarms.filter((s) => !q || `${s.title} ${s.goalTitle} ${s.id}`.toLowerCase().includes(q));
+    const filteredSessions = state.includeConversations
+      ? state.sessions.filter((s) => !q || `${s.title} ${s.summary} ${s.id}`.toLowerCase().includes(q)).slice(0, 20)
+      : [];
+
+    if (countEl) {
+      countEl.textContent = state.includeConversations
+        ? `${filteredSwarms.length} / ${filteredSessions.length}`
+        : `${filteredSwarms.length}`;
+    }
+
+    const swarmsHtml = filteredSwarms.length
+      ? filteredSwarms.map((s) => (
+        `<button type="button" class="swarm-item ${state.tab !== 'sessions' && s.id === state.swarmId ? 'selected' : ''}" data-pick-swarm="${esc(s.id)}">` +
         `<div class="swarm-item-top">` +
         `<span class="swarm-item-name">${esc(s.title)}</span>` +
         `<span class="status-pill ${s.archived ? 'archived' : 'live'}" style="height:18px;font-size:9.5px;padding:0 6px">` +
@@ -145,12 +168,46 @@
         `</div>` +
         `</button>`
       )).join('')
-      : `<p class="muted" style="text-align:center;padding:12px">No matching swarms.</p>`;
+      : `<p class="muted" style="text-align:center;padding:8px;font-size:11px">No matching swarms.</p>`;
+
+    let html = `<div class="switcher-section-label">Swarms</div>${swarmsHtml}`;
+    if (state.includeConversations) {
+      const sessHtml = filteredSessions.length
+        ? filteredSessions.map((s) => (
+          `<button type="button" class="swarm-item ${state.tab === 'sessions' && s.id === state.selectedSessionId ? 'selected' : ''}" data-pick-session="${esc(s.id)}">` +
+          `<div class="swarm-item-top">` +
+          `<span class="swarm-item-name"><span class="state-dot ${s.status === 'working' ? 'working' : s.status === 'error' ? 'error' : 'waiting'}" style="display:inline-block;margin-right:5px;vertical-align:middle"></span>${esc(s.title)}</span>` +
+          `<span class="status-pill ${s.status === 'working' ? 'live' : s.status === 'error' ? 'err' : 'archived'}" style="height:18px;font-size:9.5px;padding:0 6px">` +
+          `<span class="status-dot"></span>${s.status === 'working' ? 'Running' : s.status === 'error' ? 'Error' : 'Idle'}` +
+          `</span>` +
+          `</div>` +
+          `<div class="swarm-item-meta">` +
+          `<span class="mono">${fmtNum(s.steps)} steps</span>` +
+          (s.modelLabel ? `<span class="mono">${esc(s.modelLabel)}</span>` : '') +
+          `<span>${esc(fmtRel(s.updatedAt))}</span>` +
+          (s.isCurrent ? `<span class="badge role" style="padding:0 5px">current</span>` : '') +
+          `</div>` +
+          `</button>`
+        )).join('')
+        : state.sessionsApiUnavailable
+        ? `<p class="muted" style="text-align:center;padding:8px;font-size:11px">Restart plugin to enable conversations API.</p>`
+        : `<p class="muted" style="text-align:center;padding:8px;font-size:11px">No matching conversations.</p>`;
+      html += `<div class="switcher-section-label" style="margin-top:6px">Normal Conversations</div>${sessHtml}`;
+    }
+    list.innerHTML = html;
 
     list.querySelectorAll('[data-pick-swarm]').forEach((btn) => {
       btn.addEventListener('click', () => {
         closeAllPopovers();
+        if (state.tab === 'sessions') switchTab('overview');
         selectSwarm(btn.dataset.pickSwarm);
+      });
+    });
+    list.querySelectorAll('[data-pick-session]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        closeAllPopovers();
+        selectSession(btn.dataset.pickSession);
+        switchTab('sessions');
       });
     });
   }
@@ -653,13 +710,22 @@
   }
 
   function switchTab(tab) {
-    if (!['overview', 'hierarchy', 'board', 'graph', 'timeline'].includes(tab)) return;
+    if (!['overview', 'hierarchy', 'board', 'graph', 'timeline', 'sessions'].includes(tab)) return;
     state.tab = tab;
     document.querySelectorAll('.tab-btn').forEach((btn) => {
       const active = btn.dataset.tab === tab;
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-selected', String(active));
     });
+    if (tab === 'sessions') {
+      if (!state.sessions.length && !state.sessionsApiUnavailable) {
+        fetchSessionsList().then(() => {
+          if (state.selectedSessionId && !state.sessionSnap) fetchSession(true);
+        });
+      } else if (state.selectedSessionId && (!state.sessionSnap || state.sessionSnap.sessionId !== state.selectedSessionId)) {
+        fetchSession(true);
+      }
+    }
     renderAll({ force: true });
   }
 
@@ -701,6 +767,26 @@
           document.querySelector(`[data-seq="${seq}"]`)?.classList.remove('highlight');
         }
       }, 2800);
+    } else if (evt.type === 'selectSession') {
+      selectSession(evt.id);
+    } else if (evt.type === 'drillSubagent') {
+      selectSession(evt.id, { pushParent: { id: evt.parentId, title: evt.parentTitle } });
+    } else if (evt.type === 'popSessionParent') {
+      popSessionParent();
+    } else if (evt.type === 'toggleSessionsIncludeSwarms') {
+      state.sessionsIncludeSwarms = Boolean(evt.value);
+      fetchSessionsList();
+    } else if (evt.type === 'retrySessions') {
+      state.sessionsApiUnavailable = false;
+      fetchSessionsList().then(() => {
+        if (state.selectedSessionId) fetchSession(true);
+        renderAll({ force: true });
+      });
+    } else if (evt.type === 'loadEarlierSteps') {
+      loadEarlierSessionSteps().then(() => {
+        state.sessionRenderLimit = (state.sessionRenderLimit || 80) + 120;
+        renderAll({ force: true });
+      });
     }
   }
 
@@ -715,6 +801,7 @@
         ['board', 'Board'],
         ['graph', 'Graph'],
         ['timeline', 'Timeline'],
+        ['sessions', 'Steps'],
       ];
       host.innerHTML = `<div class="pill-dock" role="tablist" aria-label="Primary views">${tabs.map(([id, label]) => (
         `<button type="button" role="tab" class="tab-btn" data-center-tab="${id}" aria-selected="false">${label}</button>`
@@ -734,6 +821,8 @@
 
   function renderChrome() {
     const s = state.snap;
+    const sess = state.sessionSnap;
+    const inSessions = state.tab === 'sessions';
     const titleEl = $('swarm-title');
     const countBadge = $('swarm-count-badge');
     const livePill = $('live-pill');
@@ -745,28 +834,55 @@
     }
     renderPrismCenterTabs();
 
-    if (titleEl) titleEl.textContent = s ? s.title : (state.loading ? 'Scanning…' : 'No swarm');
-    if (countBadge) {
-      countBadge.textContent = String(state.swarms.length);
-      countBadge.classList.toggle('hidden', state.swarms.length < 2);
-    }
-    if (livePill && liveLabel) {
-      const isArchived = Boolean(s?.archived);
-      livePill.className = `status-pill ${isArchived ? 'archived' : 'live'}`;
-      liveLabel.textContent = isArchived ? 'Archived' : 'Live';
+    if (inSessions) {
+      if (titleEl) titleEl.textContent = sess ? sess.title : (state.sessions.length ? 'Select conversation' : 'Steps');
+      if (countBadge) {
+        const cnt = state.sessions.length;
+        countBadge.textContent = String(cnt);
+        countBadge.classList.toggle('hidden', cnt < 2);
+      }
+      if (livePill && liveLabel) {
+        const st = sess?.status || 'waiting';
+        livePill.className = `status-pill ${st === 'working' ? 'live' : st === 'error' ? 'err' : 'archived'}`;
+        liveLabel.textContent = st === 'working' ? 'Running' : st === 'error' ? 'Error' : 'Idle';
+      }
+    } else {
+      if (titleEl) titleEl.textContent = s ? s.title : (state.loading ? 'Scanning…' : 'No swarm');
+      if (countBadge) {
+        countBadge.textContent = String(state.swarms.length);
+        countBadge.classList.toggle('hidden', state.swarms.length < 2);
+      }
+      if (livePill && liveLabel) {
+        const isArchived = Boolean(s?.archived);
+        livePill.className = `status-pill ${isArchived ? 'archived' : 'live'}`;
+        liveLabel.textContent = isArchived ? 'Archived' : 'Live';
+      }
     }
 
     const wc = getWorkerCounts();
-    $('kpi-active').textContent = String(wc.active);
-    $('kpi-waiting').textContent = String(wc.waiting);
-    $('kpi-steps').textContent = fmtNum(wc.steps);
-    $('kpi-head').textContent = `#${s?.head ?? 0}`;
+    if (inSessions && sess) {
+      $('kpi-active').textContent = String(state.sessionsRunningCount);
+      $('kpi-waiting').textContent = String(Math.max(0, state.sessions.length - state.sessionsRunningCount));
+      $('kpi-steps').textContent = fmtNum(sess.stats?.totalSteps || 0);
+      $('kpi-head').textContent = `${sess.stats?.toolCalls || 0}t`;
+    } else {
+      $('kpi-active').textContent = String(wc.active);
+      $('kpi-waiting').textContent = String(wc.waiting);
+      $('kpi-steps').textContent = fmtNum(wc.steps);
+      $('kpi-head').textContent = `#${s?.head ?? 0}`;
+    }
     $('tab-count-hierarchy').textContent = String(wc.total);
     $('tab-count-board').textContent = String(s?.totalMessages ?? 0);
+    const sessTabCount = $('tab-count-sessions');
+    if (sessTabCount) {
+      sessTabCount.textContent = state.sessionsRunningCount > 0
+        ? `${state.sessionsRunningCount}`
+        : String(state.sessions.length);
+    }
 
     const strip = $('pulse-status-strip');
     if (strip) {
-      const show = state.theme === 'pulse' && s && (s.members || []).length > 0;
+      const show = state.theme === 'pulse' && !inSessions && s && (s.members || []).length > 0;
       strip.classList.toggle('hidden', !show);
       if (show) {
         strip.innerHTML = s.members.slice(0, 12).map((m) => (
@@ -782,17 +898,27 @@
     }
 
     const sel = $('composer-target');
-    if (sel && s) {
-      const members = s.members || [];
-      const defaultTarget = s.members.find((m) => m.role === 'coordinator')?.name || members[0]?.name || '';
-      if (!state.composerTarget || !members.some((m) => m.name === state.composerTarget)) {
-        state.composerTarget = defaultTarget;
+    if (sel) {
+      if (inSessions && sess) {
+        const opts = [{ id: sess.sessionId, label: sess.title.slice(0, 26) }]
+          .concat((sess.subagents || []).map((sub) => ({ id: sub.id, label: `sub:${sub.role || sub.id.slice(0, 8)}` })));
+        const desired = opts.map((o) => `<option value="${esc(o.id)}">${esc(o.label)}</option>`).join('');
+        if (sel.innerHTML !== desired) sel.innerHTML = desired;
+        sel.value = opts.some((o) => o.id === state.composerTarget) ? state.composerTarget : sess.sessionId;
+        const input = $('composer-input');
+        if (input) input.placeholder = `Message conversation…`;
+      } else if (s) {
+        const members = s.members || [];
+        const defaultTarget = s.members.find((m) => m.role === 'coordinator')?.name || members[0]?.name || '';
+        if (!state.composerTarget || !members.some((m) => m.name === state.composerTarget)) {
+          state.composerTarget = defaultTarget;
+        }
+        const desired = members.map((m) => `<option value="${esc(m.name)}">@${esc(m.name)}${m.status === 'killed' ? ' (killed)' : ''}</option>`).join('');
+        if (sel.innerHTML !== desired) sel.innerHTML = desired;
+        sel.value = state.composerTarget;
+        const input = $('composer-input');
+        if (input) input.placeholder = state.composerTarget ? `Message @${state.composerTarget}…` : 'Select an agent…';
       }
-      const desired = members.map((m) => `<option value="${esc(m.name)}">@${esc(m.name)}${m.status === 'killed' ? ' (killed)' : ''}</option>`).join('');
-      if (sel.innerHTML !== desired) sel.innerHTML = desired;
-      sel.value = state.composerTarget;
-      const input = $('composer-input');
-      if (input) input.placeholder = state.composerTarget ? `Message @${state.composerTarget}…` : 'Select an agent…';
     }
   }
 
@@ -807,7 +933,24 @@
       board: $('panel-board'),
       graph: $('panel-graph'),
       timeline: $('panel-timeline'),
+      sessions: $('panel-sessions'),
     };
+
+    if (state.tab === 'sessions') {
+      loadingEl.classList.add('hidden');
+      emptyEl.classList.add('hidden');
+      for (const [key, el] of Object.entries(panels)) {
+        const active = key === 'sessions';
+        el.classList.toggle('hidden', !active);
+        el.classList.toggle('active', active);
+      }
+      const sess = state.sessionSnap;
+      const sig = `${sess?.sessionId || ''}:${sess?.etag || ''}:${state.sessionAllSteps.length}:${state.sessions.length}:${state.sessionsRunningCount}:${state.sessionsApiUnavailable ? 1 : 0}:${state.theme}`;
+      if (!force && lastTabSig.tab === 'sessions' && lastTabSig.sig === sig) return;
+      renderSessionsTab(panels.sessions, handleAction);
+      lastTabSig = { tab: 'sessions', sig };
+      return;
+    }
 
     if (state.loading && !state.snap) {
       loadingEl.classList.remove('hidden');
@@ -923,11 +1066,110 @@
     }
   }
 
+  async function fetchSessionsList() {
+    try {
+      const conv = getCurrentConvId();
+      const qs = new URLSearchParams({
+        includeSwarms: state.sessionsIncludeSwarms ? '1' : '0',
+        limit: '80',
+      });
+      if (conv) qs.set('conversationId', conv);
+      const data = await apiGet(`/api/sessions?${qs.toString()}`);
+      state.sessionsApiUnavailable = false;
+      state.sessions = data.sessions || [];
+      state.sessionsRunningCount = data.counts?.running || 0;
+      if (!state.selectedSessionId && state.sessions.length) {
+        const cur = conv && state.sessions.find((s) => s.id === conv);
+        state.selectedSessionId = cur ? cur.id : state.sessions[0].id;
+      }
+      renderSwarmMenu($('swarm-search')?.value || '');
+      renderChrome();
+    } catch (err) {
+      if (String(err?.message || '').includes('HTTP 404')) {
+        state.sessionsApiUnavailable = true;
+      } else {
+        console.warn('fetchSessionsList error:', err);
+      }
+    }
+  }
+
+  async function fetchSession(force = false) {
+    if (!state.selectedSessionId) return;
+    try {
+      const conv = getCurrentConvId();
+      const qs = new URLSearchParams({ sessionId: state.selectedSessionId, tail: '120' });
+      if (conv) qs.set('conversationId', conv);
+      if (!force && state.sessionEtag) qs.set('etag', state.sessionEtag);
+      const data = await apiGet(`/api/session?${qs.toString()}`);
+      if (data.unchanged) return;
+      if (data.empty) {
+        state.sessionSnap = null;
+        renderAll({ force: false });
+        return;
+      }
+      state.sessionEtag = data.etag || '';
+      state.sessionSnap = data;
+      rebuildAllSessionSteps();
+      renderAll({ force: false });
+    } catch (err) {
+      if (String(err?.message || '').includes('HTTP 404')) {
+        state.sessionsApiUnavailable = true;
+        renderAll({ force: true });
+      }
+    }
+  }
+
+  async function selectSession(id, { pushParent = null } = {}) {
+    if (!id) return;
+    if (pushParent && pushParent.id && pushParent.id !== id) {
+      state.sessionParentStack.push(pushParent);
+    } else if (!pushParent) {
+      state.sessionParentStack = [];
+    }
+    state.selectedSessionId = id;
+    state.sessionEtag = '';
+    state.sessionSnap = null;
+    state.sessionExtraSteps = [];
+    state.sessionAllSteps = [];
+    state.sessionOffset = 0;
+    state.sessionRenderLimit = 80;
+    state.sessionStepSearch = '';
+    state.expandedSteps.clear();
+    lastTabSig = { tab: '', sig: '' };
+    renderAll({ force: true });
+    await fetchSession(true);
+  }
+
+  async function popSessionParent() {
+    const prev = state.sessionParentStack.pop();
+    if (!prev?.id) return;
+    state.selectedSessionId = prev.id;
+    state.sessionEtag = '';
+    state.sessionSnap = null;
+    state.sessionExtraSteps = [];
+    state.sessionAllSteps = [];
+    state.sessionOffset = 0;
+    state.sessionRenderLimit = 80;
+    lastTabSig = { tab: '', sig: '' };
+    renderAll({ force: true });
+    await fetchSession(true);
+  }
+
+  let pollTick = 0;
   function startPolling() {
     if (pollTimer) clearInterval(pollTimer);
     pollTimer = setInterval(async () => {
       if (document.hidden && Date.now() - state.lastPollAt < 14000) return;
-      await fetchSwarm(false);
+      pollTick++;
+      if (state.tab === 'sessions') {
+        await fetchSession(false);
+        if (pollTick % 2 === 0) await fetchSessionsList();
+      } else {
+        await fetchSwarm(false);
+        if (state.includeConversations && pollTick % 5 === 0) {
+          await fetchSessionsList();
+        }
+      }
     }, 2200);
   }
 
@@ -945,7 +1187,25 @@
   }
 
   async function openRawModal() {
+    if (state.tab === 'sessions' && state.selectedSessionId) {
+      $('raw-modal').classList.remove('hidden');
+      $('raw-modal-title').textContent = 'Raw Transcript (transcript.jsonl)';
+      $('raw-tabs')?.classList.add('hidden');
+      $('raw-code').textContent = 'Loading…';
+      try {
+        const data = await apiGet(`/api/session/raw?sessionId=${encodeURIComponent(state.selectedSessionId)}`);
+        $('raw-code').textContent = data.transcriptTail || '(empty)';
+        $('raw-meta').textContent = data.truncated
+          ? `Showing tail of transcript.jsonl (${fmtNum(data.totalBytes)} bytes total)`
+          : `transcript.jsonl · ${fmtNum(data.totalBytes)} bytes`;
+      } catch (err) {
+        $('raw-code').textContent = `Error: ${err.message}`;
+      }
+      return;
+    }
     if (!state.swarmId) return;
+    $('raw-modal-title').textContent = 'Raw Swarm Files';
+    $('raw-tabs')?.classList.remove('hidden');
     $('raw-modal').classList.remove('hidden');
     $('raw-code').textContent = 'Loading…';
     try {
@@ -960,15 +1220,33 @@
     const input = $('composer-input');
     const btn = $('composer-send');
     const text = (input?.value || '').trim();
-    if (!text || !state.snap) return;
+    if (!text) return;
+
+    if (!window.sidecar?.agent?.sendMessage) {
+      showToast('Direct messaging requires Antigravity side pane.', 'error');
+      return;
+    }
+
+    if (state.tab === 'sessions' && state.sessionSnap) {
+      const targetId = $('composer-target')?.value || state.sessionSnap.sessionId;
+      btn.disabled = true;
+      try {
+        await window.sidecar.agent.sendMessage(text, targetId);
+        input.value = '';
+        showToast('Sent to conversation', 'ok');
+      } catch (err) {
+        showToast(err?.message || 'Message failed', 'error');
+      } finally {
+        btn.disabled = false;
+      }
+      return;
+    }
+
+    if (!state.snap) return;
 
     const target = (state.snap.members || []).find((m) => m.name === state.composerTarget);
     if (!target?.conversation_id) {
       showToast('Selected agent has no conversation ID.', 'error');
-      return;
-    }
-    if (!window.sidecar?.agent?.sendMessage) {
-      showToast('Direct messaging requires Antigravity side pane.', 'error');
       return;
     }
 
@@ -988,9 +1266,18 @@
     $('swarm-switcher-btn')?.addEventListener('click', (e) => {
       e.stopPropagation();
       fetchSwarmsList();
+      if (state.includeConversations) fetchSessionsList();
       togglePopover('swarm-switcher-menu', 'swarm-switcher-btn');
     });
     $('swarm-search')?.addEventListener('input', (e) => renderSwarmMenu(e.target.value));
+    $('switcher-include-chats')?.addEventListener('change', (e) => {
+      setIncludeConversations(e.target.checked);
+      if (state.includeConversations && !state.sessions.length) {
+        fetchSessionsList();
+      } else {
+        renderSwarmMenu($('swarm-search')?.value || '');
+      }
+    });
 
     $('theme-btn')?.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -1019,7 +1306,11 @@
 
     $('refresh-btn')?.addEventListener('click', async () => {
       await fetchSwarmsList();
-      await fetchSwarm(true);
+      if (state.includeConversations || state.tab === 'sessions') {
+        await fetchSessionsList();
+        if (state.tab === 'sessions' && state.selectedSessionId) await fetchSession(true);
+      }
+      if (state.swarmId) await fetchSwarm(true);
       showToast('Refreshed', 'ok');
     });
     $('raw-btn')?.addEventListener('click', openRawModal);
@@ -1073,8 +1364,8 @@
         e.preventDefault();
         switchTab('board');
         setTimeout(() => $('board-search')?.focus(), 40);
-      } else if (['1', '2', '3', '4', '5'].includes(e.key)) {
-        const map = ['overview', 'hierarchy', 'board', 'graph', 'timeline'];
+      } else if (['1', '2', '3', '4', '5', '6'].includes(e.key)) {
+        const map = ['overview', 'hierarchy', 'board', 'graph', 'timeline', 'sessions'];
         switchTab(map[Number(e.key) - 1]);
       }
     });
@@ -1096,6 +1387,11 @@
       wireEvents();
       switchTab(state.tab);
       await fetchSwarmsList();
+      if (state.includeConversations || state.tab === 'sessions') {
+        fetchSessionsList().then(() => {
+          if (state.tab === 'sessions' && state.selectedSessionId) fetchSession(true);
+        });
+      }
       await fetchSwarm(true);
       startPolling();
     } catch (err) {

@@ -755,6 +755,28 @@ function failureOf(status, tr, now) {
 // ---------------------------------------------------------------------------
 
 let swarmScanCache = { at: 0, list: [] };
+let swarmRegistryCache = { at: 0, swarmIds: new Set(), workerConvIds: new Set() };
+
+export function getSwarmRegistrySets() {
+  const now = Date.now();
+  if (now - swarmRegistryCache.at < ROSTER_SCAN_TTL_MS && swarmRegistryCache.swarmIds.size) {
+    return swarmRegistryCache;
+  }
+  const swarmIds = new Set();
+  const workerConvIds = new Set();
+  for (const { appData, id } of listSwarmDirs()) {
+    swarmIds.add(id);
+    const roster = parseJsonSafe(readBrainFile(appData, join(swarmDir(appData, id), 'members.json')).text);
+    if (!roster?.members) continue;
+    for (const m of Object.values(roster.members)) {
+      if (m?.conversation_id && typeof m.conversation_id === 'string') {
+        workerConvIds.add(m.conversation_id);
+      }
+    }
+  }
+  swarmRegistryCache = { at: now, swarmIds, workerConvIds };
+  return swarmRegistryCache;
+}
 
 function listSwarmDirs() {
   const now = Date.now();
@@ -1451,6 +1473,21 @@ export function getRawFiles(swarmId) {
   }
   return { swarmId: id, members, plan, swarm, view, boardTail, boardTotalBytes, truncated };
 }
+
+export {
+  brainPath,
+  describeToolCall,
+  isUiOnlySystemMessage,
+  okBrainFile,
+  oneLine,
+  safeReaddir,
+  statOf,
+  summarizeTranscript,
+  thinkingHeading,
+  transcriptPath,
+  unquote,
+  withinBrain,
+};
 
 export function readFrameImage(swarmId, targetPath) {
   const loc = locateSwarm(swarmId);

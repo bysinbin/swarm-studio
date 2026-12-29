@@ -45,6 +45,11 @@
                 <svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.2"/><path d="M10.4 10.4L13.5 13.5"/></svg>
                 <input id="swarm-search" type="search" placeholder="Search swarms…" autocomplete="off">
               </div>
+              <label class="switcher-tick-row" for="switcher-include-chats" title="Show normal Antigravity conversations & live step tracking">
+                <input id="switcher-include-chats" type="checkbox" checked>
+                <span>Normal conversations &amp; steps</span>
+                <span id="switcher-chats-badge" class="pill-count hidden">0</span>
+              </label>
               <div id="swarm-menu-list" class="swarm-menu-list"></div>
             </div>
           </div>
@@ -149,6 +154,11 @@
           <svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4h6M5 8h9M3 12h7"/></svg>
           <span>Timeline</span>
         </button>
+        <button type="button" role="tab" class="tab-btn" data-tab="sessions" aria-selected="false" title="Normal Conversations & Step Tracker (6)">
+          <svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 3.5h11M2.5 8h7M2.5 12.5h9"/><circle cx="12.8" cy="8" r="1.6" class="fill"/></svg>
+          <span>Steps</span>
+          <span id="tab-count-sessions" class="tab-count">0</span>
+        </button>
       </div>
       <div id="pulse-status-strip" class="pulse-strip hidden" aria-label="Live agents"></div>
     </nav>
@@ -173,6 +183,7 @@
       <section id="panel-board" class="tab-panel hidden" role="tabpanel"></section>
       <section id="panel-graph" class="tab-panel hidden" role="tabpanel"></section>
       <section id="panel-timeline" class="tab-panel hidden" role="tabpanel"></section>
+      <section id="panel-sessions" class="tab-panel hidden" role="tabpanel"></section>
     </main>
 
     <!-- Pinned Direct Message Composer -->
@@ -224,6 +235,7 @@
   <script src="/js/board.js"></script>
   <script src="/js/graph.js"></script>
   <script src="/js/timeline.js"></script>
+  <script src="/js/sessions.js"></script>
   <script src="/js/app.js"></script>
 </body>
 </html>
