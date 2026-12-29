@@ -30,12 +30,28 @@ import {
 const LS_LIST_TTL_MS = 2500;
 const LS_GET_TTL_MS = 1500;
 const DISK_SCAN_TTL_MS = 4000;
+const DISK_ACTIVE_MAX_AGE_MS = 3 * 60 * 1000;
 const HEAD_READ_BYTES = 12 * 1024;
 const MAX_FULL_READ_BYTES = 12 * 1024 * 1024;
 const LARGE_TAIL_BYTES = 2 * 1024 * 1024;
 const RAW_TAIL_BYTES = 180 * 1024;
 const STEP_TEXT_CAP = 4000;
 const STEP_THINKING_CAP = 2500;
+
+function resolveSessionStatus({ lsRunState = '', tr = null, now = Date.now() } = {}) {
+  if (lsRunState === 'RUN_STATE_RUNNING' || lsRunState === 'RUN_STATE_CANCELLING') {
+    return 'working';
+  }
+  const hasError = Boolean(tr?.last && (tr.last.type === 'ERROR_MESSAGE' || tr.last.status === 'ERROR'));
+  if (lsRunState === 'RUN_STATE_IDLE') {
+    return hasError ? 'error' : 'waiting';
+  }
+  // Disk-only fallback (no authoritative runState from ConversationService)
+  if (tr && tr.key !== 'none' && !tr.idle && tr.mtime > 0 && now - tr.mtime <= DISK_ACTIVE_MAX_AGE_MS) {
+    return 'working';
+  }
+  return hasError ? 'error' : 'waiting';
+}
 
 const USER_REQ_RE = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i;
 const SUBAGENT_ID_RE = /"conversationId"\s*:\s*"([0-9a-f-]{8,})"/i;
@@ -156,7 +172,9 @@ function stripUserRequestWrapper(raw) {
 
 function readSessionHead(appData, convId, st) {
   const trPath = transcriptPath(appData, convId);
-  if (!okBrainFile(appData, trPath) || st.size <= 0) return { title: '', firstModel: '', createdAt: 0 };
+  if (!okBrainFile(appData, trPath) || st.size <= 0) {
+    return { title: '', firstModel: '', createdAt: 0, hasUserInput: false };
+  }
   const key = `${st.mtime}:${st.size}:${st.ino}`;
   const hit = sessionHeadCache.get(trPath);
   if (hit && hit.key === key) {
@@ -171,7 +189,7 @@ function readSessionHead(appData, convId, st) {
     const bytesRead = readSync(fd, buf, 0, len, 0);
     raw = buf.subarray(0, bytesRead).toString('utf-8');
   } catch {
-    return { title: '', firstModel: '', createdAt: 0 };
+    return { title: '', firstModel: '', createdAt: 0, hasUserInput: false };
   } finally {
     closeSync(fd);
   }
@@ -198,7 +216,7 @@ function readSessionHead(appData, convId, st) {
     }
     if (title && firstModel && createdAt) break;
   }
-  const entry = { key, title, firstModel, createdAt };
+  const entry = { key, title, firstModel, createdAt, hasUserInput: Boolean(title) };
   lruSet(sessionHeadCache, trPath, entry, 512);
   return entry;
 }
@@ -242,6 +260,11 @@ export async function listSessions({
 
     if (!includeSwarms && (isSwarm || isSwarmWorker)) continue;
     if (!includeSubagents && isSubagent && id !== currentConvId) continue;
+    // When ConversationService is connected, exclude unindexed disk-only transcripts
+    // (child subagents / deleted / archived chats) from the top-level list.
+    if (lsRes.connected && !includeSubagents && !lsMeta && id !== currentConvId && !(includeSwarms && isSwarm)) {
+      continue;
+    }
 
     const lsUpd = lsMeta?.state?.updateTime ? Date.parse(lsMeta.state.updateTime) || 0 : 0;
     const updatedAt = Math.max(lsUpd, disk?.mtime || 0);
@@ -255,24 +278,27 @@ export async function listSessions({
     return b.updatedAt - a.updatedAt;
   });
 
-  const sliced = prelim.slice(0, safeLimit);
+  const now = Date.now();
   const sessions = [];
   let running = 0;
   let idle = 0;
   let error = 0;
 
-  for (const item of sliced) {
+  for (const item of prelim) {
+    if (sessions.length >= safeLimit) break;
     const { id, lsMeta, disk, isSwarm, isSwarmWorker, isSubagent, parentId, updatedAt } = item;
-    const tr = disk ? summarizeTranscript(disk.appData, id, false) : null;
-    const head = disk ? readSessionHead(disk.appData, id, disk) : { title: '', firstModel: '', createdAt: 0 };
+    const head = disk
+      ? readSessionHead(disk.appData, id, disk)
+      : { title: '', firstModel: '', createdAt: 0, hasUserInput: false };
 
-    const lsRunState = lsMeta?.state?.runState || '';
-    let status = 'waiting';
-    if (lsRunState === 'RUN_STATE_RUNNING' || (tr && tr.key !== 'none' && !tr.idle)) {
-      status = 'working';
-    } else if (tr?.last && (tr.last.type === 'ERROR_MESSAGE' || tr.last.status === 'ERROR')) {
-      status = 'error';
+    // Disk-only fallback: filter out child subagents that have no USER_INPUT entry
+    if (!lsRes.connected && !includeSubagents && !head.hasUserInput && id !== currentConvId) {
+      continue;
     }
+
+    const tr = disk ? summarizeTranscript(disk.appData, id, false) : null;
+    const lsRunState = lsMeta?.state?.runState || '';
+    const status = resolveSessionStatus({ lsRunState, tr, now });
 
     if (status === 'working') running++;
     else if (status === 'error') error++;
@@ -344,7 +370,7 @@ function listSessionArtifacts(appData, convId) {
   const skip = new Set(['.system_generated', '.user_uploaded', 'browser_sandbox', 'scratch', 'tempmediaStorage']);
   const out = [];
   for (const name of safeReaddir(dir)) {
-    if (name.startsWith('.') || skip.has(name)) continue;
+    if (name.startsWith('.') || name.endsWith('.metadata.json') || skip.has(name)) continue;
     const full = join(dir, name);
     try {
       const s = statSync(full);
@@ -717,13 +743,10 @@ export async function getSessionSnapshot(convId, {
   const start = Math.max(0, end - safeTail);
   const slice = parsed.steps.slice(start, end);
 
+  const now = Date.now();
   const subagents = parsed.subagentMeta.map((sub) => {
     const subTr = summarizeTranscript(appData, sub.id, false);
-    const stName = subTr.key === 'none'
-      ? 'waiting'
-      : subTr.idle
-      ? (subTr.last?.type === 'ERROR_MESSAGE' || subTr.last?.status === 'ERROR' ? 'error' : 'waiting')
-      : 'working';
+    const stName = resolveSessionStatus({ tr: subTr, now });
     return {
       ...sub,
       status: stName,
@@ -733,11 +756,7 @@ export async function getSessionSnapshot(convId, {
     };
   });
 
-  const status = lsRunState === 'RUN_STATE_RUNNING' || (tr.key !== 'none' && !tr.idle)
-    ? 'working'
-    : tr.last && (tr.last.type === 'ERROR_MESSAGE' || tr.last.status === 'ERROR')
-    ? 'error'
-    : 'waiting';
+  const status = resolveSessionStatus({ lsRunState, tr, now });
 
   const title =
     lsConv?.annotations?.title ||

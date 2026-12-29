@@ -125,7 +125,15 @@
 
     const filtered = state.sessions.filter(matchesSessionListFilter);
     if (!filtered.length) {
-      slot.innerHTML = `<p class="muted" style="text-align:center;padding:18px 8px;font-size:11.5px">No matching conversations.</p>`;
+      if (state.sessionStatusFilter === 'working') {
+        slot.innerHTML =
+          `<div style="text-align:center;padding:18px 8px;font-size:11.5px">` +
+          `<p class="muted" style="margin:0 0 8px">No conversations running right now.</p>` +
+          `<button type="button" class="btn-ghost sm" id="sess-show-all-btn">Show all</button>` +
+          `</div>`;
+      } else {
+        slot.innerHTML = `<p class="muted" style="text-align:center;padding:18px 8px;font-size:11.5px">No matching conversations.</p>`;
+      }
       return;
     }
 
@@ -480,6 +488,12 @@
       });
 
       container.querySelector('#sess-list-slot')?.addEventListener('click', (e) => {
+        const showAllBtn = e.target.closest('#sess-show-all-btn');
+        if (showAllBtn) {
+          state.sessionStatusFilter = 'all';
+          renderSessionListSlot(container);
+          return;
+        }
         const openBtn = e.target.closest('[data-open-conv]');
         if (openBtn) {
           e.stopPropagation();
