@@ -8,9 +8,15 @@
  */
 (() => {
   const SS = window.SwarmStudio;
-  const { esc, fmtRel, state } = SS;
+  const { esc, fmtRel, getEffectiveGraphHideInactive, state } = SS;
 
   const viewBoxState = { x: 0, y: 0, w: 900, h: 420, autoFitSwarm: '' };
+  let isPanning = false;
+  let lastWheelAt = 0;
+
+  function isGraphInteracting() {
+    return isPanning || Date.now() - lastWheelAt < 450;
+  }
   const STATUS_COLOR = {
     working: 'var(--ss-active)',
     waiting: 'var(--ss-waiting)',
@@ -568,8 +574,9 @@
       return;
     }
     const allMembers = state.snap.members || [];
+    const hideInactive = getEffectiveGraphHideInactive();
     const activePost = getActiveCommPost();
-    const filteredMembers = filterGraphMembers(state.snap, state.graphHideInactive, activePost);
+    const filteredMembers = filterGraphMembers(state.snap, hideInactive, activePost);
     const activeMembersIfHidden = filterGraphMembers(state.snap, true, activePost);
     const inactiveCount = Math.max(0, allMembers.length - activeMembersIfHidden.length);
     const visibleSet = new Set(filteredMembers.map((m) => m.name));
@@ -605,7 +612,7 @@
       `<button type="button" class="seg-btn ${state.graphMode === 'mentions' ? 'active' : ''}" data-gmode="mentions">Mentions</button>` +
       `<button type="button" class="seg-btn ${state.graphMode === 'org' ? 'active' : ''}" data-gmode="org">Org Tree</button>` +
       `</div>` +
-      `<button type="button" class="btn-ghost sm ${state.graphHideInactive ? 'active' : ''}" id="g-hide-inactive">Hide inactive${inactiveCount > 0 ? ` (${inactiveCount})` : ''}</button>` +
+      `<button type="button" class="btn-ghost sm ${hideInactive ? 'active' : ''}" id="g-hide-inactive">Hide inactive${inactiveCount > 0 ? ` (${inactiveCount})` : ''}</button>` +
       (state.graphMode === 'mentions'
         ? `<button type="button" class="btn-ghost sm ${state.graphExpandAll ? 'active' : ''}" id="g-expand-all">Expand @all</button>`
         : '') +
@@ -632,7 +639,7 @@
       `<div class="graph-canvas-wrap" id="graph-canvas-wrap">` +
       buildGraphSvg(state.snap, {
         mode: state.graphMode,
-        hideInactive: state.graphHideInactive,
+        hideInactive,
         expandAll: state.graphExpandAll,
         selected: state.graphSelected,
         activePost,
@@ -672,7 +679,7 @@
       });
     });
     container.querySelector('#g-hide-inactive')?.addEventListener('click', () => {
-      state.graphHideInactive = !state.graphHideInactive;
+      state.graphHideInactive = !getEffectiveGraphHideInactive();
       renderGraphTab(container, onAction);
     });
     container.querySelector('#g-expand-all')?.addEventListener('click', () => {
@@ -715,13 +722,13 @@
       onAction?.({ type: 'filterBoard', agent: e.currentTarget.dataset.gBoard });
     });
 
-    container.querySelectorAll('[data-node-name]').forEach((node) => {
-      node.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const name = node.dataset.nodeName;
-        state.graphSelected = state.graphSelected === name ? '' : name;
-        renderGraphTab(container, onAction);
-      });
+    container.querySelector('.graph-svg')?.addEventListener('click', (e) => {
+      const node = e.target.closest('[data-node-name]');
+      if (!node) return;
+      e.stopPropagation();
+      const name = node.dataset.nodeName;
+      state.graphSelected = state.graphSelected === name ? '' : name;
+      renderGraphTab(container, onAction);
     });
 
     const zoom = (factor) => {
@@ -748,6 +755,7 @@
       wrap.addEventListener('pointerdown', (e) => {
         if (e.target.closest('.graph-zoom-controls') || e.target.closest('.graph-node')) return;
         dragging = true;
+        isPanning = true;
         startX = e.clientX; startY = e.clientY;
         origX = viewBoxState.x; origY = viewBoxState.y;
         wrap.setPointerCapture(e.pointerId);
@@ -759,13 +767,16 @@
         viewBoxState.y = origY - ((e.clientY - startY) / Math.max(1, rect.height)) * viewBoxState.h;
         applyViewBox();
       });
-      wrap.addEventListener('pointerup', () => { dragging = false; });
+      const endDrag = () => { dragging = false; isPanning = false; };
+      wrap.addEventListener('pointerup', endDrag);
+      wrap.addEventListener('pointercancel', endDrag);
       wrap.addEventListener('wheel', (e) => {
         e.preventDefault();
+        lastWheelAt = Date.now();
         zoom(e.deltaY > 0 ? 1.12 : 0.89);
       }, { passive: false });
     }
   }
 
-  Object.assign(SS, { renderMiniGraph, renderOrbConstellation, renderGraphTab });
+  Object.assign(SS, { renderMiniGraph, renderOrbConstellation, renderGraphTab, isGraphInteracting });
 })();

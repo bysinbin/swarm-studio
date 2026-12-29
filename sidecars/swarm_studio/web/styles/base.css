@@ -866,6 +866,7 @@ button, input, select, textarea {
   border-radius: var(--ss-radius-md);
   background: var(--ss-surface-2);
   border: 1px solid var(--ss-border);
+  contain: layout style;
   transition: border-color 120ms, background 120ms;
 }
 .agent-node:hover { border-color: var(--ss-border-strong); background: var(--ss-surface-hover); }
@@ -1029,11 +1030,18 @@ button, input, select, textarea {
   padding: 11px 13px;
   border-radius: var(--ss-radius-md);
   background: var(--ss-surface);
-  backdrop-filter: var(--ss-card-blur);
   border: 1px solid var(--ss-border);
   border-left: 3px solid var(--ss-border-strong);
   box-shadow: var(--ss-card-shadow);
+  content-visibility: auto;
+  contain-intrinsic-size: auto 110px;
   transition: border-color 180ms, background 180ms;
+}
+:root[data-style="prism"][data-scheme="dark"] .msg-card {
+  background: rgba(20, 26, 40, 0.78);
+}
+:root[data-style="prism"][data-scheme="light"] .msg-card {
+  background: rgba(255, 255, 255, 0.86);
 }
 .msg-card.role-coordinator { border-left-color: var(--ss-accent); }
 .msg-card.role-worker { border-left-color: var(--ss-active); }
@@ -1297,7 +1305,26 @@ button, input, select, textarea {
   border-radius: var(--ss-radius-md);
   background: var(--ss-code-bg);
 }
-.timeline-grid { min-width: 600px; padding: 10px 12px; }
+.timeline-grid { position: relative; min-width: 600px; padding: 10px 12px; }
+.timeline-playhead-overlay {
+  position: absolute;
+  top: 26px;
+  bottom: 10px;
+  left: 150px;
+  right: 12px;
+  pointer-events: none;
+  z-index: 4;
+}
+.timeline-playhead-line {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--ss-accent);
+  box-shadow: 0 0 8px var(--ss-accent);
+  will-change: left;
+}
 .timeline-axis {
   display: flex;
   justify-content: space-between;
@@ -1314,6 +1341,8 @@ button, input, select, textarea {
   gap: 8px;
   height: 28px;
   border-top: 1px solid var(--ss-border);
+  content-visibility: auto;
+  contain-intrinsic-size: 0 28px;
 }
 .lane-row:first-of-type { border-top: 0; }
 .lane-name {

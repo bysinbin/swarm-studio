@@ -1,5 +1,7 @@
 /**
  * Recursive Agent Hierarchy Tree (`added_by`) renderer.
+ * Uses event delegation, stable toolbar shell, and debounced search so
+ * filtering 130+ agents stays smooth without losing input focus.
  */
 (() => {
   const SS = window.SwarmStudio;
@@ -8,6 +10,8 @@
   const CHAT_ICON = `<svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 3.5h11a1 1 0 0 1 1 1v5.5a1 1 0 0 1-1 1H6.5L3 14v-3h-.5a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1Z"/></svg>`;
   const OPEN_ICON = `<svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M7 3.5H4.2a1 1 0 0 0-1 1v7.3a1 1 0 0 0 1 1h7.3a1 1 0 0 0 1-1V9"/><path d="M9.5 3h3.5v3.5M13 3L7.5 8.5"/></svg>`;
   const FILTER_ICON = `<svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3.5h12l-4.6 5.2v4.1l-2.8-1.4V8.7L2 3.5Z"/></svg>`;
+
+  let searchDebounceTimer = null;
 
   function matchesFilter(m, query, status, showKilled) {
     if (!showKilled && m.status === 'killed') return false;
@@ -84,43 +88,68 @@
     return items.join('');
   }
 
-  function wireTreeEvents(container, onAction) {
-    container.querySelectorAll('[data-toggle-node]').forEach((btn) => {
-      btn.addEventListener('click', (e) => {
+  function ensureTreeDelegation(container, getAction) {
+    if (!container || container.__ssTreeDelegated) return;
+    container.__ssTreeDelegated = true;
+    container.addEventListener('click', (e) => {
+      const showKilledBtn = e.target.closest('#ov-hier-show-killed');
+      if (showKilledBtn && container.contains(showKilledBtn)) {
+        state.showKilled = true;
+        getAction()?.({ type: 'rerender' });
+        return;
+      }
+
+      const moreBtn = e.target.closest('[data-org-more]');
+      if (moreBtn && container.contains(moreBtn)) {
+        getAction()?.({ type: 'switchTab', tab: 'hierarchy' });
+        return;
+      }
+
+      const toggleBtn = e.target.closest('[data-toggle-node]');
+      if (toggleBtn && container.contains(toggleBtn)) {
         e.stopPropagation();
-        const name = btn.dataset.toggleNode;
+        const name = toggleBtn.dataset.toggleNode;
         if (state.collapsedNodes.has(name)) state.collapsedNodes.delete(name);
         else state.collapsedNodes.add(name);
-        onAction?.({ type: 'rerender' });
-      });
-    });
-    container.querySelectorAll('[data-msg-agent]').forEach((btn) => {
-      btn.addEventListener('click', (e) => {
+        const treeSlot = container.querySelector('#hier-tree-slot');
+        if (treeSlot) renderHierarchyTreeOnly(container);
+        else getAction()?.({ type: 'rerender' });
+        return;
+      }
+
+      const msgBtn = e.target.closest('[data-msg-agent]');
+      if (msgBtn && container.contains(msgBtn)) {
         e.stopPropagation();
-        onAction?.({ type: 'message', agent: btn.dataset.msgAgent });
-      });
-    });
-    container.querySelectorAll('[data-filter-agent]').forEach((btn) => {
-      btn.addEventListener('click', (e) => {
+        getAction()?.({ type: 'message', agent: msgBtn.dataset.msgAgent });
+        return;
+      }
+
+      const filterBtn = e.target.closest('[data-filter-agent]');
+      if (filterBtn && container.contains(filterBtn)) {
         e.stopPropagation();
-        onAction?.({ type: 'filterBoard', agent: btn.dataset.filterAgent });
-      });
-    });
-    container.querySelectorAll('[data-open-conv]').forEach((btn) => {
-      btn.addEventListener('click', (e) => {
+        getAction()?.({ type: 'filterBoard', agent: filterBtn.dataset.filterAgent });
+        return;
+      }
+
+      const openBtn = e.target.closest('[data-open-conv]');
+      if (openBtn && container.contains(openBtn)) {
         e.stopPropagation();
         if (window.sidecar?.ui?.toggleConversation) {
-          window.sidecar.ui.toggleConversation(btn.dataset.openConv);
+          window.sidecar.ui.toggleConversation(openBtn.dataset.openConv);
         }
-      });
+      }
     });
   }
 
   function renderCompactHierarchy(container, { maxHeight = 320, onAction } = {}) {
+    if (!container) return;
     if (!state.snap) {
       container.innerHTML = `<p class="muted">No agents loaded.</p>`;
       return;
     }
+    container.__ssHierAction = onAction;
+    ensureTreeDelegation(container, () => container.__ssHierAction);
+
     const memberMap = getMemberMap();
     const showKilled = getEffectiveShowKilled();
     const treeHtml = renderTreeNodes(state.snap.hierarchy || [], memberMap, {
@@ -136,21 +165,38 @@
       (treeHtml ? `<ul class="tree-root">${treeHtml}</ul>` : `<p class="muted">All members are killed.</p>`) +
       hiddenNote +
       `</div>`;
-    container.querySelector('#ov-hier-show-killed')?.addEventListener('click', () => {
-      state.showKilled = true;
-      onAction?.({ type: 'rerender' });
-    });
-    wireTreeEvents(container, onAction);
   }
 
-  function renderHierarchyTab(container, onAction) {
-    if (!state.snap) {
-      container.innerHTML = '';
-      return;
-    }
+  function renderHierarchyTreeOnly(container) {
+    const slot = container.querySelector('#hier-tree-slot');
+    if (!slot || !state.snap) return;
+
     const memberMap = getMemberMap();
     const showKilled = getEffectiveShowKilled();
     const counts = state.snap.counts || { active: 0, waiting: 0, killed: 0, total: 0 };
+
+    const labelMap = {
+      all: `All (${counts.total})`,
+      working: `Active (${counts.active})`,
+      waiting: `Waiting (${counts.waiting})`,
+      killed: `Killed (${counts.killed})`,
+    };
+    container.querySelectorAll('[data-hstatus]').forEach((btn) => {
+      const st = btn.dataset.hstatus;
+      btn.classList.toggle('active', state.hierarchyStatus === st);
+      if (labelMap[st]) btn.textContent = labelMap[st];
+    });
+
+    const toggleKilledBtn = container.querySelector('#hier-toggle-killed');
+    if (toggleKilledBtn) {
+      toggleKilledBtn.classList.toggle('active', showKilled);
+      toggleKilledBtn.textContent = `${showKilled ? 'Showing' : 'Show'} killed (${counts.killed})`;
+    }
+
+    const searchInput = container.querySelector('#hier-search');
+    if (searchInput && document.activeElement !== searchInput && searchInput.value !== state.hierarchySearch) {
+      searchInput.value = state.hierarchySearch;
+    }
 
     const treeHtml = renderTreeNodes(state.snap.hierarchy || [], memberMap, {
       compact: false,
@@ -158,70 +204,89 @@
       status: state.hierarchyStatus,
       showKilled,
     });
+    slot.innerHTML = treeHtml
+      ? `<ul class="tree-root">${treeHtml}</ul>`
+      : `<p class="muted" style="padding:18px 0;text-align:center">No agents match your filter.</p>`;
+  }
 
-    container.innerHTML =
-      `<div class="card">` +
-      `<div class="toolbar-row">` +
-      `<div class="filter-group">` +
-      `<div class="search-box">` +
-      `<svg class="icon-xs" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.2"/><path d="M10.4 10.4L13.5 13.5"/></svg>` +
-      `<input id="hier-search" type="search" placeholder="Filter agents…" value="${esc(state.hierarchySearch)}">` +
-      `</div>` +
-      `<div class="segmented" role="group" aria-label="Status filter">` +
-      `<button type="button" class="seg-btn ${state.hierarchyStatus === 'all' ? 'active' : ''}" data-hstatus="all">All (${counts.total})</button>` +
-      `<button type="button" class="seg-btn ${state.hierarchyStatus === 'working' ? 'active' : ''}" data-hstatus="working">Active (${counts.active})</button>` +
-      `<button type="button" class="seg-btn ${state.hierarchyStatus === 'waiting' ? 'active' : ''}" data-hstatus="waiting">Waiting (${counts.waiting})</button>` +
-      `<button type="button" class="seg-btn ${state.hierarchyStatus === 'killed' ? 'active' : ''}" data-hstatus="killed">Killed (${counts.killed})</button>` +
-      `</div>` +
-      `</div>` +
-      `<div class="filter-group">` +
-      `<button type="button" class="btn-ghost sm ${showKilled ? 'active' : ''}" id="hier-toggle-killed">${showKilled ? 'Showing' : 'Show'} killed (${counts.killed})</button>` +
-      `<button type="button" class="btn-ghost sm" id="hier-expand-all">Expand all</button>` +
-      `<button type="button" class="btn-ghost sm" id="hier-collapse-helpers">Collapse subtrees</button>` +
-      `</div>` +
-      `</div>` +
-      (treeHtml ? `<ul class="tree-root">${treeHtml}</ul>` : `<p class="muted" style="padding:18px 0;text-align:center">No agents match your filter.</p>`) +
-      `</div>`;
+  function renderHierarchyTab(container, onAction) {
+    if (!state.snap) {
+      delete container.dataset.hierSwarmId;
+      container.innerHTML = '';
+      return;
+    }
+    container.__ssHierAction = onAction;
+    ensureTreeDelegation(container, () => container.__ssHierAction);
 
-    const searchInput = container.querySelector('#hier-search');
-    if (searchInput) {
-      searchInput.addEventListener('input', (e) => {
-        state.hierarchySearch = e.target.value;
-        renderHierarchyTab(container, onAction);
-        const next = container.querySelector('#hier-search');
-        if (next) {
-          next.focus();
-          next.setSelectionRange(next.value.length, next.value.length);
+    const existingShell = container.querySelector('[data-hier-shell]');
+    if (!existingShell || container.dataset.hierSwarmId !== state.snap.swarmId) {
+      const counts = state.snap.counts || { active: 0, waiting: 0, killed: 0, total: 0 };
+      const showKilled = getEffectiveShowKilled();
+
+      container.innerHTML =
+        `<div class="card" data-hier-shell="1">` +
+        `<div class="toolbar-row">` +
+        `<div class="filter-group">` +
+        `<div class="search-box">` +
+        `<svg class="icon-xs" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.2"/><path d="M10.4 10.4L13.5 13.5"/></svg>` +
+        `<input id="hier-search" type="search" placeholder="Filter agents…" value="${esc(state.hierarchySearch)}">` +
+        `</div>` +
+        `<div class="segmented" role="group" aria-label="Status filter">` +
+        `<button type="button" class="seg-btn ${state.hierarchyStatus === 'all' ? 'active' : ''}" data-hstatus="all">All (${counts.total})</button>` +
+        `<button type="button" class="seg-btn ${state.hierarchyStatus === 'working' ? 'active' : ''}" data-hstatus="working">Active (${counts.active})</button>` +
+        `<button type="button" class="seg-btn ${state.hierarchyStatus === 'waiting' ? 'active' : ''}" data-hstatus="waiting">Waiting (${counts.waiting})</button>` +
+        `<button type="button" class="seg-btn ${state.hierarchyStatus === 'killed' ? 'active' : ''}" data-hstatus="killed">Killed (${counts.killed})</button>` +
+        `</div>` +
+        `</div>` +
+        `<div class="filter-group">` +
+        `<button type="button" class="btn-ghost sm ${showKilled ? 'active' : ''}" id="hier-toggle-killed">${showKilled ? 'Showing' : 'Show'} killed (${counts.killed})</button>` +
+        `<button type="button" class="btn-ghost sm" id="hier-expand-all">Expand all</button>` +
+        `<button type="button" class="btn-ghost sm" id="hier-collapse-helpers">Collapse subtrees</button>` +
+        `</div>` +
+        `</div>` +
+        `<div id="hier-tree-slot"></div>` +
+        `</div>`;
+
+      container.dataset.hierSwarmId = state.snap.swarmId;
+
+      const searchInput = container.querySelector('#hier-search');
+      searchInput?.addEventListener('input', (e) => {
+        const val = e.target.value;
+        if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+        searchDebounceTimer = setTimeout(() => {
+          searchDebounceTimer = null;
+          state.hierarchySearch = val;
+          renderHierarchyTreeOnly(container);
+        }, 120);
+      });
+
+      container.querySelectorAll('[data-hstatus]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          state.hierarchyStatus = btn.dataset.hstatus;
+          if (state.hierarchyStatus === 'killed') state.showKilled = true;
+          renderHierarchyTreeOnly(container);
+        });
+      });
+
+      container.querySelector('#hier-toggle-killed')?.addEventListener('click', () => {
+        state.showKilled = !getEffectiveShowKilled();
+        renderHierarchyTreeOnly(container);
+      });
+
+      container.querySelector('#hier-expand-all')?.addEventListener('click', () => {
+        state.collapsedNodes.clear();
+        renderHierarchyTreeOnly(container);
+      });
+
+      container.querySelector('#hier-collapse-helpers')?.addEventListener('click', () => {
+        for (const m of state.snap.members || []) {
+          if (m.role !== 'coordinator') state.collapsedNodes.add(m.name);
         }
+        renderHierarchyTreeOnly(container);
       });
     }
 
-    container.querySelectorAll('[data-hstatus]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        state.hierarchyStatus = btn.dataset.hstatus;
-        if (state.hierarchyStatus === 'killed') state.showKilled = true;
-        renderHierarchyTab(container, onAction);
-      });
-    });
-
-    container.querySelector('#hier-toggle-killed')?.addEventListener('click', () => {
-      state.showKilled = !getEffectiveShowKilled();
-      renderHierarchyTab(container, onAction);
-    });
-
-    container.querySelector('#hier-expand-all')?.addEventListener('click', () => {
-      state.collapsedNodes.clear();
-      renderHierarchyTab(container, onAction);
-    });
-
-    container.querySelector('#hier-collapse-helpers')?.addEventListener('click', () => {
-      for (const m of state.snap.members || []) {
-        if (m.role !== 'coordinator') state.collapsedNodes.add(m.name);
-      }
-      renderHierarchyTab(container, onAction);
-    });
-
-    wireTreeEvents(container, onAction);
+    renderHierarchyTreeOnly(container);
   }
 
   function renderOrgDiagram(container, { onAction } = {}) {
@@ -229,6 +294,9 @@
       if (container) container.innerHTML = '';
       return;
     }
+    container.__ssHierAction = onAction;
+    ensureTreeDelegation(container, () => container.__ssHierAction);
+
     const memberMap = getMemberMap();
     const roots = state.snap.hierarchy || [];
     const rootNode = roots[0];
@@ -281,11 +349,6 @@
         ? `<div class="org-more-row"><button type="button" class="btn-ghost sm" data-org-more="1">+${hiddenCount} more agents · Open tree</button></div>`
         : '') +
       `</div>`;
-
-    container.querySelectorAll('[data-org-more]').forEach((btn) => {
-      btn.addEventListener('click', () => onAction?.({ type: 'switchTab', tab: 'hierarchy' }));
-    });
-    wireTreeEvents(container, onAction);
   }
 
   Object.assign(SS, { renderCompactHierarchy, renderOrgDiagram, renderHierarchyTab });

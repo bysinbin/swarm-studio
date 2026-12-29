@@ -7,6 +7,12 @@
   const { esc } = SS;
 
   const KW_RE = /\b(async|await|break|case|catch|class|const|continue|def|default|else|enum|export|false|fn|for|from|function|if|impl|import|in|let|match|mod|mut|new|null|pub|return|self|static|struct|switch|throw|trait|true|try|type|undefined|use|var|where|while)\b/g;
+  const MD_CACHE_MAX = 800;
+  const mdCache = new Map();
+
+  function clearMarkdownCache() {
+    mdCache.clear();
+  }
 
   function highlightCode(code, lang = '') {
     const safe = esc(code);
@@ -40,7 +46,7 @@
     return out;
   }
 
-  function renderInline(text, knownNamesSet, maxSeq) {
+  function renderInline(text, knownNamesSet, knownNamesList, maxSeq) {
     let out = esc(text);
     const codeTokens = [];
     out = out.replace(/`([^`\n]+)`/g, (_, code) => {
@@ -57,7 +63,7 @@
 
     out = out.replace(/(^|[\s(>\[,;])@([A-Za-z0-9][A-Za-z0-9_-]{0,40})\b/g, (full, pre, name) => {
       const low = name.toLowerCase();
-      if (low === 'all' || knownNamesSet.has(low) || [...knownNamesSet].some((k) => k.startsWith(`${low}-`))) {
+      if (low === 'all' || knownNamesSet.has(low) || knownNamesList.some((k) => k.startsWith(`${low}-`))) {
         return `${pre}<button type="button" class="mention-chip" data-mention="${name}">@${name}</button>`;
       }
       return full;
@@ -75,9 +81,17 @@
     return out;
   }
 
-  function renderMarkdown(rawText, { members = [], maxSeq = 0 } = {}) {
+  function renderMarkdown(rawText, { members = [], knownNamesSet = null, knownNamesList = null, maxSeq = 0, cacheKey = '' } = {}) {
+    if (cacheKey && mdCache.has(cacheKey)) {
+      const hit = mdCache.get(cacheKey);
+      mdCache.delete(cacheKey);
+      mdCache.set(cacheKey, hit);
+      return hit;
+    }
+
     const text = String(rawText || '');
-    const knownNamesSet = new Set(members.map((m) => String(m.name || '').toLowerCase()));
+    const namesSet = knownNamesSet || new Set(members.map((m) => String(m.name || '').toLowerCase()));
+    const namesList = knownNamesList || Array.from(namesSet);
 
     const blocks = [];
     const withPlaceholders = text.replace(/```([A-Za-z0-9_+-]*)\r?\n([\s\S]*?)```/g, (_, lang, code) => {
@@ -133,14 +147,14 @@
         closeList();
         closeTable();
         const lvl = hMatch[1].length;
-        out.push(`<h${lvl}>${renderInline(hMatch[2], knownNamesSet, maxSeq)}</h${lvl}>`);
+        out.push(`<h${lvl}>${renderInline(hMatch[2], namesSet, namesList, maxSeq)}</h${lvl}>`);
         continue;
       }
 
       if (trimmed.startsWith('>')) {
         closeList();
         closeTable();
-        out.push(`<blockquote>${renderInline(trimmed.replace(/^>\s?/, ''), knownNamesSet, maxSeq)}</blockquote>`);
+        out.push(`<blockquote>${renderInline(trimmed.replace(/^>\s?/, ''), namesSet, namesList, maxSeq)}</blockquote>`);
         continue;
       }
 
@@ -149,10 +163,10 @@
         const cells = trimmed.slice(1, -1).split('|').map((c) => c.trim());
         if (cells.every((c) => /^:?-+:?$/.test(c))) continue;
         if (!inTable) {
-          out.push('<table><thead><tr>' + cells.map((c) => `<th>${renderInline(c, knownNamesSet, maxSeq)}</th>`).join('') + '</tr></thead><tbody>');
+          out.push('<table><thead><tr>' + cells.map((c) => `<th>${renderInline(c, namesSet, namesList, maxSeq)}</th>`).join('') + '</tr></thead><tbody>');
           inTable = true;
         } else {
-          out.push('<tr>' + cells.map((c) => `<td>${renderInline(c, knownNamesSet, maxSeq)}</td>`).join('') + '</tr>');
+          out.push('<tr>' + cells.map((c) => `<td>${renderInline(c, namesSet, namesList, maxSeq)}</td>`).join('') + '</tr>');
         }
         continue;
       } else {
@@ -167,7 +181,7 @@
           inList = 'ul';
         }
         const checked = chkMatch[1].toLowerCase() === 'x';
-        out.push(`<li>${checked ? '☑' : '☐'} ${renderInline(chkMatch[2], knownNamesSet, maxSeq)}</li>`);
+        out.push(`<li>${checked ? '☑' : '☐'} ${renderInline(chkMatch[2], namesSet, namesList, maxSeq)}</li>`);
         continue;
       }
 
@@ -178,7 +192,7 @@
           out.push('<ul>');
           inList = 'ul';
         }
-        out.push(`<li>${renderInline(ulMatch[1], knownNamesSet, maxSeq)}</li>`);
+        out.push(`<li>${renderInline(ulMatch[1], namesSet, namesList, maxSeq)}</li>`);
         continue;
       }
 
@@ -189,22 +203,31 @@
           out.push('<ol>');
           inList = 'ol';
         }
-        out.push(`<li>${renderInline(olMatch[1], knownNamesSet, maxSeq)}</li>`);
+        out.push(`<li>${renderInline(olMatch[1], namesSet, namesList, maxSeq)}</li>`);
         continue;
       }
 
       closeList();
-      out.push(`<p>${renderInline(line, knownNamesSet, maxSeq)}</p>`);
+      out.push(`<p>${renderInline(line, namesSet, namesList, maxSeq)}</p>`);
     }
 
     closeList();
     closeTable();
-    return out.join('');
+    const result = out.join('');
+    if (cacheKey) {
+      mdCache.set(cacheKey, result);
+      if (mdCache.size > MD_CACHE_MAX) {
+        mdCache.delete(mdCache.keys().next().value);
+      }
+    }
+    return result;
   }
 
   function copyCodeBlock(btn, container) {
     const id = btn.dataset.copyCode;
-    const el = id ? container.querySelector(`#${CSS.escape(id)}`) : null;
+    const el =
+      btn.closest('.code-wrap')?.querySelector('pre') ||
+      (id ? container.querySelector(`#${CSS.escape(id)}`) : null);
     if (!el) return;
     navigator.clipboard?.writeText(el.innerText || el.textContent || '').then(() => {
       const prev = btn.textContent;
@@ -213,5 +236,5 @@
     });
   }
 
-  Object.assign(SS, { renderMarkdown, copyCodeBlock });
+  Object.assign(SS, { renderMarkdown, copyCodeBlock, clearMarkdownCache });
 })();

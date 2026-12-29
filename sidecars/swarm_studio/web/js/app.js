@@ -7,11 +7,14 @@
     THEMES,
     apiGet,
     applyTheme,
+    clearMarkdownCache,
     esc,
     fmtNum,
     fmtRel,
     getCurrentConvId,
     getLastSwarmId,
+    isGraphInteracting,
+    isTimelineScrubbing,
     loadEarlier,
     rebuildAllMessages,
     renderBoardTab,
@@ -26,6 +29,7 @@
     renderTimelineTab,
     setLastSwarmId,
     state,
+    stopReplayTimer,
     toggleReplayPlay,
   } = SS;
 
@@ -33,6 +37,9 @@
   let pollTimer = null;
   let rawData = null;
   let activeRawKey = 'members';
+  let lastTabSig = { tab: '', sig: '' };
+  let prismScrubbing = false;
+  let prismSliderRaf = 0;
 
   function showFatal(err) {
     const el = $('loading-state');
@@ -87,7 +94,7 @@
         btn.addEventListener('click', () => {
           applyTheme(btn.dataset.pickTheme, state.scheme);
           renderThemeMenu();
-          renderAll();
+          renderAll({ force: true });
         });
       });
     }
@@ -150,6 +157,8 @@
 
   async function selectSwarm(id) {
     if (!id || id === state.swarmId) return;
+    stopReplayTimer();
+    clearMarkdownCache();
     state.swarmId = id;
     setLastSwarmId(id);
     state.etag = '';
@@ -158,6 +167,9 @@
     state.allMessages = [];
     state.messagesOffset = 0;
     state.showKilled = null;
+    state.graphHideInactive = null;
+    state.timelineHideInactive = null;
+    state.boardRenderLimit = 60;
     state.highlightSeq = 0;
     state.graphSelected = '';
     state.boardChannel = '';
@@ -168,7 +180,8 @@
     state.replayLive = true;
     state.composerTarget = '';
     state.loading = true;
-    renderAll();
+    lastTabSig = { tab: '', sig: '' };
+    renderAll({ force: true });
     await fetchSwarm(true);
   }
 
@@ -457,6 +470,12 @@
       renderCompactHierarchy($('ov-hier-slot'), { maxHeight: 220, onAction: handleAction });
       renderOrbConstellation($('ov-graph-slot'), { onAction: handleAction });
     } else if (state.theme === 'prism') {
+      const prevInput = container.querySelector('#prism-composer-input');
+      const prevDraft = prevInput ? prevInput.value : '';
+      const prevFocused = Boolean(prevInput && document.activeElement === prevInput);
+      const prevSelStart = prevFocused ? prevInput.selectionStart : null;
+      const prevSelEnd = prevFocused ? prevInput.selectionEnd : null;
+
       const totalMsgs = Math.max(1, state.allMessages.length);
       const rIdx = state.replayLive ? totalMsgs - 1 : Math.max(0, Math.min(totalMsgs - 1, state.replayIndex));
       const recentRows = state.allMessages.filter((m) => m.kind !== 'control').slice(-3).reverse();
@@ -547,13 +566,26 @@
       container.querySelector('#prism-rp-play')?.addEventListener('click', () => {
         toggleReplayPlay(() => renderOverviewTab(container));
       });
-      container.querySelector('#prism-rp-slider')?.addEventListener('input', (e) => {
-        state.replayLive = false;
-        state.replayIndex = Number(e.target.value) || 0;
-        const liveBtn = container.querySelector('#prism-rp-live');
-        if (liveBtn) liveBtn.classList.add('paused');
-        renderOrbConstellation($('ov-graph-slot'), { onAction: handleAction });
-      });
+      const prismSlider = container.querySelector('#prism-rp-slider');
+      if (prismSlider) {
+        prismSlider.addEventListener('pointerdown', () => { prismScrubbing = true; });
+        const endPrismScrub = () => { prismScrubbing = false; };
+        prismSlider.addEventListener('pointerup', endPrismScrub);
+        prismSlider.addEventListener('pointercancel', endPrismScrub);
+        prismSlider.addEventListener('change', endPrismScrub);
+        prismSlider.addEventListener('input', (e) => {
+          state.replayLive = false;
+          state.replayIndex = Number(e.target.value) || 0;
+          const liveBtn = container.querySelector('#prism-rp-live');
+          if (liveBtn) liveBtn.classList.add('paused');
+          if (!prismSliderRaf) {
+            prismSliderRaf = requestAnimationFrame(() => {
+              prismSliderRaf = 0;
+              renderOrbConstellation($('ov-graph-slot'), { onAction: handleAction });
+            });
+          }
+        });
+      }
       container.querySelector('#prism-rp-live')?.addEventListener('click', () => {
         state.replayLive = true;
         state.replayIndex = totalMsgs - 1;
@@ -562,6 +594,13 @@
       const pTarget = container.querySelector('#prism-composer-target');
       const pInput = container.querySelector('#prism-composer-input');
       const pSend = container.querySelector('#prism-composer-send');
+      if (pInput && prevDraft) pInput.value = prevDraft;
+      if (pInput && prevFocused) {
+        pInput.focus();
+        if (prevSelStart !== null && prevSelEnd !== null) {
+          pInput.setSelectionRange(prevSelStart, prevSelEnd);
+        }
+      }
       pTarget?.addEventListener('change', (e) => {
         state.composerTarget = e.target.value;
         if (pInput) pInput.placeholder = `Message @${state.composerTarget}…`;
@@ -621,7 +660,7 @@
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-selected', String(active));
     });
-    renderAll();
+    renderAll({ force: true });
   }
 
   function focusComposerFor(agentName) {
@@ -638,7 +677,7 @@
   async function handleAction(evt) {
     if (!evt) return;
     if (evt.type === 'rerender') {
-      renderAll();
+      renderAll({ force: true });
     } else if (evt.type === 'switchTab') {
       switchTab(evt.tab);
     } else if (evt.type === 'message') {
@@ -646,6 +685,7 @@
     } else if (evt.type === 'filterBoard') {
       state.boardFrom = evt.agent;
       state.boardTo = '';
+      state.boardRenderLimit = 60;
       switchTab('board');
     } else if (evt.type === 'jumpSeq') {
       const seq = evt.seq;
@@ -667,18 +707,28 @@
   function renderPrismCenterTabs() {
     const host = $('topbar-center-tabs');
     if (!host) return;
-    const tabs = [
-      ['overview', 'Overview'],
-      ['hierarchy', 'Hierarchy'],
-      ['board', 'Board'],
-      ['graph', 'Graph'],
-      ['timeline', 'Timeline'],
-    ];
-    host.innerHTML = `<div class="pill-dock" role="tablist" aria-label="Primary views">${tabs.map(([id, label]) => (
-      `<button type="button" role="tab" class="tab-btn ${state.tab === id ? 'active' : ''}" data-center-tab="${id}" aria-selected="${state.tab === id}">${label}</button>`
-    )).join('')}</div>`;
-    host.querySelectorAll('[data-center-tab]').forEach((btn) => {
-      btn.addEventListener('click', () => switchTab(btn.dataset.centerTab));
+    let dock = host.querySelector('.pill-dock');
+    if (!dock) {
+      const tabs = [
+        ['overview', 'Overview'],
+        ['hierarchy', 'Hierarchy'],
+        ['board', 'Board'],
+        ['graph', 'Graph'],
+        ['timeline', 'Timeline'],
+      ];
+      host.innerHTML = `<div class="pill-dock" role="tablist" aria-label="Primary views">${tabs.map(([id, label]) => (
+        `<button type="button" role="tab" class="tab-btn" data-center-tab="${id}" aria-selected="false">${label}</button>`
+      )).join('')}</div>`;
+      dock = host.querySelector('.pill-dock');
+      dock?.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-center-tab]');
+        if (btn) switchTab(btn.dataset.centerTab);
+      });
+    }
+    dock?.querySelectorAll('[data-center-tab]').forEach((btn) => {
+      const active = btn.dataset.centerTab === state.tab;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', String(active));
     });
   }
 
@@ -746,7 +796,7 @@
     }
   }
 
-  function renderAll() {
+  function renderAll({ force = false } = {}) {
     renderChrome();
 
     const loadingEl = $('loading-state');
@@ -792,11 +842,33 @@
       el.classList.toggle('active', active);
     }
 
-    if (state.tab === 'overview') renderOverviewTab(panels.overview);
-    else if (state.tab === 'hierarchy') renderHierarchyTab(panels.hierarchy, handleAction);
-    else if (state.tab === 'board') renderBoardTab(panels.board, handleAction);
-    else if (state.tab === 'graph') renderGraphTab(panels.graph, handleAction);
-    else if (state.tab === 'timeline') renderTimelineTab(panels.timeline, handleAction);
+    const snap = state.snap;
+    if (state.tab === 'overview') {
+      if (!force && prismScrubbing) return;
+      renderOverviewTab(panels.overview);
+      lastTabSig = { tab: 'overview', sig: '' };
+    } else if (state.tab === 'hierarchy') {
+      const sig = `${snap.swarmId}:${(snap.members || []).map((m) => `${m.name}:${m.status}:${m.steps}:${m.unread}:${m.activity || ''}`).join('|')}:${state.theme}`;
+      if (!force && lastTabSig.tab === 'hierarchy' && lastTabSig.sig === sig) return;
+      renderHierarchyTab(panels.hierarchy, handleAction);
+      lastTabSig = { tab: 'hierarchy', sig };
+    } else if (state.tab === 'board') {
+      const sig = `${snap.swarmId}:${snap.head}:${state.allMessages.length}:${snap.firstUnreadSeq}:${state.messagesOffset}:${state.highlightSeq}:${state.theme}`;
+      if (!force && lastTabSig.tab === 'board' && lastTabSig.sig === sig) return;
+      renderBoardTab(panels.board, handleAction);
+      lastTabSig = { tab: 'board', sig };
+    } else if (state.tab === 'graph') {
+      if (!force && isGraphInteracting()) return;
+      const wc = getWorkerCounts();
+      const sig = `${snap.swarmId}:${snap.head}:${state.allMessages.length}:${wc.active}:${wc.waiting}:${wc.killed}:${state.replayLive}:${state.replayIndex}:${state.theme}`;
+      if (!force && lastTabSig.tab === 'graph' && lastTabSig.sig === sig) return;
+      renderGraphTab(panels.graph, handleAction);
+      lastTabSig = { tab: 'graph', sig };
+    } else if (state.tab === 'timeline') {
+      if (!force && isTimelineScrubbing()) return;
+      renderTimelineTab(panels.timeline, handleAction);
+      lastTabSig = { tab: 'timeline', sig: `${snap.swarmId}:${snap.head}` };
+    }
   }
 
   async function fetchSwarmsList() {
@@ -929,7 +1001,7 @@
       btn.addEventListener('click', () => {
         applyTheme(state.theme, btn.dataset.schemeOpt);
         renderThemeMenu();
-        renderAll();
+        renderAll({ force: true });
       });
     });
 

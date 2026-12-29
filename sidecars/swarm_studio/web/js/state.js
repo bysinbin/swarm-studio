@@ -116,13 +116,16 @@
     boardTo: '',
     boardKind: '',
     boardFollow: true,
+    boardRenderLimit: 60,
     expandedMsgs: new Set(),
     highlightSeq: 0,
 
     graphMode: 'mentions',
-    graphHideInactive: false,
+    graphHideInactive: null,
     graphExpandAll: false,
     graphSelected: '',
+
+    timelineHideInactive: null,
 
     // Unified replay state
     replayLive: true,
@@ -216,6 +219,16 @@
     return Boolean(state.snap?.archived);
   }
 
+  function getEffectiveGraphHideInactive() {
+    if (state.graphHideInactive !== null) return state.graphHideInactive;
+    return Boolean(state.snap && !state.snap.archived && (state.snap.members || []).length > 20);
+  }
+
+  function getEffectiveTimelineHideInactive() {
+    if (state.timelineHideInactive !== null) return state.timelineHideInactive;
+    return Boolean(state.snap && !state.snap.archived && (state.snap.timeline?.lanes || []).length > 15);
+  }
+
   function getMemberMap() {
     const map = new Map();
     for (const m of state.snap?.members || []) map.set(m.name, m);
@@ -275,6 +288,8 @@
     getCurrentConvId,
     rebuildAllMessages,
     getEffectiveShowKilled,
+    getEffectiveGraphHideInactive,
+    getEffectiveTimelineHideInactive,
     getMemberMap,
     esc,
     fmtTime,
