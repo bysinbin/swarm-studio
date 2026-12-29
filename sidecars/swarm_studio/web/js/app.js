@@ -967,7 +967,11 @@
         el.classList.toggle('active', active);
       }
       const sess = state.sessionSnap;
-      const sig = `${sess?.sessionId || ''}:${sess?.etag || ''}:${state.sessionAllSteps.length}:${state.sessions.length}:${state.projects.length}:${state.sessionsRunningCount}:${state.sessionsApiUnavailable ? 1 : 0}:${state.theme}`;
+      const listFp = state.sessions
+        .slice(0, 15)
+        .map((s) => `${s.id.slice(0, 6)}:${s.status}:${s.steps}:${s.checklist ? `${s.checklist.done}/${s.checklist.total}` : ''}`)
+        .join(',');
+      const sig = `${sess?.sessionId || ''}:${sess?.etag || ''}:${state.sessionAllSteps.length}:${state.sessions.length}:${state.projects.length}:${state.sessionsRunningCount}:${state.sessionsApiUnavailable ? 1 : 0}:${state.theme}:${listFp}`;
       if (!force && lastTabSig.tab === 'sessions' && lastTabSig.sig === sig) return;
       renderSessionsTab(panels.sessions, handleAction);
       lastTabSig = { tab: 'sessions', sig };

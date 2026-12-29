@@ -34,8 +34,131 @@
   let listSearchTimer = null;
   let stepSearchTimer = null;
   let loadingEarlierSteps = false;
+  let headerDisclosureConvId = '';
+  let headerThinkingOpen = false;
+  let headerHistoryOpen = false;
 
   const OPEN_ICON = `<svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M7 3.5H4.2a1 1 0 0 0-1 1v7.3a1 1 0 0 0 1 1h7.3a1 1 0 0 0 1-1V9"/><path d="M9.5 3h3.5v3.5M13 3L7.5 8.5"/></svg>`;
+
+  function checklistStatusIcon(status, isWorking) {
+    if (status === 'done') {
+      return `<svg class="check-icon done" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="m5.5 8.2 1.7 1.7 3.4-3.6"/></svg>`;
+    }
+    if (status === 'in_progress') {
+      return `<svg class="check-icon in-progress${isWorking ? ' pulse' : ''}" viewBox="0 0 16 16" aria-hidden="true"><circle cx="5.4" cy="5.4" r="1.45" class="fill"/><circle cx="10.6" cy="5.4" r="1.45" class="fill"/><circle cx="5.4" cy="10.6" r="1.45" class="fill"/><circle cx="10.6" cy="10.6" r="1.45" class="fill"/></svg>`;
+    }
+    if (status === 'failed') {
+      return `<svg class="check-icon failed" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="m5.8 5.8 4.4 4.4m0-4.4-4.4 4.4"/></svg>`;
+    }
+    if (status === 'skipped') {
+      return `<svg class="check-icon skipped" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M5.4 8h5.2"/></svg>`;
+    }
+    return `<svg class="check-icon pending" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.6"/></svg>`;
+  }
+
+  function renderChecklistItemsHtml(items, isWorking) {
+    if (!Array.isArray(items) || !items.length) return '';
+    return (
+      `<ul class="live-checklist-list">` +
+      items.map((item) => {
+        const st = item?.status || 'pending';
+        return (
+          `<li class="live-check-item st-${esc(st)}">` +
+          checklistStatusIcon(st, isWorking) +
+          `<span class="live-check-title">${esc(item?.title || '')}</span>` +
+          `</li>`
+        );
+      }).join('') +
+      `</ul>`
+    );
+  }
+
+  function renderLiveChecklistCard(snap) {
+    const cl = snap.checklist;
+    const focus = snap.liveFocus;
+    const thinking = snap.latestThinking;
+    const history = Array.isArray(snap.checklistHistory) ? snap.checklistHistory : [];
+    if (!cl && !focus) return '';
+
+    const isWorking = snap.status === 'working';
+    const hasCl = Boolean(cl && Array.isArray(cl.items) && cl.items.length);
+    const allDone = hasCl && cl.done === cl.total;
+    const pct = hasCl && cl.total > 0 ? Math.round((cl.done / cl.total) * 100) : 0;
+
+    let focusBarHtml = '';
+    if (focus?.text || hasCl) {
+      const label = focus?.text || (allDone ? 'All steps completed' : cl.currentTitle || 'Task progress');
+      const leadIcon = isWorking
+        ? `<span class="state-dot working"></span>`
+        : checklistStatusIcon('done', false);
+      const countPill = hasCl
+        ? `<span class="badge checklist-pill mono ${allDone ? 'done' : cl.inProgress > 0 ? 'live' : ''}">${cl.done}/${cl.total}</span>`
+        : '';
+      const stepRef = (cl?.stepIndex ?? focus?.stepIndex);
+      focusBarHtml =
+        `<div class="live-focus-bar">` +
+        leadIcon +
+        `<span class="live-focus-text" title="${esc(label)}">${esc(label)}${!isWorking && focus?.text ? ` <span class="live-focus-state">finished</span>` : ''}</span>` +
+        `<span class="spacer"></span>` +
+        countPill +
+        (Number.isFinite(stepRef) && stepRef > 0 ? `<span class="muted mono" style="font-size:10px">#${stepRef}</span>` : '') +
+        `</div>`;
+    }
+
+    const progressHtml = hasCl
+      ? `<div class="live-checklist-progress" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100">` +
+        `<div class="live-checklist-progress-fill ${allDone ? 'done' : ''}" style="width:${pct}%"></div>` +
+        `</div>`
+      : '';
+
+    const boxHtml = hasCl
+      ? `<div class="live-checklist-box">${renderChecklistItemsHtml(cl.items, isWorking)}</div>`
+      : '';
+
+    let thinkingHtml = '';
+    if (thinking && thinking.text) {
+      const dur = thinking.durationMs > 0 ? fmtDuration(thinking.durationMs) : '';
+      thinkingHtml =
+        `<details class="live-thinking-inline" data-header-toggle="thinking"${headerThinkingOpen ? ' open' : ''}>` +
+        `<summary>` +
+        `<span class="live-think-lbl">Thinking</span>` +
+        (dur ? `<span class="muted mono" style="font-size:10.5px">${esc(dur)}</span>` : '') +
+        (thinking.title && thinking.title !== 'Thinking' ? `<span class="live-think-title">· ${esc(thinking.title)}</span>` : '') +
+        `</summary>` +
+        `<pre class="step-think-pre">${esc(thinking.text)}</pre>` +
+        `</details>`;
+    }
+
+    let historyHtml = '';
+    if (history.length > 0) {
+      historyHtml =
+        `<details class="live-checklist-history" data-header-toggle="history"${headerHistoryOpen ? ' open' : ''}>` +
+        `<summary>Previous checklists (${history.length})</summary>` +
+        `<div class="live-history-list">` +
+        history.map((h) => (
+          `<div class="live-history-item">` +
+          `<div class="live-history-head">` +
+          `<span class="badge checklist-pill mono ${h.done === h.total ? 'done' : ''}">${h.done}/${h.total}</span>` +
+          `<span class="live-history-title">${esc(h.currentTitle || (h.items?.[0]?.title || 'Checklist'))}</span>` +
+          (Number.isFinite(h.stepIndex) && h.stepIndex > 0 ? `<span class="muted mono" style="font-size:10px">#${h.stepIndex}</span>` : '') +
+          `</div>` +
+          renderChecklistItemsHtml(h.items || [], false) +
+          `</div>`
+        )).join('') +
+        `</div>` +
+        `</details>`;
+    }
+
+    return (
+      `<div class="live-checklist-wrap">` +
+      focusBarHtml +
+      progressHtml +
+      boxHtml +
+      thinkingHtml +
+      historyHtml +
+      `</div>`
+    );
+  }
 
   function statusLabel(st) {
     if (st === 'working') return 'Running';
@@ -100,11 +223,12 @@
         ? `<button type="button" class="agent-act-btn" data-open-conv="${esc(s.id)}" title="Open in Antigravity" style="width:19px;height:19px">${OPEN_ICON}</button>`
         : '') +
       `</div>` +
-      (s.status === 'working' && s.activity
-        ? `<div class="session-item-activity activity-shimmer">${esc(s.activity)}</div>`
+      (s.status === 'working' && (s.checklist?.currentTitle || s.focus || s.activity)
+        ? `<div class="session-item-activity activity-shimmer">${esc(s.checklist?.currentTitle || s.focus || s.activity)}</div>`
         : '') +
       `<div class="session-item-meta">` +
       `<span class="mono">${fmtNum(s.steps)}s</span>` +
+      (s.checklist ? `<span class="badge checklist-pill mono ${s.checklist.done === s.checklist.total ? 'done' : s.checklist.inProgress > 0 ? 'live' : ''}" style="padding:0 5px;font-size:9.2px" title="${esc(s.checklist.currentTitle || 'Checklist')}">${s.checklist.done}/${s.checklist.total}</span>` : '') +
       (s.isBtw && s.forkStepIndex > 0 ? `<span class="mono muted" title="Forked at step #${s.forkStepIndex}">@${s.forkStepIndex}</span>` : '') +
       (showProjectChip && s.projectName ? `<span class="badge" style="padding:0 5px;font-size:9.5px">${esc(s.projectName)}</span>` : '') +
       (s.modelLabel ? `<span class="badge model" style="padding:0 5px;font-size:9.5px">${esc(s.modelLabel)}</span>` : '') +
@@ -259,11 +383,19 @@
     if (!slot) return;
     const snap = state.sessionSnap;
     if (!snap) {
+      headerDisclosureConvId = '';
+      headerThinkingOpen = false;
+      headerHistoryOpen = false;
       slot.innerHTML =
         `<div class="card session-header-card">` +
         `<p class="muted" style="text-align:center;padding:18px 0">Select a conversation on the left to inspect its live steps.</p>` +
         `</div>`;
       return;
+    }
+    if (snap.sessionId !== headerDisclosureConvId) {
+      headerDisclosureConvId = snap.sessionId;
+      headerThinkingOpen = false;
+      headerHistoryOpen = false;
     }
 
     const st = snap.stats || {};
@@ -302,10 +434,11 @@
           `<strong>@${esc(w.role || w.id.slice(0, 8))}</strong>` +
           `<span class="badge done" style="height:18px;font-size:9.5px;padding:0 6px">${w.kind === 'swarm-worker' ? 'swarm worker' : 'subagent'}</span>` +
           `<span class="muted mono" style="font-size:10.5px">${fmtNum(w.steps)} steps</span>` +
+          (w.checklist ? `<span class="badge checklist-pill mono ${w.checklist.done === w.checklist.total ? 'done' : w.checklist.inProgress > 0 ? 'live' : ''}" style="height:17px;font-size:9.2px;padding:0 5px">${w.checklist.done}/${w.checklist.total}</span>` : '') +
           `<span class="spacer"></span>` +
           `<span class="active-worker-cta">Inspect steps →</span>` +
           `</div>` +
-          (w.activity ? `<div class="active-worker-act activity-shimmer">${esc(w.activity)}</div>` : '') +
+          ((w.checklist?.currentTitle || w.focus || w.activity) ? `<div class="active-worker-act activity-shimmer">${esc(w.checklist?.currentTitle || w.focus || w.activity)}</div>` : '') +
           `</button>`
         )).join('') +
         `</div>`
@@ -386,12 +519,20 @@
       `<div class="session-kpi"><div class="val mono" style="font-size:12px">${esc(st.latestModel || '—')}</div><div class="lbl">Model</div></div>` +
       `</div>` +
       activeWorkersBannerHtml +
+      renderLiveChecklistCard(snap) +
       btwThreadsHtml +
       toolsHtml +
       subagentsHtml +
       tasksHtml +
       artifactsHtml +
       `</div>`;
+
+    slot.querySelectorAll('details[data-header-toggle]').forEach((el) => {
+      el.addEventListener('toggle', () => {
+        if (el.dataset.headerToggle === 'thinking') headerThinkingOpen = el.open;
+        else if (el.dataset.headerToggle === 'history') headerHistoryOpen = el.open;
+      });
+    });
   }
 
   function renderStepCard(st, sessionId) {
@@ -401,7 +542,7 @@
         `<div class="step-head" style="margin-bottom:0">` +
         `<span class="step-index mono">#${st.index}</span>` +
         `<span class="badge step-cat-badge tool" style="font-size:9.5px">${esc(st.toolName)}</span>` +
-        `<span class="muted" style="font-size:10.5px">OK</span>` +
+        `<span class="muted step-meta-sum" title="${esc(st.toolSummary || 'OK')}">${esc(st.toolSummary || 'OK')}</span>` +
         `<span class="spacer"></span>` +
         (st.ts ? `<span class="muted mono" style="font-size:10px">${esc(fmtClockOnly(st.ts))}</span>` : '') +
         `</div>` +
@@ -426,7 +567,15 @@
     const toolCallsHtml = (st.toolCalls || []).length
       ? `<div class="step-tool-calls">` +
         st.toolCalls.map((tc) => (
-          tc.argsPreview
+          Array.isArray(tc.checklist) && tc.checklist.length
+            ? `<details class="step-checklist-details">` +
+              `<summary class="tool-call-badge mono" title="${esc(tc.summary || tc.name)}">` +
+              `<strong>${esc(tc.name)}</strong>` +
+              (tc.summary ? `<span class="tc-sum">${esc(tc.summary)}</span>` : '') +
+              `</summary>` +
+              renderChecklistItemsHtml(tc.checklist, false) +
+              `</details>`
+            : tc.argsPreview
             ? `<details class="tool-call-details">` +
               `<summary class="tool-call-badge mono" title="${esc(tc.summary || tc.name)}">` +
               `<strong>${esc(tc.name)}</strong>` +

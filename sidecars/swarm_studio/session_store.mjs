@@ -22,8 +22,10 @@ import {
   isValidId,
   okBrainFile,
   oneLine,
+  parseChecklistSteps,
   safeReaddir,
   statOf,
+  summarizeChecklist,
   summarizeTranscript,
   thinkingHeading,
   transcriptPath,
@@ -410,6 +412,8 @@ function readLiveSwarmWorkers(appData, convId, now = Date.now()) {
       status,
       steps: wTr.steps || 0,
       activity: wTr.activity || oneLine(entry.task || '', 90),
+      checklist: wTr.checklistSummary || null,
+      focus: wTr.focus || '',
       modelLabel: humanizeModel(entry.model || ''),
       updatedAt: wTr.mtime || 0,
     };
@@ -748,6 +752,8 @@ export async function listSessions({
       forkStepIndex,
       activity,
       activityKind,
+      checklist: tr?.checklistSummary || null,
+      focus: tr?.focus || '',
       activeWorkersCount,
       liveWorkersCount,
       modelLabel,
@@ -1026,6 +1032,10 @@ function parseSessionTranscript(appData, convId, st) {
   let firstStepIndex = -1;
   let prevTs = 0;
   let fallbackTitle = '';
+  let checklist = null;
+  const checklistRuns = [];
+  let liveFocus = null;
+  let latestThinking = null;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
@@ -1106,8 +1116,37 @@ function parseSessionTranscript(appData, convId, st) {
         if (!name) continue;
         totalToolCalls++;
         toolFreq.set(name, (toolFreq.get(name) || 0) + 1);
-        const summary = describeToolCall(tc);
         const args = tc.args && typeof tc.args === 'object' ? tc.args : {};
+        if (name === 'update_steps') {
+          const parsedItems = parseChecklistSteps(args.steps);
+          if (parsedItems.length > 0) {
+            const sum = summarizeChecklist(parsedItems);
+            checklist = { items: parsedItems, ...sum, stepIndex, ts };
+            const runKey = parsedItems.map((x) => x.title).join('\n');
+            if (checklistRuns.length > 0 && checklistRuns[checklistRuns.length - 1].key === runKey) {
+              checklistRuns[checklistRuns.length - 1].checklist = checklist;
+            } else {
+              checklistRuns.push({ key: runKey, checklist });
+              if (checklistRuns.length > 8) checklistRuns.shift();
+            }
+            callBadges.push({
+              name,
+              summary: `${sum.done}/${sum.total}${sum.currentTitle ? ` · ${sum.currentTitle}` : ''}`,
+              role: '',
+              argsPreview: '',
+              checklist: parsedItems,
+            });
+            continue;
+          }
+        } else if (name === 'update_focus') {
+          const focusText = oneLine(unquote(args.focus), 140);
+          if (focusText) {
+            liveFocus = { text: focusText, stepIndex, ts };
+            callBadges.push({ name, summary: focusText, role: '', argsPreview: '' });
+            continue;
+          }
+        }
+        const summary = describeToolCall(tc);
         callBadges.push({
           name,
           summary: summary && summary !== name ? summary : '',
@@ -1119,6 +1158,9 @@ function parseSessionTranscript(appData, convId, st) {
       const thinking = typeof step.thinking === 'string' ? clipText(step.thinking.trim(), STEP_THINKING_CAP) : '';
       const thinkTitle = thinkingHeading(step.thinking || '');
       const text = typeof step.content === 'string' ? clipText(step.content.trim(), STEP_TEXT_CAP) : '';
+      if (thinking) {
+        latestThinking = { title: thinkTitle || 'Thinking', text: thinking, stepIndex, ts, durationMs };
+      }
 
       steps.push({
         index: stepIndex,
@@ -1274,12 +1316,20 @@ function parseSessionTranscript(appData, convId, st) {
     .slice(0, 10)
     .map(([name, count]) => ({ name, count }));
 
+  const checklistHistory = checklistRuns.length > 1
+    ? checklistRuns.slice(0, -1).reverse().slice(0, 6).map((r) => r.checklist)
+    : [];
+
   const entry = {
     key,
     fallbackTitle,
     truncatedHead,
     firstStepIndex: firstStepIndex >= 0 ? firstStepIndex : 0,
     steps,
+    checklist,
+    checklistHistory,
+    liveFocus,
+    latestThinking,
     subagentMeta: [...subagentMap.values()],
     stats: {
       totalSteps: Math.max(steps.length, maxStepIndex + 1),
@@ -1451,6 +1501,10 @@ export async function getSessionSnapshot(convId, {
     activityKind,
     activeWorkerName,
     stats,
+    checklist: parsed.checklist || null,
+    checklistHistory: parsed.checklistHistory || [],
+    liveFocus: parsed.liveFocus || null,
+    latestThinking: parsed.latestThinking || null,
     subagents,
     subagentsTotal: subagentsAll.length,
     btwThreads,

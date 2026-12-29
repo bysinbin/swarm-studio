@@ -434,11 +434,76 @@ function extractSeqRefs(text, selfSeq, maxSeq) {
 // Transcript tail reading & activity summarization
 // ---------------------------------------------------------------------------
 
+const VALID_STEP_STATUSES = new Set(['pending', 'in_progress', 'done', 'skipped', 'failed']);
+
+function parseChecklistSteps(raw) {
+  let list = raw;
+  if (typeof list === 'string') {
+    const trimmed = list.trim();
+    if (!trimmed) return [];
+    try {
+      list = JSON.parse(trimmed);
+      if (typeof list === 'string') {
+        list = JSON.parse(list);
+      }
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const title = oneLine(typeof item.title === 'string' ? item.title : '', 160);
+    if (!title) continue;
+    const rawStatus = typeof item.status === 'string' ? item.status.trim().toLowerCase() : 'pending';
+    const status = VALID_STEP_STATUSES.has(rawStatus) ? rawStatus : 'pending';
+    out.push({ title, status });
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
+function summarizeChecklist(items) {
+  if (!Array.isArray(items) || !items.length) return null;
+  let done = 0;
+  let inProgress = 0;
+  let failed = 0;
+  let skipped = 0;
+  let currentTitle = '';
+  let firstPending = '';
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    if (item.status === 'done') done++;
+    else if (item.status === 'in_progress') {
+      inProgress++;
+      if (!currentTitle) currentTitle = item.title || '';
+    } else if (item.status === 'failed') failed++;
+    else if (item.status === 'skipped') skipped++;
+    else if (!firstPending) firstPending = item.title || '';
+  }
+  const total = items.length;
+  if (!currentTitle) {
+    if (done === total) currentTitle = 'All steps completed';
+    else if (firstPending) currentTitle = firstPending;
+  }
+  return { done, inProgress, failed, skipped, total, currentTitle };
+}
+
 function describeToolCall(tc) {
   const name = tc?.name || '';
   if (!name) return '';
   if (BOARD_ACTIVITY[name]) return BOARD_ACTIVITY[name];
   const args = tc.args && typeof tc.args === 'object' ? tc.args : {};
+  if (name === 'update_focus' && args.focus) {
+    return oneLine(unquote(args.focus), 72);
+  }
+  if (name === 'update_steps' && args.steps) {
+    const sum = summarizeChecklist(parseChecklistSteps(args.steps));
+    if (sum) {
+      return `Steps ${sum.done}/${sum.total}${sum.currentTitle ? ` · ${oneLine(sum.currentTitle, 52)}` : ''}`;
+    }
+  }
   const summary = unquote(args.toolSummary) || unquote(args.toolAction);
   if (summary) return oneLine(summary, 72);
   const path = unquote(args.Path || args.AbsolutePath || args.TargetFile);
@@ -627,7 +692,32 @@ function summarizeLines(lines, mtime, isPartial) {
   }
   const idle = turnEnded(lines);
   const bgCommands = idle ? backgroundCommands(lines) : [];
-  return { steps, activity, activityKind, last, idle, mtime, bgCommands, bounded };
+  let checklistSummary = null;
+  let focus = '';
+  for (let i = lines.length - 1; i >= 0 && (!checklistSummary || !focus); i--) {
+    const line = lines[i];
+    const hasSteps = !checklistSummary && line.includes('"update_steps"');
+    const hasFocus = !focus && line.includes('"update_focus"');
+    if (!hasSteps && !hasFocus) continue;
+    let step;
+    try {
+      step = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!step || step.type !== 'PLANNER_RESPONSE' || !Array.isArray(step.tool_calls)) continue;
+    for (let j = step.tool_calls.length - 1; j >= 0; j--) {
+      const tc = step.tool_calls[j];
+      if (!tc) continue;
+      if (hasSteps && !checklistSummary && tc.name === 'update_steps') {
+        checklistSummary = summarizeChecklist(parseChecklistSteps(tc.args?.steps));
+      } else if (hasFocus && !focus && tc.name === 'update_focus') {
+        const f = oneLine(unquote(tc.args?.focus), 100);
+        if (f) focus = f;
+      }
+    }
+  }
+  return { steps, activity, activityKind, last, idle, mtime, bgCommands, bounded, checklistSummary, focus };
 }
 
 function readUndeliveredStop(appData, path) {
@@ -673,6 +763,8 @@ const NO_TRANSCRIPT = {
   mtime: 0,
   bgCommands: [],
   background: false,
+  checklistSummary: null,
+  focus: '',
   key: 'none',
 };
 
@@ -1480,8 +1572,10 @@ export {
   isUiOnlySystemMessage,
   okBrainFile,
   oneLine,
+  parseChecklistSteps,
   safeReaddir,
   statOf,
+  summarizeChecklist,
   summarizeTranscript,
   thinkingHeading,
   transcriptPath,
