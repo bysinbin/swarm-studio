@@ -1210,20 +1210,244 @@
     });
   }
 
+  // ---------------------------------------------------------------------------
+  // 7. Native Workspace /btw Drawer & Structured `agy` Stream-JSON Runner
+  // ---------------------------------------------------------------------------
+
+  let btwState = {
+    turns: [], // [{ question, runId, run }]
+    activeRunId: '',
+    conversationId: '',
+    cwd: '',
+    model: '',
+    timer: null,
+  };
+  let activeChatTimers = new Map();
+
+  function renderBtwDrawer() {
+    const drawer = document.getElementById('btw-drawer');
+    const body = document.getElementById('btw-body');
+    const titleEl = document.getElementById('btw-title');
+    const modelEl = document.getElementById('btw-model-pill');
+    const statusEl = document.getElementById('btw-status-pill');
+    const stopBtn = document.getElementById('btw-stop-btn');
+    const openBtn = document.getElementById('btw-open-conv-btn');
+    const metaEl = document.getElementById('btw-meta');
+    if (!drawer || !body) return;
+
+    const latestTurn = btwState.turns[btwState.turns.length - 1] || null;
+    const latestRun = latestTurn?.run || null;
+    const isRunning = Boolean(latestRun?.running);
+
+    if (titleEl) titleEl.textContent = btwState.turns[0]?.question?.slice(0, 72) || 'Side question';
+    if (modelEl) {
+      const m = latestRun?.model || btwState.model || '';
+      modelEl.textContent = m;
+      modelEl.classList.toggle('hidden', !m);
+    }
+    if (statusEl) {
+      statusEl.textContent = isRunning ? 'Streaming…' : (latestRun?.status === 'ERROR' ? 'Error' : latestRun?.status === 'CANCELED' ? 'Stopped' : 'Done');
+      statusEl.className = `badge ${isRunning ? 'live' : latestRun?.status === 'ERROR' ? 'blocked' : 'done'}`;
+    }
+    stopBtn?.classList.toggle('hidden', !isRunning);
+    openBtn?.classList.toggle('hidden', !btwState.conversationId);
+
+    const html = btwState.turns.map((t) => {
+      const r = t.run || {};
+      const md = r.text
+        ? (typeof SS.renderMarkdown === 'function' ? SS.renderMarkdown(r.text) : `<pre>${esc(r.text)}</pre>`)
+        : '';
+      const activeHint = r.running
+        ? `<div class="btw-thinking-line"><span class="state-dot working"></span><span class="activity-shimmer">${esc(r.activeTool ? `Running ${r.activeTool}…` : (r.activeStepType === 'starting' ? 'Starting agy…' : 'Thinking…'))}</span></div>`
+        : '';
+      const errBox = r.error ? `<div class="step-error-box mono" style="margin-top:6px">${esc(r.error)}</div>` : '';
+      const toolRow = Array.isArray(r.toolsUsed) && r.toolsUsed.length
+        ? `<div class="btw-tools">${r.toolsUsed.map((tn) => `<span class="badge mono" style="font-size:9.5px">${esc(tn)}</span>`).join('')}</div>`
+        : '';
+      return (
+        `<div class="btw-turn">` +
+        `<div class="btw-q">${esc(t.question)}</div>` +
+        `<div class="btw-a msg-body">${md}${activeHint}${errBox}${toolRow}</div>` +
+        `</div>`
+      );
+    }).join('');
+    body.innerHTML = html || `<p class="muted" style="font-size:12px;margin:0">Ask a quick side question without opening a terminal.</p>`;
+    body.scrollTop = body.scrollHeight;
+
+    if (metaEl) {
+      const u = latestRun?.usage || {};
+      const parts = [];
+      if (latestRun?.durationSec > 0) parts.push(`${latestRun.durationSec.toFixed(1)}s`);
+      if (u.total_tokens) parts.push(`${Math.round(u.total_tokens).toLocaleString()} tok`);
+      else if (u.input_tokens || u.output_tokens) parts.push(`${(u.input_tokens || 0) + (u.output_tokens || 0)} tok`);
+      metaEl.textContent = parts.join(' · ');
+    }
+  }
+
+  function stopBtwPoll() {
+    if (btwState.timer) {
+      clearInterval(btwState.timer);
+      btwState.timer = null;
+    }
+  }
+
+  function closeBtwDrawer() {
+    stopBtwPoll();
+    document.getElementById('btw-drawer')?.classList.add('hidden');
+  }
+
+  async function pollBtwRun(runId) {
+    try {
+      const res = await apiGet(`/api/agy/turn?id=${encodeURIComponent(runId)}`);
+      if (!res?.run) return;
+      const turn = btwState.turns.find((t) => t.runId === runId);
+      if (turn) turn.run = res.run;
+      if (res.run.conversationId) btwState.conversationId = res.run.conversationId;
+      renderBtwDrawer();
+      if (res.run.done) {
+        stopBtwPoll();
+        agyCallbacks.onAgySessionsChanged?.({});
+      }
+    } catch {
+      stopBtwPoll();
+    }
+  }
+
+  async function askBtwInWorkspace({ question = '', cwd = '', contextTitle = '', contextSnippet = '', model = '', conversationId = '', append = false } = {}) {
+    const q = String(question || '').trim();
+    if (!q) return;
+    const drawer = document.getElementById('btw-drawer');
+    if (drawer) drawer.classList.remove('hidden');
+
+    if (!append) {
+      stopBtwPoll();
+      btwState.turns = [];
+      btwState.conversationId = conversationId || '';
+      btwState.cwd = cwd || '';
+      btwState.model = model || '';
+    }
+    const turn = { question: q, runId: '', run: { running: true, activeStepType: 'starting', text: '', toolsUsed: [] } };
+    btwState.turns.push(turn);
+    renderBtwDrawer();
+
+    try {
+      const res = await apiPost('/api/btw/ask', {
+        question: q,
+        cwd: append ? btwState.cwd : cwd,
+        contextTitle: append ? '' : contextTitle,
+        contextSnippet: append ? '' : contextSnippet,
+        model: append ? btwState.model : model,
+        conversationId: append ? btwState.conversationId : conversationId,
+      });
+      if (!res?.ok || !res.run?.runId) {
+        turn.run = { running: false, done: true, status: 'ERROR', error: res?.error || 'Could not start /btw turn' };
+        renderBtwDrawer();
+        return;
+      }
+      turn.runId = res.run.runId;
+      turn.run = res.run;
+      btwState.activeRunId = res.run.runId;
+      if (res.run.conversationId) btwState.conversationId = res.run.conversationId;
+      renderBtwDrawer();
+      stopBtwPoll();
+      btwState.timer = setInterval(() => pollBtwRun(turn.runId), 260);
+    } catch (err) {
+      turn.run = { running: false, done: true, status: 'ERROR', error: err?.message || '/btw request failed' };
+      renderBtwDrawer();
+    }
+  }
+
+  function wireBtwDrawerEvents() {
+    document.getElementById('btw-close-btn')?.addEventListener('click', closeBtwDrawer);
+    document.getElementById('btw-stop-btn')?.addEventListener('click', async () => {
+      if (!btwState.activeRunId) return;
+      try { await apiPost('/api/agy/turn/stop', { id: btwState.activeRunId }); } catch { /* ignore */ }
+      pollBtwRun(btwState.activeRunId);
+    });
+    document.getElementById('btw-open-conv-btn')?.addEventListener('click', () => {
+      const cid = btwState.conversationId;
+      if (!cid) return;
+      closeBtwDrawer();
+      agyCallbacks.onAgySessionsChanged?.({ selectSessionId: cid });
+    });
+    const sendFollowup = () => {
+      const inp = document.getElementById('btw-followup-input');
+      const val = (inp?.value || '').trim();
+      if (!val) return;
+      inp.value = '';
+      askBtwInWorkspace({ question: val, append: Boolean(btwState.conversationId) });
+    };
+    document.getElementById('btw-followup-send')?.addEventListener('click', sendFollowup);
+    document.getElementById('btw-followup-input')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        sendFollowup();
+      }
+    });
+  }
+
+  function watchStreamRun(runId, { onUpdate = null, onDone = null } = {}) {
+    if (!runId) return;
+    if (activeChatTimers.has(runId)) clearInterval(activeChatTimers.get(runId));
+    const tick = async () => {
+      try {
+        const res = await apiGet(`/api/agy/turn?id=${encodeURIComponent(runId)}`);
+        if (!res?.run) return;
+        state.activeStreamRun = res.run;
+        onUpdate?.(res.run);
+        if (res.run.done) {
+          const t = activeChatTimers.get(runId);
+          if (t) { clearInterval(t); activeChatTimers.delete(runId); }
+          onDone?.(res.run);
+          setTimeout(() => {
+            if (state.activeStreamRun?.runId === runId && state.activeStreamRun.done) {
+              state.activeStreamRun = null;
+              onDone?.(res.run);
+            }
+          }, 900);
+        }
+      } catch {
+        const t = activeChatTimers.get(runId);
+        if (t) { clearInterval(t); activeChatTimers.delete(runId); }
+      }
+    };
+    tick();
+    activeChatTimers.set(runId, setInterval(tick, 280));
+  }
+
+  async function startNativeAgyTurn({ prompt = '', cwd = '', conversationId = '', model = '', mode = '', effort = '', attachments = [], onUpdate = null, onDone = null } = {}) {
+    const res = await apiPost('/api/agy/turn', { prompt, cwd, conversationId, model, mode, effort, attachments });
+    if (!res?.ok || !res.run?.runId) {
+      throw new Error(res?.error || 'Could not start agy streaming turn');
+    }
+    state.activeStreamRun = res.run;
+    onUpdate?.(res.run);
+    watchStreamRun(res.run.runId, { onUpdate, onDone });
+    return res.run;
+  }
+
+  async function stopNativeAgyTurn(runId) {
+    if (!runId) return;
+    try { await apiPost('/api/agy/turn/stop', { id: runId }); } catch { /* ignore */ }
+  }
+
   function initAgyExtras({ onProjectsChanged, onBridgeChanged, onAgySessionsChanged } = {}) {
     agyCallbacks.onProjectsChanged = onProjectsChanged || null;
     agyCallbacks.onBridgeChanged = onBridgeChanged || null;
     agyCallbacks.onAgySessionsChanged = onAgySessionsChanged || null;
     wireAgyModalEvents();
     wireNewProjectModalEvents();
+    wireBtwDrawerEvents();
     initBridgePopover();
     initUsagePopover();
   }
 
   Object.assign(SS, {
     ansiToHtml,
+    askBtwInWorkspace,
     attachSlashPalette,
     closeAgyModal,
+    closeBtwDrawer,
     closeNewProjectModal,
     closeSlashPalette,
     closeUsagePopover,
@@ -1242,7 +1466,10 @@
     renderAttachmentChips,
     renderUsageWidget,
     startAgyForConversation,
+    startNativeAgyTurn,
+    stopNativeAgyTurn,
     uploadFilesToServer,
+    watchStreamRun,
     wireDropAndPaste,
   });
 })();

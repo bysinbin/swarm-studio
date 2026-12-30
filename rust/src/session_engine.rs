@@ -1,4 +1,5 @@
 use crate::agy_pty::AgyManager;
+use crate::agy_stream::AgyStreamManager;
 use crate::brain::{
     brain_path, describe_tool_call, find_app_data_dirs, format_attachments_suffix,
     get_cached_conv_meta, get_cached_project, humanize_model, hydrate_meta_cache,
@@ -1713,7 +1714,12 @@ pub async fn create_session(payload: &Value, bridge: &BridgeClient) -> (u16, Val
     }
 }
 
-pub async fn send_session_message(payload: &Value, bridge: &BridgeClient, agy: &AgyManager) -> (u16, Value) {
+pub async fn send_session_message(
+    payload: &Value,
+    bridge: &BridgeClient,
+    agy: &AgyManager,
+    streams: &AgyStreamManager,
+) -> (u16, Value) {
     let conv_id = payload.get("conversationId").and_then(|v| v.as_str()).unwrap_or("").trim();
     let msg = payload.get("message").and_then(|v| v.as_str()).unwrap_or("").trim();
     let model = payload.get("model").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -1756,26 +1762,38 @@ pub async fn send_session_message(payload: &Value, bridge: &BridgeClient, agy: &
             return resp;
         }
         if conversation_source(conv_id) == Some("cli") {
-            if let Some(agy_bin) = crate::brain::find_agy_binary() {
-                let mut cmd = std::process::Command::new(&agy_bin);
-                cmd.arg("--conversation").arg(conv_id).arg("-p").arg(&full_msg);
-                if matches!(model, "flash_lite" | "flash" | "pro") {
-                    cmd.arg("--model").arg(model);
-                }
-                cmd.stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null());
-                #[cfg(windows)]
-                {
-                    use std::os::windows::process::CommandExt;
-                    const CREATE_NO_WINDOW: u32 = 0x08000000;
-                    cmd.creation_flags(CREATE_NO_WINDOW);
-                }
-                return match cmd.spawn() {
-                    Ok(_) => (200, json!({ "ok": true, "mode": "agy-cli" })),
-                    Err(e) => (502, json!({ "ok": false, "error": format!("Failed to invoke agy CLI: {}", e) })),
-                };
+            let ws_cwd = get_cached_conv_meta(conv_id)
+                .map(|m| get_cached_project(&m.project_id).workspace_path)
+                .unwrap_or_default();
+            let (code, val) = streams.start_turn(
+                "chat",
+                &full_msg,
+                msg,
+                &ws_cwd,
+                conv_id,
+                model,
+                "",
+                "",
+                false,
+            );
+            if code == 200 {
+                let run_id = val
+                    .get("run")
+                    .and_then(|r| r.get("runId"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                return (
+                    200,
+                    json!({
+                        "ok": true,
+                        "mode": "agy-stream",
+                        "runId": run_id,
+                        "run": val.get("run").cloned().unwrap_or(Value::Null),
+                    }),
+                );
             }
+            return (code, val);
         }
         return (503, json!({
             "ok": false,

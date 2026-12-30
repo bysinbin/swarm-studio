@@ -11,7 +11,7 @@
  */
 import { execFile } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { networkInterfaces } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -592,6 +592,21 @@ async function startSidecar() {
   process.on('exit', clearLocalBridgeFile);
   process.on('SIGINT', () => { clearLocalBridgeFile(); process.exit(0); });
   process.on('SIGTERM', () => { clearLocalBridgeFile(); process.exit(0); });
+
+  const selfFile = fileURLToPath(import.meta.url);
+  let bootMtime = 0;
+  try { bootMtime = statSync(selfFile).mtimeMs; } catch { /* ignore */ }
+  const selfWatch = setInterval(() => {
+    try {
+      const next = statSync(selfFile).mtimeMs;
+      if (bootMtime && next && next !== bootMtime) {
+        console.log('[swarm-studio] main.mjs updated on disk, restarting sidecar cleanly');
+        stopBridgeInternal();
+        process.exit(0);
+      }
+    } catch { /* ignore */ }
+  }, 5000);
+  selfWatch.unref?.();
 
   const autoRes = await startBridgeInternal({ port: 4790, lan: false, tryRange: true });
   if (autoRes.ok) {

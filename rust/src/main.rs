@@ -2,6 +2,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "console")]
 
 mod agy_pty;
+mod agy_stream;
 mod brain;
 mod bridge_client;
 mod session_engine;
@@ -9,6 +10,7 @@ mod swarm_engine;
 mod tray;
 
 use agy_pty::{open_login_console, AgyManager};
+use agy_stream::AgyStreamManager;
 use bridge_client::BridgeClient;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Query, Request, State};
@@ -107,6 +109,7 @@ struct AppState {
     lan_urls: Vec<String>,
     web_dir: Option<PathBuf>,
     agy: AgyManager,
+    streams: AgyStreamManager,
     bridge: BridgeClient,
 }
 
@@ -417,7 +420,76 @@ async fn h_create_session(State(st): State<Arc<AppState>>, Json(body): Json<Valu
 }
 
 async fn h_send_message(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
-    let (code, val) = send_session_message(&body, &st.bridge, &st.agy).await;
+    let (code, val) = send_session_message(&body, &st.bridge, &st.agy, &st.streams).await;
+    json_status(code, val)
+}
+
+async fn h_btw_ask(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
+    let question = body.get("question").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if question.is_empty() {
+        return json_status(400, json!({ "ok": false, "error": "Question cannot be empty." }));
+    }
+    let cwd = body.get("cwd").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let conv_id = body.get("conversationId").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let model = body.get("model").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let ctx_title = body.get("contextTitle").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let ctx_snippet = body.get("contextSnippet").and_then(|v| v.as_str()).unwrap_or("").trim();
+
+    let prompt_for_agy = if conv_id.is_empty() && (!ctx_title.is_empty() || !ctx_snippet.is_empty()) {
+        let mut p = String::from(
+            "[Parallel /btw side question — answer concisely and directly without modifying files unless explicitly asked.]\n",
+        );
+        if !ctx_title.is_empty() {
+            p.push_str(&format!("Context conversation: {}\n", ctx_title));
+        }
+        if !ctx_snippet.is_empty() {
+            let clipped: String = ctx_snippet.chars().take(1800).collect();
+            p.push_str(&format!("Recent excerpt:\n{}\n", clipped));
+        }
+        p.push_str(&format!("\nQuestion: {}", question));
+        p
+    } else {
+        question.to_string()
+    };
+
+    let (code, val) = st
+        .streams
+        .start_turn("btw", &prompt_for_agy, question, cwd, conv_id, model, "", "", true);
+    json_status(code, val)
+}
+
+async fn h_agy_turn_get(State(st): State<Arc<AppState>>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let id = q.get("id").map(|s| s.trim()).unwrap_or("");
+    if id.is_empty() {
+        let kind = q.get("kind").map(|s| s.trim()).unwrap_or("");
+        return Json(st.streams.list_runs(kind)).into_response();
+    }
+    let (code, val) = st.streams.get_run(id);
+    json_status(code, val)
+}
+
+async fn h_agy_turn_start(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
+    let prompt = body.get("prompt").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let cwd = body.get("cwd").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let conv_id = body.get("conversationId").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let model = body.get("model").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let mode = body.get("mode").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let effort = body.get("effort").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let attachments: Vec<String> = body
+        .get("attachments")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default();
+    let full_prompt = format!("{}{}", prompt, crate::brain::format_attachments_suffix(&attachments));
+    let (code, val) = st
+        .streams
+        .start_turn("chat", full_prompt.trim(), prompt, cwd, conv_id, model, mode, effort, false);
+    json_status(code, val)
+}
+
+async fn h_agy_turn_stop(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
+    let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let (code, val) = st.streams.stop_run(id);
     json_status(code, val)
 }
 
@@ -602,6 +674,9 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/bridge/autoconnect", post(h_bridge_autoconnect))
         .route("/api/agy/models", get(h_agy_models))
         .route("/api/agy/server", get(h_agy_server_status).post(h_agy_server_control))
+        .route("/api/btw/ask", post(h_btw_ask))
+        .route("/api/agy/turn", get(h_agy_turn_get).post(h_agy_turn_start))
+        .route("/api/agy/turn/stop", post(h_agy_turn_stop))
         .route("/api/slash-commands", get(h_slash_commands))
         .route("/api/usage", get(h_usage))
         .route("/api/uploads", post(h_upload))
@@ -667,6 +742,7 @@ fn main() {
     );
 
     let agy = AgyManager::new();
+    let streams = AgyStreamManager::new();
     let bridge = BridgeClient::default();
     let state = Arc::new(AppState {
         host: args.host.clone(),
@@ -675,6 +751,7 @@ fn main() {
         lan_urls: lan_urls.clone(),
         web_dir: args.web_dir,
         agy: agy.clone(),
+        streams,
         bridge,
     });
 

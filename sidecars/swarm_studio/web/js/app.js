@@ -8,9 +8,11 @@
     apiGet,
     apiPost,
     applyTheme,
+    askBtwInWorkspace,
     attachSlashPalette,
     clearMarkdownCache,
     closeAgyModal,
+    closeBtwDrawer,
     closeNewProjectModal,
     closeSlashPalette,
     closeUsagePopover,
@@ -56,10 +58,12 @@
     setIncludeConversations,
     setLastSwarmId,
     startAgyForConversation,
+    startNativeAgyTurn,
     state,
     stopReplayTimer,
     toggleReplayPlay,
     uploadFilesToServer,
+    watchStreamRun,
     wireDropAndPaste,
   } = SS;
 
@@ -1490,31 +1494,63 @@
     const target = $('nc-target')?.value || 'auto';
     const openInAg = Boolean($('nc-open-in-ag')?.checked);
 
-    const usePty = target === 'agy-pty' || (
+    const usePty = target === 'agy-pty';
+    const useStream = target === 'agy-stream' || (
       target === 'auto' &&
       !state.runtimeInfo?.lsConnected &&
-      Boolean(state.runtimeInfo?.agyPty)
+      Boolean(state.runtimeInfo?.agyInstalled)
     );
 
     if (submitBtn) {
       submitBtn.disabled = true;
-      submitBtn.textContent = usePty ? 'Starting PTY…' : 'Creating…';
+      submitBtn.textContent = usePty ? 'Starting PTY…' : useStream ? 'Starting…' : 'Creating…';
     }
     try {
-      if (usePty) {
+      if (usePty || useStream) {
         const proj = (state.projects || []).find((p) => p.id === projectId);
-        const attSuffix = ncAttachments.length
-          ? ` ${ncAttachments.map((a) => `[Attached file: ${a.path}]`).join(' ')}`
-          : '';
-        await startAgyForConversation({
+        const attPaths = ncAttachments.map((a) => a.path);
+        if (usePty) {
+          const attSuffix = attPaths.length ? ` ${attPaths.map((p) => `[Attached file: ${p}]`).join(' ')}` : '';
+          await startAgyForConversation({
+            cwd: proj?.workspacePath || '',
+            model,
+            prompt: `${prompt}${attSuffix}`.trim(),
+          });
+          ncAttachments = [];
+          renderAttachmentChips($('nc-attachments'), ncAttachments, removeNcAttachment);
+          closeNewChatModal();
+          showToast('Started live agy PTY conversation', 'ok');
+          return;
+        }
+        let switchedTo = '';
+        await startNativeAgyTurn({
           cwd: proj?.workspacePath || '',
           model,
-          prompt: `${prompt}${attSuffix}`.trim(),
+          prompt: prompt || 'Hello',
+          attachments: attPaths,
+          onUpdate: (run) => {
+            if (run?.conversationId && run.conversationId !== switchedTo) {
+              switchedTo = run.conversationId;
+              fetchSessionsList().then(() => {
+                state.activeKind = 'session';
+                switchTab('sessions');
+                selectSession(run.conversationId);
+              });
+            } else {
+              renderAll({ force: true });
+            }
+          },
+          onDone: async (run) => {
+            await fetchSessionsList();
+            if (run?.conversationId) await fetchSession(true);
+            renderAll({ force: true });
+          },
         });
         ncAttachments = [];
         renderAttachmentChips($('nc-attachments'), ncAttachments, removeNcAttachment);
         closeNewChatModal();
-        showToast('Started live agy PTY conversation', 'ok');
+        switchTab('sessions');
+        showToast('Started native agy Workspace conversation', 'ok');
         return;
       }
       const res = await apiPost('/api/sessions/create', {
@@ -1583,6 +1619,23 @@
     const text = (input?.value || '').trim();
     if (!text && !composerAttachments.length) return;
 
+    // Intercept `/btw <question>` natively in Workspace (no black terminal popup!)
+    const isRawPtyTarget = Boolean(state.sessionSnap?.isPty || state.sessionSnap?.ptyId);
+    if (!isRawPtyTarget && /^\/btw\s+/i.test(text)) {
+      const q = text.replace(/^\/btw\s+/i, '').trim();
+      if (q) {
+        const lastModel = [...(state.sessionAllSteps || [])].reverse().find((s) => s.category === 'model' && s.text);
+        input.value = '';
+        askBtwInWorkspace({
+          question: q,
+          cwd: state.sessionSnap?.workspacePath || '',
+          contextTitle: state.sessionSnap?.title || '',
+          contextSnippet: lastModel ? String(lastModel.text).slice(0, 1600) : '',
+        });
+        return;
+      }
+    }
+
     if (!window.sidecar?.agent?.sendMessage) {
       showToast('Direct messaging requires Antigravity side pane.', 'error');
       return;
@@ -1602,6 +1655,16 @@
           if (res?.mode === 'agy-pty') {
             showToast('Sent to live agy PTY', 'ok');
             if (typeof SS.pollInlinePtyNow === 'function') setTimeout(SS.pollInlinePtyNow, 120);
+          } else if (res?.mode === 'agy-stream' && res.runId) {
+            showToast('Streaming response from agy…', 'ok');
+            watchStreamRun(res.runId, {
+              onUpdate: () => renderAll({ force: true }),
+              onDone: async () => {
+                await fetchSessionsList();
+                await fetchSession(true);
+                renderAll({ force: true });
+              },
+            });
           } else {
             showToast(res?.mode === 'agy-cli' ? 'Sent via agy CLI' : 'Sent to conversation', 'ok');
           }
@@ -1795,6 +1858,10 @@
           state.activeKind = 'session';
           switchTab('sessions');
           await selectSession(info.selectPtyId);
+        } else if (info?.selectSessionId) {
+          state.activeKind = 'session';
+          switchTab('sessions');
+          await selectSession(info.selectSessionId);
         } else if (info?.stoppedPtyId && state.selectedSessionId === info.stoppedPtyId) {
           if (state.sessions.length) await selectSession(state.sessions[0].id);
           else renderAll({ force: true });
@@ -1861,6 +1928,7 @@
           closeNewChatModal();
           closeNewProjectModal();
           closeAgyModal();
+          closeBtwDrawer();
           closePreviewModal();
           $('raw-modal')?.classList.add('hidden');
         }
@@ -1874,6 +1942,7 @@
         closeNewChatModal();
         closeNewProjectModal();
         closeAgyModal();
+        closeBtwDrawer();
         closePreviewModal();
       } else if (e.key.toLowerCase() === 'n') {
         openNewChatModal();

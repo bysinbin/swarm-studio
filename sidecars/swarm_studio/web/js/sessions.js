@@ -839,13 +839,41 @@
       ? `<button type="button" class="btn-ghost load-earlier-btn" id="sess-show-more-window">Show ${Math.min(80, hiddenWindow)} more steps (${hiddenWindow} remaining)</button>`
       : '';
 
+    const activeRun = state.activeStreamRun;
+    let streamCardHtml = '';
+    if (
+      activeRun &&
+      activeRun.kind === 'chat' &&
+      (!activeRun.conversationId || activeRun.conversationId === snap.sessionId)
+    ) {
+      const sMd = activeRun.text
+        ? renderMarkdown(activeRun.text)
+        : `<div class="btw-thinking-line"><span class="state-dot working"></span><span class="activity-shimmer">${esc(activeRun.activeTool ? `Running ${activeRun.activeTool}…` : 'Streaming response from agy…')}</span></div>`;
+      const sErr = activeRun.error ? `<div class="step-error-box mono">${esc(activeRun.error)}</div>` : '';
+      streamCardHtml =
+        `<article id="live-stream-card" class="step-card cat-model live-stream-card">` +
+        `<div class="step-head">` +
+        `<span class="badge ${activeRun.running ? 'live' : 'done'}">${activeRun.running ? 'Streaming' : 'Done'}</span>` +
+        (activeRun.model ? `<span class="badge model">${esc(activeRun.model)}</span>` : '') +
+        `<span class="step-tool-sum">${esc(activeRun.question || '')}</span>` +
+        `<span class="spacer"></span>` +
+        (activeRun.running
+          ? `<button type="button" class="btn-ghost sm" data-stop-stream="${esc(activeRun.runId)}">Stop</button>`
+          : '') +
+        `</div>` +
+        `<div class="step-body">${sMd}${sErr}</div>` +
+        `</article>`;
+    }
+
     const cardsHtml = visible.map((st) => renderStepCard(st, snap.sessionId)).join('');
     slot.innerHTML =
       inlinePtyHtml +
+      (state.sessionNewestFirst ? streamCardHtml : '') +
       (state.sessionNewestFirst ? '' : earlierBtnHtml) +
       (cardsHtml
         ? `<div class="steps-list">${cardsHtml}</div>`
-        : `<div class="card" style="text-align:center;color:var(--ss-text-muted);padding:24px">No steps match current filter.</div>`) +
+        : (!streamCardHtml ? `<div class="card" style="text-align:center;color:var(--ss-text-muted);padding:24px">No steps match current filter.</div>` : '')) +
+      (state.sessionNewestFirst ? '' : streamCardHtml) +
       moreWinHtml +
       (state.sessionNewestFirst ? earlierBtnHtml : '');
     ensureInlinePtyPoll(activePty);
@@ -1171,6 +1199,13 @@
       });
 
       container.querySelector('#sess-steps-slot')?.addEventListener('click', (e) => {
+        const stopStreamBtn = e.target.closest('[data-stop-stream]');
+        if (stopStreamBtn) {
+          if (typeof SS.stopNativeAgyTurn === 'function') {
+            SS.stopNativeAgyTurn(stopStreamBtn.dataset.stopStream);
+          }
+          return;
+        }
         const prefillBtn = e.target.closest('[data-inline-pty-prefill]');
         if (prefillBtn) {
           const inp = document.getElementById('composer-input');

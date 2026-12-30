@@ -1489,7 +1489,7 @@ fn parse_skill_frontmatter(path: &Path, fallback_name: &str) -> Option<Value> {
 
 pub fn list_slash_commands() -> Value {
     let commands = json!([
-        { "cmd": "/btw", "name": "btw", "description": "Ask a quick parallel side question without pausing main work (agy PTY)", "category": "command", "ptyOnly": true },
+        { "cmd": "/btw", "name": "btw", "description": "Ask a quick parallel side question right inside Workspace (no terminal popup)", "category": "command", "ptyOnly": false },
         { "cmd": "/plan", "name": "plan", "description": "Create a careful step-by-step plan before making edits", "category": "command", "ptyOnly": false },
         { "cmd": "/swarm", "name": "swarm", "description": "Coordinate multiple parallel agents on a shared board", "category": "command", "ptyOnly": false },
         { "cmd": "/boost", "name": "boost", "description": "Deep thinking, strategic planning, and rigorous verification", "category": "command", "ptyOnly": false },
