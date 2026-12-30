@@ -20,12 +20,15 @@
     fmtRel,
     fmtTokens,
     loadEarlierSessionSteps,
+    renderAskQuestionCard,
     renderChecklistItemsHtml,
     renderLiveChecklistCard,
     renderMarkdown,
+    renderStepMediaHtml,
     state,
     statusDotClass,
     statusLabel,
+    wireAskQuestionEvents,
   } = SS;
 
   // Persistent local view state across polls
@@ -64,6 +67,7 @@
   function isChatStep(st) {
     if (!st) return false;
     if (st.category === 'user') return true;
+    if (Array.isArray(st.media) && st.media.length > 0) return true;
     if (st.category === 'model') {
       return Boolean(
         (st.text && st.text.trim()) ||
@@ -350,7 +354,8 @@
       `<div class="prism-feed-list">` +
       recent.map((st) => {
         const who = st.category === 'user' ? 'You' : st.category === 'error' ? 'Error' : (st.model || 'Assistant');
-        const txt = stripSnippet(st.text || (st.toolCalls?.[0] ? `${st.toolCalls[0].name} ${st.toolCalls[0].summary || ''}` : st.thinkingTitle || ''), 175);
+        const txt = stripSnippet(st.text || (st.toolCalls?.[0] ? `${st.toolCalls[0].name} ${st.toolCalls[0].summary || ''}` : st.thinkingTitle || ''), 175)
+          || (Array.isArray(st.media) && st.media.length ? `📷 ${st.media.length} media` : '');
         const t = fmtClockOnly(st.ts) || '';
         return (
           `<button type="button" class="prism-feed-row" data-sv-act="gotoChat">` +
@@ -653,8 +658,18 @@
         `</div>`
       : '';
 
+    const pendingQHtml = snap.pendingQuestion
+      ? renderAskQuestionCard(snap.pendingQuestion, {
+          sessionId: snap.sessionId,
+          stepIndex: snap.pendingQuestion.stepIndex,
+          isPending: true,
+          isPty: Boolean(snap.isPty || snap.ptyId),
+        })
+      : '';
+
     container.innerHTML =
       buildSessionActionBar(snap) +
+      pendingQHtml +
       `<div class="toolbar-row">` +
       `<div class="filter-group" style="flex:1">` +
       `<div class="search-box" style="max-width:280px;flex:1">` +
@@ -746,10 +761,12 @@
       const expanded = vState.expandedChatKeys.has(key);
       const longTxt = (st.text || '').length > 900;
       const toolCalls = Array.isArray(st.toolCalls) ? st.toolCalls : [];
+      const askCards = toolCalls.filter((tc) => Array.isArray(tc.questions) && tc.questions.length);
+      const regularCalls = toolCalls.filter((tc) => !(Array.isArray(tc.questions) && tc.questions.length));
 
-      const toolPillsHtml = toolCalls.length
+      const toolPillsHtml = regularCalls.length
         ? `<div class="step-tool-calls">` +
-          toolCalls.map((tc) => (
+          regularCalls.map((tc) => (
             Array.isArray(tc.checklist) && tc.checklist.length
               ? `<details class="step-checklist-details">` +
                 `<summary class="tool-call-badge mono"><strong>${esc(tc.name)}</strong><span class="tc-sum">${esc(tc.summary || '')}</span></summary>` +
@@ -762,6 +779,14 @@
           )).join('') +
           `</div>`
         : '';
+
+      const askCardsHtml = askCards.map((tc) => renderAskQuestionCard(tc, {
+        sessionId: snap.sessionId,
+        stepIndex: st.index,
+        isPending: false,
+        isPty: false,
+      })).join('');
+      const mediaHtml = renderStepMediaHtml(st.media);
 
       const thinkHtml = vState.chatShowThinking && st.thinking
         ? `<details class="step-thinking"><summary>${esc(st.thinkingTitle || 'Thinking')}</summary><pre class="step-think-pre">${esc(st.thinking)}</pre></details>`
@@ -784,6 +809,8 @@
         thinkHtml +
         (bodyHtml ? `<div class="sv-chat-body ${longTxt && !expanded ? 'collapsed' : ''}">${bodyHtml}</div>` : '') +
         (longTxt ? `<button type="button" class="show-more-btn" data-sv-chat-exp="${esc(key)}">${expanded ? 'Show less' : 'Show more'}</button>` : '') +
+        mediaHtml +
+        askCardsHtml +
         toolPillsHtml +
         `</article>`
       );
@@ -796,8 +823,18 @@
       ? `<button type="button" class="btn-ghost load-earlier-btn" id="sv-chat-more">Show ${Math.min(60, hiddenCount)} more turns (${hiddenCount} remaining)</button>`
       : '';
 
+    const pendingQHtml = snap.pendingQuestion
+      ? renderAskQuestionCard(snap.pendingQuestion, {
+          sessionId: snap.sessionId,
+          stepIndex: snap.pendingQuestion.stepIndex,
+          isPending: true,
+          isPty: Boolean(snap.isPty || snap.ptyId),
+        })
+      : '';
+
     container.innerHTML =
       buildSessionActionBar(snap) +
+      pendingQHtml +
       `<div class="toolbar-row">` +
       `<div class="filter-group" style="flex:1">` +
       `<div class="search-box" style="max-width:320px;flex:1">` +
@@ -853,6 +890,12 @@
       await loadEarlierSessionSteps();
       renderSessionChat(container, onAction);
     });
+    container.querySelectorAll('[data-media-url]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        onAction({ type: 'openMediaPreview', url: btn.dataset.mediaUrl, name: btn.dataset.mediaName || 'media' });
+      });
+    });
+    wireAskQuestionEvents(container, snap, onAction);
   }
 
   // ---------------------------------------------------------------------------
@@ -990,8 +1033,18 @@
         `</div>`
       : '';
 
+    const pendingQHtml = snap.pendingQuestion
+      ? renderAskQuestionCard(snap.pendingQuestion, {
+          sessionId: snap.sessionId,
+          stepIndex: snap.pendingQuestion.stepIndex,
+          isPending: true,
+          isPty: Boolean(snap.isPty || snap.ptyId),
+        })
+      : '';
+
     container.innerHTML =
       buildSessionActionBar(snap) +
+      pendingQHtml +
       `<div class="toolbar-row">` +
       `<div class="segmented" role="group" aria-label="Graph mode">` +
       `<button type="button" class="seg-btn ${vState.graphMode === 'all' ? 'active' : ''}" data-sv-gmode="all">All</button>` +
@@ -1114,8 +1167,18 @@
         `</div>`
       : '';
 
+    const pendingQHtml = snap.pendingQuestion
+      ? renderAskQuestionCard(snap.pendingQuestion, {
+          sessionId: snap.sessionId,
+          stepIndex: snap.pendingQuestion.stepIndex,
+          isPending: true,
+          isPty: Boolean(snap.isPty || snap.ptyId),
+        })
+      : '';
+
     container.innerHTML =
       buildSessionActionBar(snap) +
+      pendingQHtml +
       `<div class="toolbar-row">` +
       `<div class="sv-tl-legend">` +
       `<span><i class="lg-dot user"></i>User</span>` +

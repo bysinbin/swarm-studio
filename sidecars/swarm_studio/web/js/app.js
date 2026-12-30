@@ -835,6 +835,8 @@
       fetchSessionsList();
     } else if (evt.type === 'openArtifact') {
       openArtifactPreview(evt.sessionId, evt.name);
+    } else if (evt.type === 'openMediaPreview') {
+      openMediaPreview(evt.url, evt.name);
     } else if (evt.type === 'openTaskLog') {
       openTaskLogPreview(evt.sessionId, evt.name);
     } else if (evt.type === 'retrySessions') {
@@ -890,6 +892,15 @@
         $('composer-target').value = evt.targetId;
       }
       sendDirectMessage();
+    } else if (evt.type === 'sendQuickMessage') {
+      const txt = String(evt.text || '').trim();
+      const targetId = evt.targetId || state.sessionSnap?.sessionId || '';
+      const model = ($('composer-model')?.value || '').trim();
+      if (txt && targetId && window.sidecar?.agent?.sendMessage) {
+        window.sidecar.agent.sendMessage(txt, targetId, model ? { model } : undefined)
+          .then(() => showToast('Answer sent', 'ok'))
+          .catch((err) => showToast(err?.message || 'Failed to send answer', 'error'));
+      }
     } else if (evt.type === 'openUsage') {
       openUsagePopover();
     }
@@ -1392,6 +1403,20 @@
     }
   }
 
+  function openMediaPreview(url, name) {
+    if (!url) return;
+    activePreview = { kind: 'media', url, name: name || 'media' };
+    const modal = $('preview-modal');
+    const body = $('preview-body');
+    $('preview-modal-kind').textContent = 'Media';
+    $('preview-modal-kind').className = 'badge role';
+    $('preview-modal-title').textContent = name || 'media';
+    $('preview-meta').textContent = name || '';
+    body.innerHTML = `<div class="preview-img-wrap"><img src="${esc(url)}" alt="${esc(name || 'media')}"></div>`;
+    body.dataset.copyText = url;
+    modal.classList.remove('hidden');
+  }
+
   async function openTaskLogPreview(sessionId, name) {
     if (!sessionId || !name) return;
     activePreview = { kind: 'task', sessionId, name };
@@ -1890,6 +1915,7 @@
     $('preview-refresh')?.addEventListener('click', () => {
       if (!activePreview) return;
       if (activePreview.kind === 'artifact') openArtifactPreview(activePreview.sessionId, activePreview.name);
+      else if (activePreview.kind === 'media') openMediaPreview(activePreview.url, activePreview.name);
       else openTaskLogPreview(activePreview.sessionId, activePreview.name);
     });
     $('preview-copy')?.addEventListener('click', () => {

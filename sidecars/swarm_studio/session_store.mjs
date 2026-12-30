@@ -91,6 +91,155 @@ const IMG_EXT_MAP = {
   '.gif': 'image/gif',
   '.svg': 'image/svg+xml',
 };
+const MEDIA_EXT_MAP = {
+  ...IMG_EXT_MAP,
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+  '.m4a': 'audio/mp4',
+  '.opus': 'audio/opus',
+};
+const SESSION_MEDIA_MAX_BYTES = 16 * 1024 * 1024;
+const UPLOAD_PATH_RE = /sidecar_data\/swarm-studio\/uploads\/(\d+-[0-9a-f]{8}-[A-Za-z0-9._-]+)/gi;
+
+function mediaMimeAndKind(pathStr) {
+  const low = String(pathStr || '').trim().toLowerCase();
+  for (const [ext, mime] of Object.entries(MEDIA_EXT_MAP)) {
+    if (low.endsWith(ext)) {
+      const kind = mime.startsWith('image/') ? 'image' : mime.startsWith('video/') ? 'video' : 'audio';
+      return { mime, kind };
+    }
+  }
+  return null;
+}
+
+export function readSessionMedia(convId, relRef) {
+  const safeId = String(convId || '').trim();
+  const clean = String(relRef || '').trim().replace(/\\/g, '/');
+  if (!safeId || !isValidId(safeId)) return { error: 'Invalid sessionId', status: 400 };
+  if (!clean || clean.startsWith('/') || clean.includes('\0') || clean.includes(':')) {
+    return { error: 'Invalid media path', status: 400 };
+  }
+  const segs = clean.split('/').filter(Boolean);
+  if (!segs.length || segs.some((s) => s === '..' || s === '.')) {
+    return { error: 'Invalid media path', status: 400 };
+  }
+  const info = mediaMimeAndKind(clean);
+  if (!info) return { error: 'Unsupported media type', status: 400 };
+  const loc = locateConversationAppData(safeId);
+  if (!loc) return null;
+  const convRoot = join(loc.appData, 'brain', safeId);
+  const target = join(convRoot, ...segs);
+  if (!okBrainFile(loc.appData, target) || !isWithinDir(convRoot, target)) return null;
+  let st;
+  try {
+    st = statSync(target);
+    if (!st.isFile()) return null;
+  } catch {
+    return null;
+  }
+  if (st.size > SESSION_MEDIA_MAX_BYTES) return { error: 'Media exceeds 16 MB limit', status: 413 };
+  return { contentType: info.mime, kind: info.kind, size: st.size, buffer: readFileSync(target) };
+}
+
+function extractStepMedia(appData, convId, rawText) {
+  if (!rawText) return [];
+  const norm = String(rawText).replace(/\\/g, '/').replace(/file:\/\/\//gi, '');
+  const low = norm.toLowerCase();
+  const convRoot = join(appData, 'brain', convId);
+  const needle = `/brain/${String(convId).toLowerCase()}/`;
+  const out = [];
+  const seen = new Set();
+
+  let pos = 0;
+  while (out.length < 12) {
+    const relIdx = low.indexOf(needle, pos);
+    if (relIdx < 0) break;
+    const start = relIdx + needle.length;
+    const rest = norm.slice(start);
+    const stopMatch = /[\n\r\t "'`)\]>,]/.exec(rest);
+    const endOff = stopMatch ? stopMatch.index : rest.length;
+    const relRaw = rest.slice(0, endOff).trim().replace(/\.+$/, '');
+    pos = start + Math.max(1, endOff);
+    if (!relRaw || relRaw.includes('..') || relRaw.includes(':')) continue;
+    const info = mediaMimeAndKind(relRaw);
+    if (!info) continue;
+    const segs = relRaw.split('/').filter(Boolean);
+    if (segs.some((s) => s === '..' || s === '.')) continue;
+    const target = join(convRoot, ...segs);
+    if (!okBrainFile(appData, target) || !isWithinDir(convRoot, target)) continue;
+    const url = `/api/session/media?sessionId=${encodeURIComponent(convId)}&ref=${encodeURIComponent(relRaw)}`;
+    if (seen.has(url)) continue;
+    seen.add(url);
+    out.push({ kind: info.kind, name: segs[segs.length - 1] || relRaw, ref: relRaw, url });
+  }
+
+  const upRoot = getUploadsDir();
+  if (upRoot) {
+    UPLOAD_PATH_RE.lastIndex = 0;
+    let m;
+    while (out.length < 12 && (m = UPLOAD_PATH_RE.exec(norm))) {
+      const fname = m[1].replace(/\.+$/, '');
+      const target = join(upRoot, fname);
+      if (!existsSync(target) || !isWithinDir(upRoot, target)) continue;
+      const info = mediaMimeAndKind(fname);
+      if (!info) continue;
+      const url = `/api/uploads/preview?name=${encodeURIComponent(fname)}`;
+      if (seen.has(url)) continue;
+      seen.add(url);
+      const parts = fname.split('-');
+      const displayName = parts.length >= 3 ? parts.slice(2).join('-') : fname;
+      out.push({ kind: info.kind, name: displayName, url });
+    }
+  }
+  return out;
+}
+
+function stripRenderedUploadLines(text) {
+  return String(text || '')
+    .split(/\r?\n/)
+    .filter((line) => {
+      const t = line.trim();
+      const low = t.toLowerCase().replace(/\\/g, '/');
+      return !(t.startsWith('[Attached file:') && low.includes('sidecar_data/swarm-studio/uploads/'));
+    })
+    .join('\n')
+    .trim();
+}
+
+function parseAskQuestions(rawQ) {
+  let arr = null;
+  if (Array.isArray(rawQ)) arr = rawQ;
+  else if (typeof rawQ === 'string') {
+    try {
+      const parsed = JSON.parse(rawQ.trim());
+      if (Array.isArray(parsed)) arr = parsed;
+    } catch { /* ignore */ }
+  }
+  if (!arr) return [];
+  const out = [];
+  for (const item of arr) {
+    if (!item || typeof item !== 'object') continue;
+    const question = String(item.question || '').trim();
+    const isMultiSelect = Boolean(item.is_multi_select ?? item.isMultiSelect);
+    const options = Array.isArray(item.options)
+      ? item.options.map((o) => String(o || '').trim()).filter(Boolean)
+      : [];
+    if (question || options.length) out.push({ question, isMultiSelect, options });
+  }
+  return out;
+}
+
+function parseAskAnswers(content) {
+  const map = {};
+  for (const line of String(content || '').split(/\r?\n/)) {
+    const m = /^A(\d+):\s*(.+)$/.exec(line.trim());
+    if (m) map[m[1]] = m[2].trim();
+  }
+  return map;
+}
 
 const USER_REQ_RE = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i;
 const SUBAGENT_ID_RE = /"conversationId"\s*:\s*"([0-9a-f-]{8,})"/i;
@@ -1190,6 +1339,7 @@ function parseSessionTranscript(appData, convId, st) {
   let latestThinking = null;
   let firstPlannerIn = 0;
   let latestCtx = null;
+  let pendingAskPos = null;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
@@ -1235,7 +1385,10 @@ function parseSessionTranscript(appData, convId, st) {
 
     if (type === 'USER_INPUT') {
       userTurns++;
-      const clean = stripUserRequestWrapper(step.content || '');
+      const rawContent = String(step.content || '');
+      const media = extractStepMedia(appData, convId, rawContent);
+      let clean = stripUserRequestWrapper(rawContent);
+      if (media.length) clean = stripRenderedUploadLines(clean);
       if (!fallbackTitle && clean) fallbackTitle = oneLine(clean, 96);
       steps.push({
         index: stepIndex,
@@ -1249,6 +1402,7 @@ function parseSessionTranscript(appData, convId, st) {
         thinking: '',
         thinkingTitle: '',
         text: clipText(clean, STEP_TEXT_CAP),
+        media,
         toolName: '',
         toolSummary: '',
         exitCode: null,
@@ -1272,12 +1426,33 @@ function parseSessionTranscript(appData, convId, st) {
       plannerResults = 0;
 
       const callBadges = [];
+      let mediaScanBuf = typeof step.content === 'string' ? step.content : '';
+      let askBadgeIdx = -1;
       for (const tc of calls) {
         const name = tc?.name || '';
         if (!name) continue;
         totalToolCalls++;
         toolFreq.set(name, (toolFreq.get(name) || 0) + 1);
         const args = tc.args && typeof tc.args === 'object' ? tc.args : {};
+        for (const k of ['Path', 'TargetFile', 'AbsolutePath']) {
+          if (typeof args[k] === 'string' && args[k]) mediaScanBuf += `\n${args[k]}`;
+        }
+        if (name === 'ask_question') {
+          const qs = parseAskQuestions(args.questions);
+          if (qs.length > 0) {
+            askBadgeIdx = callBadges.length;
+            callBadges.push({
+              name,
+              summary: `${qs.length} question${qs.length === 1 ? '' : 's'}`,
+              role: '',
+              argsPreview: '',
+              questions: qs,
+              answered: false,
+              answers: {},
+            });
+            continue;
+          }
+        }
         if (name === 'update_steps') {
           const parsedItems = parseChecklistSteps(args.steps);
           if (parsedItems.length > 0) {
@@ -1322,6 +1497,10 @@ function parseSessionTranscript(appData, convId, st) {
       if (thinking) {
         latestThinking = { title: thinkTitle || 'Thinking', text: thinking, stepIndex, ts, durationMs };
       }
+      const media = extractStepMedia(appData, convId, mediaScanBuf);
+      if (askBadgeIdx >= 0) {
+        pendingAskPos = { sIdx: steps.length, bIdx: askBadgeIdx, askStepIdx: stepIndex, ts };
+      }
 
       steps.push({
         index: stepIndex,
@@ -1335,6 +1514,7 @@ function parseSessionTranscript(appData, convId, st) {
         thinking,
         thinkingTitle: thinkTitle,
         text,
+        media,
         toolName: '',
         toolSummary: '',
         exitCode: null,
@@ -1377,6 +1557,17 @@ function parseSessionTranscript(appData, convId, st) {
         }
       }
 
+      const isAskAnswer = toolName === 'ask_question';
+      if (isAskAnswer && pendingAskPos && plannerIndex === pendingAskPos.askStepIdx) {
+        const answers = parseAskAnswers(content);
+        const badge = steps[pendingAskPos.sIdx]?.toolCalls?.[pendingAskPos.bIdx];
+        if (badge) {
+          badge.answered = true;
+          badge.answers = answers;
+        }
+        pendingAskPos = null;
+      }
+      const media = extractStepMedia(appData, convId, content);
       const isErr = status === 'ERROR' || (exitCode !== null && exitCode !== 0);
       if (isErr && status !== 'ERROR') errorCount++;
 
@@ -1392,9 +1583,11 @@ function parseSessionTranscript(appData, convId, st) {
         thinking: '',
         thinkingTitle: '',
         text: clipText(content, STEP_TEXT_CAP),
+        media,
         toolName,
         toolSummary,
         isMetaTool: !isErr && META_TOOLS.has(toolName),
+        isAskAnswer,
         exitCode,
         toolCalls: [],
         subagentId,
@@ -1504,6 +1697,14 @@ function parseSessionTranscript(appData, convId, st) {
     };
   }
 
+  const pendingQuestion = pendingAskPos
+    ? {
+        stepIndex: pendingAskPos.askStepIdx,
+        ts: pendingAskPos.ts,
+        questions: steps[pendingAskPos.sIdx]?.toolCalls?.[pendingAskPos.bIdx]?.questions || [],
+      }
+    : null;
+
   const entry = {
     key,
     fallbackTitle,
@@ -1514,6 +1715,7 @@ function parseSessionTranscript(appData, convId, st) {
     checklistHistory,
     liveFocus,
     latestThinking,
+    pendingQuestion,
     contextWindow,
     subagentMeta: [...subagentMap.values()],
     stats: {
@@ -1695,6 +1897,7 @@ export async function getSessionSnapshot(convId, {
     checklistHistory: parsed.checklistHistory || [],
     liveFocus: parsed.liveFocus || null,
     latestThinking: parsed.latestThinking || null,
+    pendingQuestion: parsed.pendingQuestion || null,
     subagents,
     subagentsTotal: subagentsAll.length,
     btwThreads,

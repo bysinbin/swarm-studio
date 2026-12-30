@@ -451,6 +451,242 @@
     }
   }
 
+  const pendingQuestionState = new Map(); // key -> { selections: Map<qIdx, Set<string>>, customText: Map<qIdx, string> }
+
+  function getQuestionDraft(key) {
+    if (!pendingQuestionState.has(key)) {
+      pendingQuestionState.set(key, { selections: new Map(), customText: new Map() });
+    }
+    return pendingQuestionState.get(key);
+  }
+
+  function formatQuestionAnswers(questions, draft) {
+    const lines = [];
+    (questions || []).forEach((q, idx) => {
+      const vals = [];
+      const set = draft?.selections?.get(idx);
+      if (set && set.size) vals.push(...set);
+      const custom = String(draft?.customText?.get(idx) || '').trim();
+      if (custom) vals.push(custom);
+      if (vals.length) lines.push(`A${idx + 1}: ${vals.join(', ')}`);
+    });
+    return lines.join('\n');
+  }
+
+  function renderStepMediaHtml(media) {
+    if (!Array.isArray(media) || !media.length) return '';
+    return (
+      `<div class="step-media-grid">` +
+      media.map((m) => {
+        const url = String(m?.url || '');
+        const name = String(m?.name || 'media');
+        const kind = String(m?.kind || 'image');
+        if (!url) return '';
+        if (kind === 'video') {
+          return (
+            `<figure class="step-media-card is-av">` +
+            `<video controls preload="metadata" src="${esc(url)}" class="step-media-av"></video>` +
+            `<figcaption class="step-media-cap mono" title="${esc(name)}">${esc(name)}</figcaption>` +
+            `</figure>`
+          );
+        }
+        if (kind === 'audio') {
+          return (
+            `<figure class="step-media-card is-av">` +
+            `<audio controls preload="metadata" src="${esc(url)}" class="step-media-audio"></audio>` +
+            `<figcaption class="step-media-cap mono" title="${esc(name)}">${esc(name)}</figcaption>` +
+            `</figure>`
+          );
+        }
+        return (
+          `<button type="button" class="step-media-thumb" data-media-url="${esc(url)}" data-media-name="${esc(name)}" title="Preview ${esc(name)}">` +
+          `<img src="${esc(url)}" alt="${esc(name)}" loading="lazy">` +
+          `<span class="step-media-cap mono">${esc(name)}</span>` +
+          `</button>`
+        );
+      }).join('') +
+      `</div>`
+    );
+  }
+
+  function isOptionSelectedInAnswer(optText, answerStr, isMulti) {
+    const ans = String(answerStr || '').trim();
+    if (!ans) return false;
+    const oLow = String(optText || '').trim().toLowerCase();
+    const aLow = ans.toLowerCase();
+    if (aLow === oLow) return true;
+    if (isMulti) {
+      return aLow.includes(oLow);
+    }
+    return false;
+  }
+
+  function renderAskQuestionCard(qObj, { sessionId = '', stepIndex = 0, isPending = false, isPty = false } = {}) {
+    const questions = Array.isArray(qObj?.questions) ? qObj.questions : [];
+    if (!questions.length) return '';
+    const answers = qObj?.answers && typeof qObj.answers === 'object' ? qObj.answers : {};
+    const answered = Boolean(qObj?.answered) && !isPending;
+    const key = `${sessionId}:${stepIndex}`;
+    const draft = isPending ? getQuestionDraft(key) : null;
+    const canOpenAg = Boolean(window.sidecar?.ui?.toggleConversation);
+
+    const headBadge = isPending
+      ? `<span class="badge live">Waiting for answer</span>`
+      : answered
+      ? `<span class="badge done">Answered</span>`
+      : `<span class="badge waiting">Questions</span>`;
+
+    const body = questions.map((q, idx) => {
+      const qNum = String(idx + 1);
+      const isMulti = Boolean(q.isMultiSelect);
+      const opts = Array.isArray(q.options) ? q.options : [];
+      const ansStr = answered ? String(answers[qNum] || '') : '';
+      const selSet = isPending ? (draft.selections.get(idx) || new Set()) : null;
+      const customVal = isPending ? String(draft.customText.get(idx) || '') : '';
+
+      let matchedAny = false;
+      const optsHtml = opts.map((opt, oi) => {
+        const selected = isPending
+          ? selSet.has(opt)
+          : isOptionSelectedInAnswer(opt, ansStr, isMulti);
+        if (selected) matchedAny = true;
+        if (isPending) {
+          const inpType = isMulti ? 'checkbox' : 'radio';
+          return (
+            `<label class="ask-q-opt is-interactive ${selected ? 'selected' : ''}">` +
+            `<input type="${inpType}" name="aq-${esc(key)}-${idx}" value="${esc(opt)}" data-aq-key="${esc(key)}" data-aq-q="${idx}" data-aq-multi="${isMulti ? '1' : '0'}" data-aq-opt="${oi}" ${selected ? 'checked' : ''}>` +
+            `<span>${esc(opt)}</span>` +
+            `</label>`
+          );
+        }
+        const mark = isMulti ? (selected ? '☑' : '☐') : (selected ? '●' : '○');
+        return (
+          `<div class="ask-q-opt ${selected ? 'selected' : ''}">` +
+          `<span class="ask-q-mark">${mark}</span>` +
+          `<span>${esc(opt)}</span>` +
+          `</div>`
+        );
+      }).join('');
+
+      const otherAnsHtml = !isPending && answered && ansStr && !matchedAny
+        ? `<div class="ask-q-opt selected is-other"><span class="ask-q-mark">✎</span><span>${esc(ansStr)}</span></div>`
+        : !isPending && answered && ansStr && isMulti
+        ? `<div class="ask-q-answered-raw muted">Selected: ${esc(ansStr)}</div>`
+        : '';
+
+      const otherInpHtml = isPending
+        ? `<input type="text" class="ask-q-other" placeholder="Other (custom answer)…" value="${esc(customVal)}" data-aq-key="${esc(key)}" data-aq-other="${idx}">`
+        : '';
+
+      return (
+        `<div class="ask-q-item">` +
+        `<div class="ask-q-title-row">` +
+        `<span class="badge mono" style="font-size:9.5px">Q${qNum}</span>` +
+        `<span class="badge ${isMulti ? 'role' : ''}" style="font-size:9px">${isMulti ? 'Multi-select' : 'Single-select'}</span>` +
+        `<span class="ask-q-text">${esc(q.question || '')}</span>` +
+        `</div>` +
+        `<div class="ask-q-opts">${optsHtml}${otherAnsHtml}</div>` +
+        otherInpHtml +
+        `</div>`
+      );
+    }).join('');
+
+    const footerHtml = isPending
+      ? `<div class="ask-q-actions">` +
+        `<button type="button" class="send-btn" style="height:28px;font-size:11.5px" data-aq-send="${esc(key)}">Send Answer</button>` +
+        `<button type="button" class="btn-ghost sm" data-aq-copy="${esc(key)}">Copy</button>` +
+        (canOpenAg ? `<button type="button" class="btn-ghost sm" data-aq-open-ag="${esc(sessionId)}">Open in Antigravity</button>` : '') +
+        `</div>` +
+        (!isPty
+          ? `<div class="ask-q-note">Note: Antigravity Desktop's native <code>ask_question</code> dialog gate can only be confirmed inside Antigravity itself (no external resolve RPC exists). <strong>Send Answer</strong> posts a formatted reply via the bridge.</div>`
+          : '')
+      : '';
+
+    return (
+      `<div class="ask-q-card ${isPending ? 'is-pending' : ''}" data-aq-card="${esc(key)}">` +
+      `<div class="ask-q-head">` +
+      `<span class="badge role">ask_question</span>` +
+      `<span class="muted mono" style="font-size:10px">${questions.length} question${questions.length === 1 ? '' : 's'}</span>` +
+      `<span class="spacer"></span>` +
+      headBadge +
+      `</div>` +
+      body +
+      footerHtml +
+      `</div>`
+    );
+  }
+
+  function wireAskQuestionEvents(rootEl, snap, onAction) {
+    if (!rootEl || rootEl.dataset.aqWired === '1') return;
+    rootEl.dataset.aqWired = '1';
+
+    rootEl.addEventListener('change', (e) => {
+      const inp = e.target.closest('[data-aq-opt]');
+      if (!inp) return;
+      const key = inp.dataset.aqKey || '';
+      const qIdx = Number(inp.dataset.aqQ);
+      const isMulti = inp.dataset.aqMulti === '1';
+      const val = inp.value;
+      const draft = getQuestionDraft(key);
+      if (isMulti) {
+        const s = draft.selections.get(qIdx) || new Set();
+        if (inp.checked) s.add(val);
+        else s.delete(val);
+        draft.selections.set(qIdx, s);
+        inp.closest('.ask-q-opt')?.classList.toggle('selected', inp.checked);
+      } else {
+        draft.selections.set(qIdx, new Set(inp.checked ? [val] : []));
+        inp.closest('.ask-q-opts')?.querySelectorAll('.ask-q-opt').forEach((lbl) => {
+          const r = lbl.querySelector('input');
+          lbl.classList.toggle('selected', Boolean(r?.checked));
+        });
+      }
+    });
+
+    rootEl.addEventListener('input', (e) => {
+      const inp = e.target.closest('[data-aq-other]');
+      if (!inp) return;
+      const key = inp.dataset.aqKey || '';
+      const qIdx = Number(inp.dataset.aqOther);
+      getQuestionDraft(key).customText.set(qIdx, inp.value || '');
+    });
+
+    rootEl.addEventListener('click', (e) => {
+      const sendBtn = e.target.closest('[data-aq-send]');
+      if (sendBtn) {
+        const key = sendBtn.dataset.aqSend || '';
+        const draft = getQuestionDraft(key);
+        const curSnap = state.sessionSnap;
+        const pq = curSnap?.pendingQuestion;
+        const txt = formatQuestionAnswers(pq?.questions || [], draft);
+        if (!txt) {
+          if (typeof SS.showToast === 'function') SS.showToast('Select an option or type an answer first.', 'error');
+          return;
+        }
+        onAction?.({ type: 'sendQuickMessage', text: txt, targetId: curSnap?.sessionId || '' });
+        return;
+      }
+      const copyBtn = e.target.closest('[data-aq-copy]');
+      if (copyBtn) {
+        const key = copyBtn.dataset.aqCopy || '';
+        const draft = getQuestionDraft(key);
+        const txt = formatQuestionAnswers(state.sessionSnap?.pendingQuestion?.questions || [], draft);
+        if (!txt) {
+          if (typeof SS.showToast === 'function') SS.showToast('Nothing selected to copy.', 'error');
+          return;
+        }
+        navigator.clipboard?.writeText(txt).then(() => {
+          if (typeof SS.showToast === 'function') SS.showToast('Formatted answers copied', 'ok');
+        });
+        return;
+      }
+      const openBtn = e.target.closest('[data-aq-open-ag]');
+      if (openBtn) {
+        window.sidecar?.ui?.toggleConversation?.(openBtn.dataset.aqOpenAg);
+      }
+    });
+  }
+
   function renderSessionHeaderSlot(container) {
     const slot = container.querySelector('#sess-header-slot');
     if (!slot) return;
@@ -561,6 +797,19 @@
         `</div>`
       : '';
 
+    const activeEl = document.activeElement;
+    if (activeEl && slot.contains(activeEl) && activeEl.matches?.('[data-aq-other]')) {
+      return;
+    }
+    const pendingQHtml = snap.pendingQuestion
+      ? renderAskQuestionCard(snap.pendingQuestion, {
+          sessionId: snap.sessionId,
+          stepIndex: snap.pendingQuestion.stepIndex,
+          isPending: true,
+          isPty: Boolean(snap.isPty || snap.ptyId),
+        })
+      : '';
+
     slot.innerHTML =
       `<div class="card session-header-card">` +
       breadcrumbHtml +
@@ -626,6 +875,7 @@
         : '') +
       activeWorkersBannerHtml +
       renderLiveChecklistCard(snap) +
+      pendingQHtml +
       btwThreadsHtml +
       toolsHtml +
       subagentsHtml +
@@ -670,9 +920,16 @@
     const isLongText = (st.text || '').length > 520 || (st.text || '').split('\n').length > 10;
     const showThinking = state.sessionShowThinking && Boolean(st.thinking);
 
-    const toolCallsHtml = (st.toolCalls || []).length
+    const askCards = [];
+    const regularCalls = [];
+    for (const tc of (st.toolCalls || [])) {
+      if (Array.isArray(tc.questions) && tc.questions.length) askCards.push(tc);
+      else regularCalls.push(tc);
+    }
+
+    const toolCallsHtml = regularCalls.length
       ? `<div class="step-tool-calls">` +
-        st.toolCalls.map((tc) => (
+        regularCalls.map((tc) => (
           Array.isArray(tc.checklist) && tc.checklist.length
             ? `<details class="step-checklist-details">` +
               `<summary class="tool-call-badge mono" title="${esc(tc.summary || tc.name)}">` +
@@ -698,6 +955,15 @@
         )).join('') +
         `</div>`
       : '';
+
+    const askCardsHtml = askCards.map((tc) => renderAskQuestionCard(tc, {
+      sessionId,
+      stepIndex: st.index,
+      isPending: false,
+      isPty: false,
+    })).join('');
+
+    const mediaHtml = renderStepMediaHtml(st.media);
 
     const thinkingHtml = showThinking
       ? `<details class="step-thinking">` +
@@ -747,9 +1013,11 @@
       (st.ts ? `<span class="muted mono" style="font-size:10px" title="${esc(fmtFull(st.ts))}">${esc(fmtClockOnly(st.ts))}</span>` : '') +
       `</div>` +
       toolCallsHtml +
+      askCardsHtml +
       thinkingHtml +
       errHtml +
       (bodyHtml ? `<div class="step-body ${isLongText && !expanded ? 'collapsed' : ''}">${bodyHtml}</div>` : '') +
+      mediaHtml +
       subagentJumpHtml +
       (isLongText
         ? `<button type="button" class="show-more-btn" data-toggle-step="${esc(key)}">${expanded ? 'Show less' : 'Show more'}</button>`
@@ -1199,6 +1467,15 @@
       });
 
       container.querySelector('#sess-steps-slot')?.addEventListener('click', (e) => {
+        const mediaBtn = e.target.closest('[data-media-url]');
+        if (mediaBtn) {
+          container.__ssSessAction?.({
+            type: 'openMediaPreview',
+            url: mediaBtn.dataset.mediaUrl,
+            name: mediaBtn.dataset.mediaName || 'media',
+          });
+          return;
+        }
         const stopStreamBtn = e.target.closest('[data-stop-stream]');
         if (stopStreamBtn) {
           if (typeof SS.stopNativeAgyTurn === 'function') {
@@ -1285,6 +1562,7 @@
           container.__ssSessAction?.({ type: 'loadEarlierSteps' });
         }
       });
+      wireAskQuestionEvents(container, state.sessionSnap, (act) => container.__ssSessAction?.(act));
     }
 
     renderSessionListSlot(container);
@@ -1297,6 +1575,9 @@
     loadEarlierSessionSteps,
     renderLiveChecklistCard,
     renderChecklistItemsHtml,
+    renderStepMediaHtml,
+    renderAskQuestionCard,
+    wireAskQuestionEvents,
     statusLabel,
     statusDotClass,
     fmtBytes,

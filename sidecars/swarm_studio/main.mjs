@@ -32,6 +32,7 @@ import {
   listSlashCommands,
   pickFolderNative,
   readSessionArtifact,
+  readSessionMedia,
   readSessionTaskLog,
   readUploadPreview,
   saveUpload,
@@ -464,6 +465,11 @@ function createHandlers(defaultConvFn, meta = {}) {
       const sessionId = String(data.sessionId || conv || '').trim();
       return readSessionArtifact(sessionId, data.name || '');
     },
+    sessionMedia: (data) => {
+      const conv = data.conversationId || defaultConvFn() || '';
+      const sessionId = String(data.sessionId || conv || '').trim();
+      return readSessionMedia(sessionId, data.ref || '');
+    },
     sessionTask: (data) => {
       const conv = data.conversationId || defaultConvFn() || '';
       const sessionId = String(data.sessionId || conv || '').trim();
@@ -549,6 +555,12 @@ async function startSidecar() {
       return { kind: 'image', name: res.name, contentType: res.contentType, size: res.size };
     }
     return res;
+  }, 'GET');
+  app.api('/api/session/media', (data) => {
+    const res = h.sessionMedia(data);
+    if (!res) return new Response(JSON.stringify({ error: 'Not found' }), { status: 404, contentType: 'application/json' });
+    if (res.error) return new Response(JSON.stringify({ error: res.error }), { status: res.status || 400, contentType: 'application/json' });
+    return new Response(res.buffer, { contentType: res.contentType, headers: { 'Cache-Control': 'private, max-age=3600' } });
   }, 'GET');
   app.api('/api/session/task', (data) => {
     const res = h.sessionTask(data);
@@ -940,6 +952,22 @@ function createStandaloneHttpServer(h, { port, host, token = '' }) {
           : out;
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' });
         res.end(JSON.stringify(payload));
+        return;
+      }
+      if (url.pathname === '/api/session/media') {
+        const out = h.sessionMedia(data);
+        if (!out) {
+          res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: 'Media not found' }));
+          return;
+        }
+        if (out.error) {
+          res.writeHead(out.status || 400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: out.error }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': out.contentType, 'Cache-Control': 'private, max-age=3600' });
+        res.end(out.buffer);
         return;
       }
       if (url.pathname === '/api/session/task') {

@@ -6,8 +6,8 @@ use crate::brain::{
     infer_cli_btw_workspace, infer_project_from_path, is_ui_only_system_message, is_valid_id,
     is_valid_pty_id, now_ms, ok_brain_file, one_line, parse_checklist_steps, parse_rfc3339_ms,
     resolve_or_register_workspace_project, safe_readdir, stat_of, summarize_checklist,
-    summarize_transcript, thinking_heading, transcript_path, value_str, within_dir,
-    ChecklistItem, TranscriptSummary,
+    summarize_transcript, thinking_heading, transcript_path, urlencoding_simple, value_str,
+    within_dir, ChecklistItem, TranscriptSummary,
 };
 use crate::bridge_client::BridgeClient;
 use crate::swarm_engine::get_swarm_registry_sets;
@@ -27,8 +27,248 @@ const RAW_TAIL_BYTES: u64 = 180 * 1024;
 const TASK_LOG_MAX_BYTES: u64 = 120 * 1024;
 const ARTIFACT_TEXT_MAX_BYTES: usize = 512 * 1024;
 const ARTIFACT_IMG_MAX_BYTES: u64 = 8 * 1024 * 1024;
+const SESSION_MEDIA_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const STEP_TEXT_CAP: usize = 4000;
 const STEP_THINKING_CAP: usize = 2500;
+
+fn media_mime_and_kind(path_str: &str) -> Option<(&'static str, &'static str)> {
+    let low = path_str.trim().to_ascii_lowercase();
+    if low.ends_with(".png") {
+        Some(("image/png", "image"))
+    } else if low.ends_with(".jpg") || low.ends_with(".jpeg") {
+        Some(("image/jpeg", "image"))
+    } else if low.ends_with(".webp") {
+        Some(("image/webp", "image"))
+    } else if low.ends_with(".gif") {
+        Some(("image/gif", "image"))
+    } else if low.ends_with(".svg") {
+        Some(("image/svg+xml", "image"))
+    } else if low.ends_with(".mp4") {
+        Some(("video/mp4", "video"))
+    } else if low.ends_with(".webm") {
+        Some(("video/webm", "video"))
+    } else if low.ends_with(".mp3") {
+        Some(("audio/mpeg", "audio"))
+    } else if low.ends_with(".wav") {
+        Some(("audio/wav", "audio"))
+    } else if low.ends_with(".ogg") {
+        Some(("audio/ogg", "audio"))
+    } else if low.ends_with(".m4a") {
+        Some(("audio/mp4", "audio"))
+    } else if low.ends_with(".opus") {
+        Some(("audio/opus", "audio"))
+    } else {
+        None
+    }
+}
+
+pub fn read_session_media(conv_id: &str, rel_ref: &str) -> Result<(&'static str, Vec<u8>), (u16, String)> {
+    if !is_valid_id(conv_id) {
+        return Err((400, "Invalid sessionId".into()));
+    }
+    let clean = rel_ref.trim().replace('\\', "/");
+    if clean.is_empty() || clean.starts_with('/') || clean.contains('\0') || clean.contains(':') {
+        return Err((400, "Invalid media path".into()));
+    }
+    let segs: Vec<&str> = clean.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.is_empty() || segs.iter().any(|s| *s == ".." || *s == ".") {
+        return Err((400, "Invalid media path".into()));
+    }
+    let Some((mime, _)) = media_mime_and_kind(&clean) else {
+        return Err((400, "Unsupported media type".into()));
+    };
+    let Some((app_data, _)) = locate_conv_app_data(conv_id) else {
+        return Err((404, "Conversation not found".into()));
+    };
+    let conv_root = app_data.join("brain").join(conv_id);
+    let mut target = conv_root.clone();
+    for s in &segs {
+        target.push(s);
+    }
+    if !ok_brain_file(&app_data, &target) || !within_dir(&conv_root, &target) {
+        return Err((404, "Media not found".into()));
+    }
+    let meta = fs::metadata(&target).map_err(|_| (404, "Media not found".into()))?;
+    if meta.len() > SESSION_MEDIA_MAX_BYTES {
+        return Err((413, "Media exceeds 16 MB limit".into()));
+    }
+    let buf = fs::read(&target).map_err(|_| (500, "Could not read media".into()))?;
+    Ok((mime, buf))
+}
+
+fn uploads_dir_root() -> Option<PathBuf> {
+    find_app_data_dirs()
+        .first()
+        .map(|d| d.join("sidecar_data").join("swarm-studio").join("uploads"))
+}
+
+fn extract_step_media(app_data: &Path, conv_id: &str, raw_text: &str) -> Vec<Value> {
+    if raw_text.is_empty() {
+        return Vec::new();
+    }
+    static UPLOAD_RE: OnceLock<Regex> = OnceLock::new();
+    let upload_re = UPLOAD_RE.get_or_init(|| {
+        Regex::new(r"(?i)sidecar_data/swarm-studio/uploads/(\d+-[0-9a-f]{8}-[A-Za-z0-9._-]+)").unwrap()
+    });
+    let norm = raw_text.replace('\\', "/").replace("file:///", "");
+    let low = norm.to_ascii_lowercase();
+    let conv_root = app_data.join("brain").join(conv_id);
+    let needle = format!("/brain/{}/", conv_id.to_ascii_lowercase());
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    // 1. Conversation brain media (.user_uploaded, browser_evidence, artifacts, etc.)
+    let mut pos = 0usize;
+    while let Some(rel_idx) = low[pos..].find(&needle) {
+        if out.len() >= 12 {
+            break;
+        }
+        let start = pos + rel_idx + needle.len();
+        let rest = &norm[start..];
+        let end_off = rest
+            .find(|c: char| matches!(c, '\n' | '\r' | '\t' | ' ' | '"' | '\'' | ')' | ']' | '>' | ',' | '`'))
+            .unwrap_or(rest.len());
+        let rel_raw = rest[..end_off].trim().trim_end_matches('.');
+        pos = start + end_off.max(1);
+        if rel_raw.is_empty() || rel_raw.contains("..") || rel_raw.contains(':') {
+            continue;
+        }
+        let Some((_, kind)) = media_mime_and_kind(rel_raw) else {
+            continue;
+        };
+        let mut target = conv_root.clone();
+        let mut bad = false;
+        for s in rel_raw.split('/').filter(|s| !s.is_empty()) {
+            if s == ".." || s == "." {
+                bad = true;
+                break;
+            }
+            target.push(s);
+        }
+        if bad || !ok_brain_file(app_data, &target) || !within_dir(&conv_root, &target) {
+            continue;
+        }
+        let url = format!(
+            "/api/session/media?sessionId={}&ref={}",
+            urlencoding_simple(conv_id),
+            urlencoding_simple(rel_raw)
+        );
+        if !seen.insert(url.clone()) {
+            continue;
+        }
+        let name = rel_raw.rsplit('/').next().unwrap_or(rel_raw).to_string();
+        out.push(json!({ "kind": kind, "name": name, "ref": rel_raw, "url": url }));
+    }
+
+    // 2. Swarm Studio uploaded attachments
+    if let Some(up_root) = uploads_dir_root() {
+        for cap in upload_re.captures_iter(&norm) {
+            if out.len() >= 12 {
+                break;
+            }
+            let fname = cap[1].trim_end_matches('.');
+            let target = up_root.join(fname);
+            if !target.is_file() || !within_dir(&up_root, &target) {
+                continue;
+            }
+            let kind = media_mime_and_kind(fname).map(|(_, k)| k).unwrap_or("file");
+            if kind == "file" {
+                continue;
+            }
+            let url = format!("/api/uploads/preview?name={}", urlencoding_simple(fname));
+            if !seen.insert(url.clone()) {
+                continue;
+            }
+            let display_name = fname
+                .splitn(3, '-')
+                .nth(2)
+                .unwrap_or(fname)
+                .to_string();
+            out.push(json!({ "kind": kind, "name": display_name, "url": url }));
+        }
+    }
+    out
+}
+
+fn strip_rendered_upload_lines(text: &str) -> String {
+    let mut kept = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        let low = t.to_ascii_lowercase().replace('\\', "/");
+        if t.starts_with("[Attached file:") && low.contains("sidecar_data/swarm-studio/uploads/") {
+            continue;
+        }
+        kept.push(line);
+    }
+    kept.join("\n").trim().to_string()
+}
+
+fn parse_ask_questions(raw_q: Option<&Value>) -> Vec<Value> {
+    let owned;
+    let arr_opt = match raw_q {
+        Some(Value::Array(a)) => Some(a),
+        Some(Value::String(s)) => {
+            if let Ok(Value::Array(a)) = serde_json::from_str::<Value>(s.trim()) {
+                owned = a;
+                Some(&owned)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let Some(arr) = arr_opt else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let q_text = obj
+            .get("question")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let is_multi = obj
+            .get("is_multi_select")
+            .or_else(|| obj.get("isMultiSelect"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let options: Vec<String> = obj
+            .get("options")
+            .and_then(|v| v.as_array())
+            .map(|oa| {
+                oa.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !q_text.is_empty() || !options.is_empty() {
+            out.push(json!({
+                "question": q_text,
+                "isMultiSelect": is_multi,
+                "options": options,
+            }));
+        }
+    }
+    out
+}
+
+fn parse_ask_answers(content: &str) -> serde_json::Map<String, Value> {
+    static ANS_RE: OnceLock<Regex> = OnceLock::new();
+    let re = ANS_RE.get_or_init(|| Regex::new(r"^A(\d+):\s*(.+)$").unwrap());
+    let mut map = serde_json::Map::new();
+    for line in content.lines() {
+        let t = line.trim();
+        if let Some(cap) = re.captures(t) {
+            map.insert(cap[1].to_string(), json!(cap[2].trim()));
+        }
+    }
+    map
+}
 
 #[derive(Debug, Clone, Default)]
 struct SessionHead {
@@ -968,6 +1208,7 @@ pub fn get_session_snapshot(
     let mut latest_thinking: Option<Value> = None;
     let mut first_planner_in: i64 = 0;
     let mut latest_ctx: Option<(i64, String, usize)> = None;
+    let mut pending_ask_pos: Option<(usize, usize, usize, i64)> = None;
 
     for (i, line) in raw.lines().enumerate() {
         let t = line.trim();
@@ -1028,7 +1269,12 @@ pub fn get_session_snapshot(
         match typ {
             "USER_INPUT" => {
                 user_turns += 1;
-                let clean = strip_user_request_wrapper(step.get("content").and_then(|v| v.as_str()).unwrap_or(""));
+                let raw_content = step.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                let media = extract_step_media(&app_data, conv_id, raw_content);
+                let mut clean = strip_user_request_wrapper(raw_content);
+                if !media.is_empty() {
+                    clean = strip_rendered_upload_lines(&clean);
+                }
                 if fallback_title.is_empty() && !clean.is_empty() {
                     fallback_title = one_line(&clean, 96);
                 }
@@ -1044,6 +1290,7 @@ pub fn get_session_snapshot(
                     "thinking": "",
                     "thinkingTitle": "",
                     "text": clip_text(&clean, STEP_TEXT_CAP),
+                    "media": media,
                     "toolName": "",
                     "toolSummary": "",
                     "exitCode": Value::Null,
@@ -1070,6 +1317,12 @@ pub fn get_session_snapshot(
                 planner_results = 0;
 
                 let mut badges = Vec::new();
+                let mut media_scan_buf = step
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let mut ask_badge_idx: Option<usize> = None;
                 for tc in &calls {
                     let name = tc.get("name").and_then(|v| v.as_str()).unwrap_or("");
                     if name.is_empty() {
@@ -1078,6 +1331,30 @@ pub fn get_session_snapshot(
                     total_tool_calls += 1;
                     *tool_freq.entry(name.to_string()).or_insert(0) += 1;
                     let args_obj = tc.get("args").and_then(|v| v.as_object());
+                    if let Some(a) = args_obj {
+                        for k in ["Path", "TargetFile", "AbsolutePath"] {
+                            if let Some(pv) = a.get(k).and_then(|v| v.as_str()) {
+                                media_scan_buf.push('\n');
+                                media_scan_buf.push_str(pv);
+                            }
+                        }
+                    }
+                    if name == "ask_question" {
+                        let qs = parse_ask_questions(args_obj.and_then(|a| a.get("questions")));
+                        if !qs.is_empty() {
+                            ask_badge_idx = Some(badges.len());
+                            badges.push(json!({
+                                "name": name,
+                                "summary": format!("{} question{}", qs.len(), if qs.len() == 1 { "" } else { "s" }),
+                                "role": "",
+                                "argsPreview": "",
+                                "questions": qs,
+                                "answered": false,
+                                "answers": {},
+                            }));
+                            continue;
+                        }
+                    }
                     if name == "update_steps" {
                         let parsed_items: Vec<ChecklistItem> = parse_checklist_steps(args_obj.and_then(|a| a.get("steps")));
                         if !parsed_items.is_empty() {
@@ -1163,7 +1440,11 @@ pub fn get_session_snapshot(
                     }));
                 }
                 let text = clip_text(step.get("content").and_then(|v| v.as_str()).unwrap_or("").trim(), STEP_TEXT_CAP);
+                let media = extract_step_media(&app_data, conv_id, &media_scan_buf);
                 let cat = if !error.is_empty() || status == "ERROR" { "error" } else { "model" };
+                if let Some(b_idx) = ask_badge_idx {
+                    pending_ask_pos = Some((steps.len(), b_idx, step_index, ts));
+                }
                 steps.push(json!({
                     "index": step_index,
                     "type": typ,
@@ -1176,6 +1457,7 @@ pub fn get_session_snapshot(
                     "thinking": thinking,
                     "thinkingTitle": think_title,
                     "text": text,
+                    "media": media,
                     "toolName": "",
                     "toolSummary": "",
                     "exitCode": Value::Null,
@@ -1227,6 +1509,25 @@ pub fn get_session_snapshot(
                         );
                     }
                 }
+                let is_ask_answer = tool_name == "ask_question";
+                if is_ask_answer {
+                    if let Some((s_idx, b_idx, ask_step_idx, _)) = pending_ask_pos {
+                        if planner_index == Some(ask_step_idx as i64) {
+                            let answers = parse_ask_answers(content);
+                            if let Some(badge) = steps
+                                .get_mut(s_idx)
+                                .and_then(|s| s.get_mut("toolCalls"))
+                                .and_then(|tcs| tcs.get_mut(b_idx))
+                                .and_then(|b| b.as_object_mut())
+                            {
+                                badge.insert("answered".into(), json!(true));
+                                badge.insert("answers".into(), Value::Object(answers));
+                            }
+                            pending_ask_pos = None;
+                        }
+                    }
+                }
+                let media = extract_step_media(&app_data, conv_id, content);
                 let is_err = status == "ERROR" || exit_code.map(|c| c != 0).unwrap_or(false);
                 if is_err && status != "ERROR" {
                     error_count += 1;
@@ -1243,9 +1544,11 @@ pub fn get_session_snapshot(
                     "thinking": "",
                     "thinkingTitle": "",
                     "text": clip_text(content, STEP_TEXT_CAP),
+                    "media": media,
                     "toolName": tool_name,
                     "toolSummary": tool_summary,
                     "isMetaTool": !is_err && is_meta_tool(tool_name),
+                    "isAskAnswer": is_ask_answer,
                     "exitCode": exit_code,
                     "toolCalls": [],
                     "subagentId": sub_id,
@@ -1279,6 +1582,7 @@ pub fn get_session_snapshot(
             }
             "ERROR_MESSAGE" => {
                 let content = step.get("content").and_then(|v| v.as_str()).unwrap_or(if error.is_empty() { "Error" } else { &error });
+                let media = extract_step_media(&app_data, conv_id, content);
                 steps.push(json!({
                     "index": step_index,
                     "type": typ,
@@ -1291,6 +1595,7 @@ pub fn get_session_snapshot(
                     "thinking": "",
                     "thinkingTitle": "",
                     "text": clip_text(content, STEP_TEXT_CAP),
+                    "media": media,
                     "toolName": "",
                     "toolSummary": "",
                     "exitCode": Value::Null,
@@ -1305,6 +1610,7 @@ pub fn get_session_snapshot(
                 if content.is_empty() && error.is_empty() {
                     continue;
                 }
+                let media = extract_step_media(&app_data, conv_id, content);
                 let (sys_kind, sys_label, sys_text) = parse_system_message(content);
                 steps.push(json!({
                     "index": step_index,
@@ -1320,6 +1626,7 @@ pub fn get_session_snapshot(
                     "thinking": "",
                     "thinkingTitle": "",
                     "text": clip_text(&sys_text, 2400),
+                    "media": media,
                     "toolName": "",
                     "exitCode": Value::Null,
                     "toolCalls": [],
@@ -1403,6 +1710,22 @@ pub fn get_session_snapshot(
     } else {
         Value::Null
     };
+
+    let pending_question: Value = pending_ask_pos
+        .and_then(|(s_idx, b_idx, ask_step_idx, ask_ts)| {
+            let qs = steps
+                .get(s_idx)
+                .and_then(|s| s.get("toolCalls"))
+                .and_then(|tcs| tcs.get(b_idx))
+                .and_then(|b| b.get("questions"))
+                .cloned()?;
+            Some(json!({
+                "stepIndex": ask_step_idx,
+                "ts": ask_ts,
+                "questions": qs,
+            }))
+        })
+        .unwrap_or(Value::Null);
 
     let total_visible = steps.len();
     let end = if before > 0 { before.min(total_visible) } else { total_visible };
@@ -1571,6 +1894,7 @@ pub fn get_session_snapshot(
         "checklistHistory": checklist_history,
         "liveFocus": live_focus,
         "latestThinking": latest_thinking,
+        "pendingQuestion": pending_question,
         "subagents": subagents_all,
         "subagentsTotal": subagents_total,
         "btwThreads": btw_threads,

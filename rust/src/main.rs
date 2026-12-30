@@ -29,7 +29,7 @@ use rand::RngCore;
 use serde_json::{json, Value};
 use session_engine::{
     create_session, get_session_raw, get_session_snapshot, list_sessions, read_session_artifact,
-    read_session_task_log, send_session_message,
+    read_session_media, read_session_task_log, send_session_message,
 };
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -406,6 +406,20 @@ async fn h_session_artifact(Query(q): Query<HashMap<String, String>>) -> Respons
     }
 }
 
+async fn h_session_media(Query(q): Query<HashMap<String, String>>) -> Response {
+    let sid = q.get("sessionId").map(|s| s.as_str()).unwrap_or("");
+    let rel = q.get("ref").map(|s| s.as_str()).unwrap_or("");
+    match read_session_media(sid, rel) {
+        Ok((ct, buf)) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, ct)
+            .header(header::CACHE_CONTROL, "private, max-age=3600")
+            .body(Body::from(buf))
+            .unwrap(),
+        Err((code, msg)) => json_status(code, json!({ "error": msg })),
+    }
+}
+
 async fn h_session_task(Query(q): Query<HashMap<String, String>>) -> Response {
     let sid = q.get("sessionId").map(|s| s.as_str()).unwrap_or("");
     let name = q.get("name").map(|s| s.as_str()).unwrap_or("");
@@ -666,6 +680,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/session", get(h_session))
         .route("/api/session/raw", get(h_session_raw))
         .route("/api/session/artifact", get(h_session_artifact))
+        .route("/api/session/media", get(h_session_media))
         .route("/api/session/task", get(h_session_task))
         .route("/api/sessions/create", post(h_create_session))
         .route("/api/sessions/send", post(h_send_message))
