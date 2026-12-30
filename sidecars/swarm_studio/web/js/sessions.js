@@ -38,6 +38,72 @@
   let headerThinkingOpen = false;
   let headerHistoryOpen = false;
 
+  // Embedded inline live agy PTY output streaming state
+  let inlinePtyId = '';
+  let inlinePtyTimer = null;
+  let inlinePtySeqMap = new Map();
+  let inlinePtyBufMap = new Map();
+
+  function stopInlinePtyPoll() {
+    if (inlinePtyTimer) {
+      clearInterval(inlinePtyTimer);
+      inlinePtyTimer = null;
+    }
+  }
+
+  async function pollInlinePtyNow() {
+    if (!inlinePtyId || !state.runtimeInfo?.agyPty) return;
+    const outEl = document.getElementById('inline-pty-out');
+    if (!outEl) {
+      stopInlinePtyPoll();
+      return;
+    }
+    const targetId = inlinePtyId;
+    const since = inlinePtySeqMap.get(targetId) || 0;
+    try {
+      const res = await apiGet(`/api/agy/output?id=${encodeURIComponent(targetId)}&since=${since}`);
+      if (targetId !== inlinePtyId) return;
+      if (Array.isArray(res?.chunks) && res.chunks.length) {
+        const merged = ((inlinePtyBufMap.get(targetId) || '') + res.chunks.join('')).slice(-180000);
+        inlinePtyBufMap.set(targetId, merged);
+        inlinePtySeqMap.set(targetId, Number(res.seq) || since);
+        const curEl = document.getElementById('inline-pty-out');
+        if (curEl) {
+          const nearBottom = curEl.scrollHeight - curEl.scrollTop - curEl.clientHeight < 90;
+          curEl.innerHTML = typeof SS.ansiToHtml === 'function' ? SS.ansiToHtml(merged) : esc(merged);
+          if (nearBottom) curEl.scrollTop = curEl.scrollHeight;
+        }
+      }
+      const badge = document.getElementById('inline-pty-status');
+      if (badge && typeof res?.running === 'boolean') {
+        badge.textContent = res.running ? 'PTY Live' : 'Stopped';
+        badge.className = `badge ${res.running ? 'done' : ''}`;
+      }
+    } catch (err) {
+      if (String(err?.message || '').includes('HTTP 404')) {
+        stopInlinePtyPoll();
+      }
+    }
+  }
+
+  function ensureInlinePtyPoll(ptyId) {
+    if (!ptyId) {
+      inlinePtyId = '';
+      stopInlinePtyPoll();
+      return;
+    }
+    if (inlinePtyId !== ptyId) {
+      inlinePtyId = ptyId;
+      stopInlinePtyPoll();
+    }
+    if (!inlinePtyTimer && state.runtimeInfo?.agyPty) {
+      pollInlinePtyNow();
+      inlinePtyTimer = setInterval(pollInlinePtyNow, 420);
+    }
+  }
+
+  const TERM_ICON = `<svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="m3 4.5 3.5 3.5L3 11.5M8 11.5h5"/></svg>`;
+
   const OPEN_ICON = `<svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M7 3.5H4.2a1 1 0 0 0-1 1v7.3a1 1 0 0 0 1 1h7.3a1 1 0 0 0 1-1V9"/><path d="M9.5 3h3.5v3.5M13 3L7.5 8.5"/></svg>`;
 
   function checklistStatusIcon(status, isWorking) {
@@ -213,13 +279,20 @@
 
   function renderSessionItemCard(s, canOpen, showProjectChip = false) {
     const selected = s.id === state.selectedSessionId;
+    const ptyId = s.ptyId || (s.isPty ? s.id : '');
+    const isPtyLive = Boolean(ptyId && (s.ptyRunning !== false));
     return (
-      `<div class="session-item ${selected ? 'selected' : ''} ${esc(s.status)} ${s.isBtw ? 'is-btw' : ''}" data-pick-session="${esc(s.id)}" role="button" tabindex="0">` +
+      `<div class="session-item ${selected ? 'selected' : ''} ${esc(s.status)} ${s.isBtw ? 'is-btw' : ''} ${isPtyLive ? 'is-pty' : ''}" data-pick-session="${esc(s.id)}" role="button" tabindex="0">` +
       `<div class="session-item-top">` +
       `<span class="state-dot ${statusDotClass(s.status)}"></span>` +
+      (ptyId ? `<span class="badge pty" style="padding:0 5px;font-size:9px">PTY</span>` : '') +
       (s.isBtw ? `<span class="badge btw" style="padding:0 5px;font-size:9px">BTW</span>` : '') +
+      (s.source === 'cli' && !ptyId ? `<span class="badge role" style="padding:0 4px;font-size:8.6px">CLI</span>` : '') +
       `<span class="session-item-title" title="${esc(s.title)}">${esc(s.title)}</span>` +
-      (canOpen
+      (ptyId
+        ? `<button type="button" class="agent-act-btn" data-focus-pty="${esc(ptyId)}" title="Pop out agy PTY terminal" style="width:19px;height:19px">${TERM_ICON}</button>`
+        : '') +
+      (canOpen && !s.isPty
         ? `<button type="button" class="agent-act-btn" data-open-conv="${esc(s.id)}" title="Open in Antigravity" style="width:19px;height:19px">${OPEN_ICON}</button>`
         : '') +
       `</div>` +
@@ -508,13 +581,19 @@
         : '') +
       `</div>` +
       `<div style="display:flex;align-items:center;gap:5px;flex-shrink:0">` +
+      ((snap.isPty || snap.ptyId)
+        ? `<button type="button" class="btn-ghost sm" data-focus-pty="${esc(snap.ptyId || snap.sessionId)}" title="Pop out agy PTY terminal modal">Pop out</button>`
+        : '') +
+      (snap.linkedConvId && snap.linkedConvId !== snap.sessionId
+        ? `<button type="button" class="btn-ghost sm" data-sv-jump-conv="${esc(snap.linkedConvId)}" title="Inspect linked transcript">Transcript →</button>`
+        : '') +
       (snap.isSwarm
         ? `<button type="button" class="btn-ghost sm" data-open-swarm="${esc(snap.sessionId)}" title="Open Swarm Board &amp; Agents">Swarm View</button>`
         : '') +
-      (state.runtimeInfo?.agyPty
+      (state.runtimeInfo?.agyPty && !snap.isPty && !snap.ptyId
         ? `<button type="button" class="btn-ghost sm" data-open-agy="${esc(snap.workspacePath || '')}" title="Open interactive agy PTY (/btw) in this project">agy PTY</button>`
         : '') +
-      (canOpen
+      (canOpen && !snap.isPty
         ? `<button type="button" class="btn-ghost sm" data-open-conv="${esc(snap.sessionId)}" style="flex-shrink:0">${OPEN_ICON}<span>Open</span></button>`
         : '') +
       `</div>` +
@@ -694,9 +773,43 @@
     }
 
     if (!snap) {
+      ensureInlinePtyPoll('');
       slot.innerHTML = '';
       const cnt = container.querySelector('#sess-step-count');
       if (cnt) cnt.textContent = '0 steps';
+      return;
+    }
+
+    const activePty = snap.ptyId || (snap.isPty ? snap.sessionId : '');
+    let inlinePtyHtml = '';
+    if (activePty) {
+      const cached = inlinePtyBufMap.get(activePty) || '';
+      const rendered = cached
+        ? (typeof SS.ansiToHtml === 'function' ? SS.ansiToHtml(cached) : esc(cached))
+        : '<span class="muted">Connecting to live agy ConPTY output…</span>';
+      const isRun = snap.ptyRunning !== false;
+      inlinePtyHtml =
+        `<div class="card inline-pty-card" id="inline-pty-panel">` +
+        `<div class="inline-pty-bar">` +
+        `<span id="inline-pty-status" class="badge ${isRun ? 'done' : ''}">${isRun ? 'PTY Live' : 'Stopped'}</span>` +
+        `<button type="button" class="btn-ghost sm" data-inline-pty-prefill="/btw ">/btw</button>` +
+        `<button type="button" class="btn-ghost sm" data-inline-pty-prefill="/plan ">/plan</button>` +
+        `<button type="button" class="btn-ghost sm" data-inline-pty-cmd="/usage">/usage</button>` +
+        `<button type="button" class="btn-ghost sm" data-inline-pty-cmd="/compact">/compact</button>` +
+        `<span class="spacer"></span>` +
+        `<button type="button" class="btn-ghost sm" data-inline-pty-ctrlc="${esc(activePty)}">Ctrl+C</button>` +
+        `<button type="button" class="btn-ghost sm" data-focus-pty="${esc(activePty)}">Pop out</button>` +
+        `<button type="button" class="btn-ghost sm" data-inline-pty-stop="${esc(activePty)}">Stop</button>` +
+        `</div>` +
+        `<pre id="inline-pty-out" class="inline-pty-out mono">${rendered}</pre>` +
+        `</div>`;
+    }
+
+    if (snap.isPty) {
+      const cnt = container.querySelector('#sess-step-count');
+      if (cnt) cnt.textContent = 'live PTY';
+      slot.innerHTML = inlinePtyHtml;
+      ensureInlinePtyPoll(activePty);
       return;
     }
 
@@ -720,12 +833,14 @@
 
     const cardsHtml = visible.map((st) => renderStepCard(st, snap.sessionId)).join('');
     slot.innerHTML =
+      inlinePtyHtml +
       (state.sessionNewestFirst ? '' : earlierBtnHtml) +
       (cardsHtml
         ? `<div class="steps-list">${cardsHtml}</div>`
         : `<div class="card" style="text-align:center;color:var(--ss-text-muted);padding:24px">No steps match current filter.</div>`) +
       moreWinHtml +
       (state.sessionNewestFirst ? earlierBtnHtml : '');
+    ensureInlinePtyPoll(activePty);
   }
 
   function renderSessionsTab(container, onAction) {
@@ -888,6 +1003,17 @@
           container.__ssSessAction?.({ type: 'openUsage' });
           return;
         }
+        const focusPtyBtn = e.target.closest('[data-focus-pty]');
+        if (focusPtyBtn) {
+          e.stopPropagation();
+          container.__ssSessAction?.({ type: 'focusAgyPty', ptyId: focusPtyBtn.dataset.focusPty });
+          return;
+        }
+        const jumpConvBtn = e.target.closest('[data-sv-jump-conv]');
+        if (jumpConvBtn) {
+          container.__ssSessAction?.({ type: 'selectSession', id: jumpConvBtn.dataset.svJumpConv });
+          return;
+        }
         const openSwarmBtn = e.target.closest('[data-open-swarm]');
         if (openSwarmBtn) {
           container.__ssSessAction?.({ type: 'switchToSwarm', id: openSwarmBtn.dataset.openSwarm });
@@ -920,6 +1046,17 @@
         if (openUsageBtn) {
           e.stopPropagation();
           container.__ssSessAction?.({ type: 'openUsage' });
+          return;
+        }
+        const focusPtyBtn = e.target.closest('[data-focus-pty]');
+        if (focusPtyBtn) {
+          e.stopPropagation();
+          container.__ssSessAction?.({ type: 'focusAgyPty', ptyId: focusPtyBtn.dataset.focusPty });
+          return;
+        }
+        const jumpConvBtn = e.target.closest('[data-sv-jump-conv]');
+        if (jumpConvBtn) {
+          container.__ssSessAction?.({ type: 'selectSession', id: jumpConvBtn.dataset.svJumpConv });
           return;
         }
         const openSwarmBtn = e.target.closest('[data-open-swarm]');
@@ -1008,6 +1145,43 @@
       });
 
       container.querySelector('#sess-steps-slot')?.addEventListener('click', (e) => {
+        const prefillBtn = e.target.closest('[data-inline-pty-prefill]');
+        if (prefillBtn) {
+          const inp = document.getElementById('composer-input');
+          if (inp) { inp.value = prefillBtn.dataset.inlinePtyPrefill || ''; inp.focus(); }
+          return;
+        }
+        const cmdBtn = e.target.closest('[data-inline-pty-cmd]');
+        if (cmdBtn) {
+          const pty = state.sessionSnap?.ptyId || (state.sessionSnap?.isPty ? state.sessionSnap.sessionId : '');
+          if (pty) {
+            SS.apiPost('/api/agy/input', { id: pty, text: cmdBtn.dataset.inlinePtyCmd || '', sendEnter: true })
+              .then(() => setTimeout(pollInlinePtyNow, 120));
+          }
+          return;
+        }
+        const ctrlcBtn = e.target.closest('[data-inline-pty-ctrlc]');
+        if (ctrlcBtn) {
+          SS.apiPost('/api/agy/input', { id: ctrlcBtn.dataset.inlinePtyCtrlc, text: '', sendEnter: false, rawKey: 'ctrl-c' })
+            .then(() => setTimeout(pollInlinePtyNow, 120));
+          return;
+        }
+        const focusPtyBtn = e.target.closest('[data-focus-pty]');
+        if (focusPtyBtn) {
+          container.__ssSessAction?.({ type: 'focusAgyPty', ptyId: focusPtyBtn.dataset.focusPty });
+          return;
+        }
+        const stopBtn = e.target.closest('[data-inline-pty-stop]');
+        if (stopBtn) {
+          const pty = stopBtn.dataset.inlinePtyStop;
+          stopInlinePtyPoll();
+          SS.apiPost('/api/agy/stop', { id: pty }).then(() => {
+            inlinePtyBufMap.delete(pty);
+            inlinePtySeqMap.delete(pty);
+            container.__ssSessAction?.({ type: 'ptyStopped', ptyId: pty });
+          });
+          return;
+        }
         const toggleBtn = e.target.closest('[data-toggle-step]');
         if (toggleBtn) {
           const key = toggleBtn.dataset.toggleStep;
@@ -1056,5 +1230,7 @@
     statusLabel,
     statusDotClass,
     fmtBytes,
+    pollInlinePtyNow,
+    stopInlinePtyPoll,
   });
 })();

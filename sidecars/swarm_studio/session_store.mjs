@@ -109,7 +109,19 @@ async function hydrateFromSummariesDb() {
   if (!sqlite?.DatabaseSync) return;
 
   let changed = false;
-  for (const d of appDirs) {
+  const orderedDirs = [...appDirs].sort((a, b) => {
+    const ac = String(a).toLowerCase().includes('cli') ? 1 : 0;
+    const bc = String(b).toLowerCase().includes('cli') ? 1 : 0;
+    return ac - bc;
+  });
+  const wsToPid = new Map();
+  for (const [pid, info] of projectMetaCache.entries()) {
+    if (!pid || pid === 'outside-of-project' || !info?.workspacePath) continue;
+    const n = info.workspacePath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    if (n && !wsToPid.has(n)) wsToPid.set(n, pid);
+  }
+
+  for (const d of orderedDirs) {
     const dbPath = join(d, 'conversation_summaries.db');
     if (!existsSync(dbPath)) continue;
     let db;
@@ -134,14 +146,16 @@ async function hydrateFromSummariesDb() {
             // Ignore malformed workspace_uris JSON.
           }
         }
+        const cleanWs = wsPath.replace(/\\/g, '/').replace(/\/+$/, '');
+        const wsNorm = cleanWs.toLowerCase();
         const rawPid = String(row.project_id || '');
-        let effPid = rawPid && rawPid !== 'outside-of-project' ? rawPid : '';
-        if (!effPid && wsPath) {
-          const norm = wsPath.replace(/\\/g, '/').toLowerCase();
-          effPid = `ws-${createHash('sha256').update(norm).digest('hex').slice(0, 12)}`;
+        const isPlaceholderPid = !rawPid || rawPid === 'outside-of-project' || rawPid === 'default-cli-project';
+        let effPid = !isPlaceholderPid ? rawPid : '';
+        if (!effPid && wsNorm) {
+          effPid = wsToPid.get(wsNorm) || `ws-${createHash('sha256').update(wsNorm).digest('hex').slice(0, 12)}`;
         }
         if (effPid) {
-          const cleanWs = wsPath.replace(/\\/g, '/').replace(/\/+$/, '');
+          if (wsNorm && !wsToPid.has(wsNorm)) wsToPid.set(wsNorm, effPid);
           const name = cleanWs ? (basename(cleanWs) || cleanWs) : `Project ${effPid.slice(0, 8)}`;
           const prevP = projectMetaCache.get(effPid);
           if (!prevP) {
@@ -163,7 +177,7 @@ async function hydrateFromSummariesDb() {
         const prevC = persistedConvMeta.get(cid) || { title: '', projectId: '' };
         const nextTitle = prevC.title || cleanTitle;
         const preserveLocal = prevC.projectId.startsWith('local-');
-        const nextProj = (!preserveLocal && effPid && (!prevC.projectId || prevC.projectId === 'outside-of-project'))
+        const nextProj = (!preserveLocal && effPid && (!prevC.projectId || prevC.projectId === 'outside-of-project' || prevC.projectId === 'default-cli-project'))
           ? effPid
           : prevC.projectId;
         if (nextTitle !== prevC.title || nextProj !== prevC.projectId) {

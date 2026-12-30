@@ -1,12 +1,13 @@
-use crate::brain::{find_agy_binary, now_ms};
+use crate::brain::{find_agy_binary, home_dir, is_valid_id, now_ms, safe_readdir, stat_of, transcript_path};
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use rand::RngCore;
+use regex::Regex;
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::broadcast;
 
 const MAX_BUF_BYTES: usize = 256 * 1024;
@@ -52,6 +53,49 @@ impl OutputRing {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct AgySessionInfo {
+    pub id: String,
+    pub title: String,
+    pub cwd: String,
+    pub model: String,
+    pub mode: String,
+    pub effort: String,
+    pub created_at: i64,
+    pub last_output_at: i64,
+    pub running: bool,
+    pub last_line: String,
+    pub linked_conv_id: String,
+}
+
+fn strip_ansi_line(chunk: &str) -> Option<String> {
+    static OSC_RE: OnceLock<Regex> = OnceLock::new();
+    static CSI_RE: OnceLock<Regex> = OnceLock::new();
+    let no_osc = OSC_RE
+        .get_or_init(|| Regex::new(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)").unwrap())
+        .replace_all(chunk, "");
+    let no_csi = CSI_RE
+        .get_or_init(|| Regex::new(r"\x1b\[[0-9;?]*[A-Za-z]").unwrap())
+        .replace_all(&no_osc, "");
+    for line in no_csi.split(['\r', '\n']).rev() {
+        let t = line.trim();
+        let has_alnum = t.chars().any(|c| c.is_alphanumeric());
+        if has_alnum && t.chars().count() >= 3 {
+            let clipped: String = t.chars().take(110).collect();
+            return Some(clipped);
+        }
+    }
+    None
+}
+
+fn cli_brain_ids_snapshot() -> HashSet<String> {
+    let dir = home_dir().join(".gemini").join("antigravity-cli").join("brain");
+    safe_readdir(&dir)
+        .into_iter()
+        .filter(|n| is_valid_id(n))
+        .collect()
+}
+
 pub struct AgySession {
     pub id: String,
     pub title: String,
@@ -60,7 +104,11 @@ pub struct AgySession {
     pub mode: String,
     pub effort: String,
     pub created_at: i64,
+    pub last_output_at: Arc<AtomicI64>,
     pub running: Arc<AtomicBool>,
+    last_line: Arc<Mutex<String>>,
+    linked_conv_id: Mutex<String>,
+    preexisting_cli_ids: HashSet<String>,
     output: Arc<Mutex<OutputRing>>,
     tx: broadcast::Sender<(u64, String)>,
     writer: Mutex<Box<dyn Write + Send>>,
@@ -69,16 +117,36 @@ pub struct AgySession {
 }
 
 impl AgySession {
+    pub fn info(&self) -> AgySessionInfo {
+        AgySessionInfo {
+            id: self.id.clone(),
+            title: self.title.clone(),
+            cwd: self.cwd.clone(),
+            model: self.model.clone(),
+            mode: self.mode.clone(),
+            effort: self.effort.clone(),
+            created_at: self.created_at,
+            last_output_at: self.last_output_at.load(Ordering::Relaxed),
+            running: self.running.load(Ordering::Relaxed),
+            last_line: self.last_line.lock().map(|s| s.clone()).unwrap_or_default(),
+            linked_conv_id: self.linked_conv_id.lock().map(|s| s.clone()).unwrap_or_default(),
+        }
+    }
+
     pub fn meta_json(&self) -> Value {
+        let info = self.info();
         json!({
-            "id": self.id,
-            "title": self.title,
-            "cwd": self.cwd,
-            "model": self.model,
-            "mode": self.mode,
-            "effort": self.effort,
-            "createdAt": self.created_at,
-            "running": self.running.load(Ordering::Relaxed),
+            "id": info.id,
+            "title": info.title,
+            "cwd": info.cwd,
+            "model": info.model,
+            "mode": info.mode,
+            "effort": info.effort,
+            "createdAt": info.created_at,
+            "lastOutputAt": info.last_output_at,
+            "running": info.running,
+            "lastLine": info.last_line,
+            "linkedConvId": info.linked_conv_id,
         })
     }
 
@@ -162,6 +230,7 @@ impl AgyManager {
         let conv = payload.get("conversationId").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
         let new_proj = payload.get("newProject").and_then(|v| v.as_bool()).unwrap_or(false);
         let init_prompt = payload.get("prompt").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let pre_ids = cli_brain_ids_snapshot();
 
         let pty_system = native_pty_system();
         let pair = match pty_system.openpty(PtySize {
@@ -229,7 +298,10 @@ impl AgyManager {
             format!("agy {}", &id[4..8])
         };
 
+        let now = now_ms();
         let running = Arc::new(AtomicBool::new(true));
+        let last_output_at = Arc::new(AtomicI64::new(now));
+        let last_line = Arc::new(Mutex::new(String::new()));
         let output = Arc::new(Mutex::new(OutputRing::new()));
         let (tx, _) = broadcast::channel::<(u64, String)>(128);
 
@@ -240,8 +312,12 @@ impl AgyManager {
             model,
             mode,
             effort,
-            created_at: now_ms(),
+            created_at: now,
+            last_output_at: last_output_at.clone(),
             running: running.clone(),
+            last_line: last_line.clone(),
+            linked_conv_id: Mutex::new(if is_valid_id(&conv) { conv } else { String::new() }),
+            preexisting_cli_ids: pre_ids,
             output: output.clone(),
             tx: tx.clone(),
             writer: Mutex::new(writer),
@@ -261,6 +337,12 @@ impl AgyManager {
                     Ok(0) => break,
                     Ok(n) => {
                         let chunk = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        last_output_at.store(now_ms(), Ordering::Relaxed);
+                        if let Some(plain) = strip_ansi_line(&chunk) {
+                            if let Ok(mut l) = last_line.lock() {
+                                *l = plain;
+                            }
+                        }
                         let seq = output
                             .lock()
                             .map(|mut r| r.push(chunk.clone()))
@@ -345,6 +427,77 @@ impl AgyManager {
 
     pub fn get(&self, id: &str) -> Option<Arc<AgySession>> {
         self.sessions.lock().ok()?.get(id).cloned()
+    }
+
+    pub fn list_all_meta(&self) -> Vec<AgySessionInfo> {
+        let mut items: Vec<AgySessionInfo> = self
+            .sessions
+            .lock()
+            .map(|m| m.values().map(|s| s.info()).collect())
+            .unwrap_or_default();
+        items.sort_by(|a, b| b.last_output_at.max(b.created_at).cmp(&a.last_output_at.max(a.created_at)));
+        items
+    }
+
+    pub fn sync_linked_conversations(&self) {
+        let cli_root = home_dir().join(".gemini").join("antigravity-cli");
+        let brain_dir = cli_root.join("brain");
+        if !brain_dir.is_dir() {
+            return;
+        }
+        let sessions: Vec<Arc<AgySession>> = self
+            .sessions
+            .lock()
+            .map(|m| m.values().cloned().collect())
+            .unwrap_or_default();
+        let needs_link: Vec<Arc<AgySession>> = sessions
+            .into_iter()
+            .filter(|s| s.running.load(Ordering::Relaxed) && s.linked_conv_id.lock().map(|g| g.is_empty()).unwrap_or(false))
+            .collect();
+        if needs_link.is_empty() {
+            return;
+        }
+        let entries = safe_readdir(&brain_dir);
+        let mut candidates: Vec<(String, i64)> = Vec::new();
+        for name in entries {
+            if !is_valid_id(&name) {
+                continue;
+            }
+            if let Some(tp) = transcript_path(&cli_root, &name) {
+                let st = stat_of(&tp);
+                if st.size > 0 {
+                    candidates.push((name, st.mtime));
+                }
+            }
+        }
+        candidates.sort_by(|a, b| b.1.cmp(&a.1));
+        for sess in needs_link {
+            if let Some((cid, _)) = candidates
+                .iter()
+                .find(|(cid, mt)| !sess.preexisting_cli_ids.contains(cid) && *mt >= sess.created_at - 3000)
+            {
+                if let Ok(mut g) = sess.linked_conv_id.lock() {
+                    if g.is_empty() {
+                        *g = cid.clone();
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn find_running_by_conv_id(&self, conv_id: &str) -> Option<String> {
+        if conv_id.is_empty() {
+            return None;
+        }
+        let map = self.sessions.lock().ok()?;
+        for s in map.values() {
+            if s.running.load(Ordering::Relaxed)
+                && s.linked_conv_id.lock().map(|g| g.as_str() == conv_id).unwrap_or(false)
+            {
+                return Some(s.id.clone());
+            }
+        }
+        None
     }
 }
 

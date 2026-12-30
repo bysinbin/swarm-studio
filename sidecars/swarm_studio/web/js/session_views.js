@@ -372,6 +372,26 @@
       container.innerHTML = '';
       return;
     }
+    if (snap.isPty) {
+      container.innerHTML =
+        buildSessionActionBar(snap) +
+        `<div class="card" style="padding:18px;margin-bottom:12px">` +
+        `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">` +
+        `<span class="badge pty">PTY ${snap.ptyRunning ? 'Live' : 'Stopped'}</span>` +
+        `<strong>${esc(snap.title)}</strong>` +
+        `<span class="spacer"></span>` +
+        `<button type="button" class="btn-ghost sm" data-sv-act="gotoWorkspace">Open Live Terminal →</button>` +
+        `</div>` +
+        `<p class="muted" style="font-size:12px;margin:0 0 8px">${esc(snap.workspacePath || 'Interactive agy ConPTY session')}</p>` +
+        `<div class="mono" style="font-size:11.5px;padding:8px 10px;border-radius:8px;background:var(--ss-surface-2);border:1px solid var(--ss-border)">${esc(snap.activity || 'Interactive agy PTY ready')}</div>` +
+        `</div>` +
+        ((snap.btwThreads?.length || 0) > 0
+          ? `<div class="card"><div class="card-head"><span class="card-title">Linked /btw Threads in ${esc(snap.projectName || 'Project')}</span></div>${buildAgentsAndBtwCardBody(snap)}</div>`
+          : '');
+      wireCommonHeaderActions(container, snap, onAction);
+      return;
+    }
+
     const prevInput = container.querySelector('#prism-sess-input');
     const prevDraft = prevInput ? prevInput.value : '';
     const prevFocused = Boolean(prevInput && document.activeElement === prevInput);
@@ -691,6 +711,18 @@
   function renderSessionChat(container, onAction) {
     const snap = state.sessionSnap;
     if (!snap) { container.innerHTML = ''; return; }
+    if (snap.isPty) {
+      container.innerHTML =
+        buildSessionActionBar(snap) +
+        `<div class="card" style="text-align:center;padding:30px 20px">` +
+        `<span class="badge pty" style="margin-bottom:8px">PTY ${snap.ptyRunning ? 'Live' : 'Stopped'}</span>` +
+        `<h3 style="margin:6px 0">Interactive agy Terminal Session</h3>` +
+        `<p class="muted" style="margin:0 0 12px;font-size:12px">Type directly in the composer below (including <code>/btw</code>, <code>/plan</code>, <code>/compact</code>) or open the live terminal view in Workspace.</p>` +
+        `<button type="button" class="send-btn" data-sv-act="gotoWorkspace" style="height:30px">Open Live Terminal →</button>` +
+        `</div>`;
+      wireCommonHeaderActions(container, snap, onAction);
+      return;
+    }
 
     const allChat = (state.sessionAllSteps || []).filter((st) => {
       if (!isChatStep(st)) return false;

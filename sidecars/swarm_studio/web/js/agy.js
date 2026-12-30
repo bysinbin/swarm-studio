@@ -24,7 +24,7 @@
   let agyCmdHistory = [];
   let agyHistIdx = -1;
   let agyAttachments = [];
-  let agyCallbacks = { onProjectsChanged: null, onBridgeChanged: null };
+  let agyCallbacks = { onProjectsChanged: null, onBridgeChanged: null, onAgySessionsChanged: null };
   let usageData = null;
   let usageLoading = false;
   let usageLastFetch = 0;
@@ -293,7 +293,7 @@
       try { textareaEl.setSelectionRange(nextPos, nextPos); } catch { /* ignore */ }
       hide();
       if (onInsert) onInsert(item);
-      if (item.ptyOnly && !allowPtyOnly) {
+      if (item.ptyOnly && !(typeof allowPtyOnly === 'function' ? allowPtyOnly() : allowPtyOnly)) {
         if (state.runtimeInfo?.agyPty) {
           showToast(`${item.cmd} runs interactively — opening agy PTY`, 'ok');
           openAgyModal({ prefill: `${item.cmd} ` });
@@ -692,6 +692,7 @@
       renderAgyTerminal();
       startAgyPolling();
       showToast('agy PTY session started', 'ok');
+      agyCallbacks.onAgySessionsChanged?.({ ptyId: activePtyId });
       setTimeout(() => document.getElementById('agy-input')?.focus(), 60);
     } catch (err) {
       showToast(err?.message || 'Failed to start agy PTY', 'error');
@@ -757,6 +758,21 @@
     }
   }
 
+  async function focusAgyPty(ptyId) {
+    if (!ptyId) {
+      await openAgyModal();
+      return;
+    }
+    activePtyId = ptyId;
+    await openAgyModal();
+    renderAgyTabs();
+    renderAgyTerminal();
+    if (state.runtimeInfo?.agyPty) {
+      startAgyPolling();
+      pollAgyOutput();
+    }
+  }
+
   function closeAgyModal() {
     document.getElementById('agy-modal')?.classList.add('hidden');
     stopAgyPolling();
@@ -768,6 +784,15 @@
       if (e.target.id === 'agy-modal') closeAgyModal();
     });
     document.getElementById('agy-start-btn')?.addEventListener('click', () => startAgySession());
+    document.getElementById('agy-pin-workspace-btn')?.addEventListener('click', () => {
+      const targetId = activePtyId;
+      closeAgyModal();
+      if (targetId) {
+        agyCallbacks.onAgySessionsChanged?.({ selectPtyId: targetId });
+      } else {
+        showToast('Start an agy PTY session first', 'error');
+      }
+    });
     document.getElementById('agy-login-btn')?.addEventListener('click', async () => {
       try {
         const res = await apiPost('/api/agy/login', {});
@@ -791,6 +816,7 @@
         agyBufByPty.delete(stoppingId);
         agySeqByPty.delete(stoppingId);
         showToast('Session stopped', 'ok');
+        agyCallbacks.onAgySessionsChanged?.({ stoppedPtyId: stoppingId });
         await refreshAgyStatus();
         renderAgyTerminal();
       } catch (err) {
@@ -1077,9 +1103,10 @@
     });
   }
 
-  function initAgyExtras({ onProjectsChanged, onBridgeChanged } = {}) {
+  function initAgyExtras({ onProjectsChanged, onBridgeChanged, onAgySessionsChanged } = {}) {
     agyCallbacks.onProjectsChanged = onProjectsChanged || null;
     agyCallbacks.onBridgeChanged = onBridgeChanged || null;
+    agyCallbacks.onAgySessionsChanged = onAgySessionsChanged || null;
     wireAgyModalEvents();
     wireNewProjectModalEvents();
     initBridgePopover();
@@ -1087,6 +1114,7 @@
   }
 
   Object.assign(SS, {
+    ansiToHtml,
     attachSlashPalette,
     closeAgyModal,
     closeNewProjectModal,
@@ -1094,6 +1122,7 @@
     closeUsagePopover,
     fetchModelUsage,
     fmtCtxTok,
+    focusAgyPty,
     initAgyExtras,
     isAgyModalOpen,
     loadSlashCommands,

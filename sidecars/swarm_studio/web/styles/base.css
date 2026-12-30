@@ -3976,6 +3976,39 @@ button.artifact-chip:hover { border-color: var(--ss-accent); background: var(--s
   text-overflow: ellipsis;
 }
 
+/* Inline Live agy PTY Card inside Workspace */
+.session-item.is-pty {
+  border-color: rgba(45, 212, 191, 0.38);
+}
+.inline-pty-card {
+  padding: 0;
+  overflow: hidden;
+  margin-bottom: 12px;
+  border-color: rgba(45, 212, 191, 0.32);
+}
+.inline-pty-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 7px 10px;
+  background: var(--ss-surface-2);
+  border-bottom: 1px solid var(--ss-border);
+}
+.inline-pty-out {
+  margin: 0;
+  padding: 12px 14px;
+  background: #070a11;
+  color: #e2e8f0;
+  font-size: 11.8px;
+  line-height: 1.45;
+  min-height: 220px;
+  max-height: 460px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 @media (max-width: 680px) {
   .sv-tl-axis { padding-left: 0; }
   .sv-tl-lane { grid-template-columns: 1fr; gap: 4px; }

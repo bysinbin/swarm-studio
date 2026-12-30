@@ -1,10 +1,12 @@
+use crate::agy_pty::AgyManager;
 use crate::brain::{
     brain_path, describe_tool_call, find_app_data_dirs, format_attachments_suffix,
     get_cached_conv_meta, get_cached_project, humanize_model, hydrate_meta_cache,
-    infer_project_from_path, is_ui_only_system_message, is_valid_id, now_ms, ok_brain_file,
-    one_line, parse_checklist_steps, parse_rfc3339_ms, safe_readdir, stat_of,
-    summarize_checklist, summarize_transcript, thinking_heading, transcript_path, value_str,
-    within_dir, ChecklistItem, TranscriptSummary,
+    infer_cli_btw_workspace, infer_project_from_path, is_ui_only_system_message, is_valid_id,
+    is_valid_pty_id, now_ms, ok_brain_file, one_line, parse_checklist_steps, parse_rfc3339_ms,
+    resolve_or_register_workspace_project, safe_readdir, stat_of, summarize_checklist,
+    summarize_transcript, thinking_heading, transcript_path, value_str, within_dir,
+    ChecklistItem, TranscriptSummary,
 };
 use crate::bridge_client::BridgeClient;
 use crate::swarm_engine::get_swarm_registry_sets;
@@ -306,6 +308,7 @@ pub fn list_sessions(
     include_btw: bool,
     include_subagents: bool,
     limit: usize,
+    agy: &AgyManager,
 ) -> Value {
     hydrate_meta_cache();
     let safe_limit = limit.clamp(10, 250);
@@ -406,23 +409,30 @@ pub fn list_sessions(
         }
 
         let persisted = get_cached_conv_meta(&id);
+        let source = source_of_app_data(&app_data);
         let mut project_id = persisted
             .as_ref()
             .map(|c| c.project_id.clone())
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && s != "default-cli-project")
             .unwrap_or_else(|| "outside-of-project".into());
-        if project_id == "outside-of-project" && !head.inferred_path.is_empty() {
-            if let Some((pid, _)) = infer_project_from_path(&head.inferred_path) {
-                project_id = pid;
-            }
-        }
-        let proj_info = get_cached_project(&project_id);
         let title = persisted
             .as_ref()
             .map(|c| c.title.clone())
             .filter(|s| !s.is_empty())
             .or_else(|| if !head.title.is_empty() { Some(head.title.clone()) } else { None })
             .unwrap_or_else(|| format!("Conversation {}", &id[..id.len().min(8)]));
+        if project_id == "outside-of-project" && source == "cli" && is_btw {
+            if let Some(ws) = infer_cli_btw_workspace(&title, head.created_at) {
+                let (pid, _) = resolve_or_register_workspace_project(&ws);
+                project_id = pid;
+            }
+        }
+        if project_id == "outside-of-project" && !head.inferred_path.is_empty() {
+            if let Some((pid, _)) = infer_project_from_path(&head.inferred_path) {
+                project_id = pid;
+            }
+        }
+        let proj_info = get_cached_project(&project_id);
         let fork_step_index = if is_btw { head.first_step_index } else { 0 };
         let own_steps = if is_btw && tr.steps > fork_step_index {
             tr.steps - fork_step_index
@@ -490,6 +500,102 @@ pub fn list_sessions(
         }));
     }
 
+    // Inject / annotate live agy ConPTY sessions in the left Conversations list
+    agy.sync_linked_conversations();
+    let agy_sessions = agy.list_all_meta();
+    let mut pty_count = 0usize;
+    for pty in agy_sessions {
+        pty_count += 1;
+        let mut matched_existing = false;
+        if !pty.linked_conv_id.is_empty() {
+            for item in sessions.iter_mut() {
+                if item.get("id").and_then(|v| v.as_str()) == Some(pty.linked_conv_id.as_str()) {
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.insert("ptyId".into(), json!(pty.id));
+                        obj.insert("ptyRunning".into(), json!(pty.running));
+                        if pty.running {
+                            let prev_status = obj.get("status").and_then(|v| v.as_str()).unwrap_or("waiting").to_string();
+                            if prev_status != "working" {
+                                obj.insert("status".into(), json!("working"));
+                                running += 1;
+                                if prev_status == "error" {
+                                    error = error.saturating_sub(1);
+                                } else {
+                                    idle = idle.saturating_sub(1);
+                                }
+                            }
+                            let prev_up = obj.get("updatedAt").and_then(|v| v.as_i64()).unwrap_or(0);
+                            obj.insert("updatedAt".into(), json!(prev_up.max(pty.last_output_at)));
+                            let prev_act = obj.get("activity").and_then(|v| v.as_str()).unwrap_or("");
+                            if prev_act.is_empty() && !pty.last_line.is_empty() {
+                                obj.insert("activity".into(), json!(pty.last_line));
+                            }
+                        }
+                    }
+                    matched_existing = true;
+                    break;
+                }
+            }
+        }
+        if matched_existing {
+            continue;
+        }
+        let (proj_id, proj_meta) = resolve_or_register_workspace_project(&pty.cwd);
+        let st_str = if pty.running { "working" } else { "waiting" };
+        if pty.running {
+            running += 1;
+        } else {
+            idle += 1;
+        }
+        let eff_up = pty.last_output_at.max(pty.created_at);
+        let entry = projects_map
+            .entry(proj_id.clone())
+            .or_insert_with(|| (proj_meta.name.clone(), proj_meta.workspace_path.clone(), 0, 0, 0, 0));
+        entry.2 += 1;
+        if pty.running {
+            entry.3 += 1;
+        }
+        entry.5 = entry.5.max(eff_up);
+
+        sessions.push(json!({
+            "id": pty.id,
+            "ptyId": pty.id,
+            "isPty": true,
+            "ptyRunning": pty.running,
+            "linkedConvId": pty.linked_conv_id,
+            "projectId": proj_id,
+            "projectName": proj_meta.name,
+            "workspacePath": pty.cwd,
+            "title": format!("agy PTY · {}", pty.title),
+            "summary": if pty.cwd.is_empty() { "Interactive agy terminal".to_string() } else { pty.cwd.clone() },
+            "status": st_str,
+            "runState": "",
+            "steps": 0,
+            "totalTrajectorySteps": 0,
+            "forkStepIndex": 0,
+            "activity": if !pty.last_line.is_empty() { pty.last_line } else if pty.running { "Interactive agy PTY ready".into() } else { "PTY stopped".into() },
+            "activityKind": "pty",
+            "checklist": Value::Null,
+            "focus": "",
+            "activeWorkersCount": 0,
+            "liveWorkersCount": 0,
+            "modelLabel": humanize_model(&pty.model),
+            "pinned": pty.running,
+            "starred": false,
+            "tags": ["pty"],
+            "isCurrent": false,
+            "isSwarm": false,
+            "isSwarmWorker": false,
+            "isSubagent": false,
+            "isBtw": false,
+            "source": "cli",
+            "parentId": "",
+            "createdAt": pty.created_at,
+            "updatedAt": eff_up,
+            "transcriptBytes": 0,
+        }));
+    }
+
     if !btw_index.is_empty() {
         if let Ok(mut g) = btw_index_cache().lock() {
             *g = btw_index;
@@ -543,7 +649,7 @@ pub fn list_sessions(
     json!({
         "currentConvId": current_conv_id,
         "lsConnected": false,
-        "counts": { "running": running, "idle": idle, "error": error, "btw": btw_count, "total": sessions.len() },
+        "counts": { "running": running, "idle": idle, "error": error, "btw": btw_count, "pty": pty_count, "total": sessions.len() },
         "projects": projects,
         "sessions": sessions,
     })
@@ -651,7 +757,98 @@ fn list_session_tasks(app_data: &Path, conv_id: &str) -> Vec<Value> {
     out.into_iter().take(15).map(|x| x.1).collect()
 }
 
-pub fn get_session_snapshot(conv_id: &str, tail: usize, before: usize, client_etag: &str, current_conv_id: &str) -> Option<Value> {
+fn get_pty_session_snapshot(pty_id: &str, agy: &AgyManager) -> Option<Value> {
+    let sess = agy.get(pty_id)?;
+    let info = sess.info();
+    let (project_id, proj_meta) = resolve_or_register_workspace_project(&info.cwd);
+    let btw_threads: Vec<Value> = if project_id == "outside-of-project" {
+        Vec::new()
+    } else {
+        btw_index_cache()
+            .lock()
+            .ok()
+            .map(|list| {
+                list.iter()
+                    .filter(|b| b.get("projectId").and_then(|v| v.as_str()) == Some(project_id.as_str()))
+                    .take(15)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let status = if info.running { "working" } else { "waiting" };
+    let etag = format!("pty:{}:{}:{}", info.id, info.running, info.last_output_at);
+    Some(json!({
+        "sessionId": info.id,
+        "ptyId": info.id,
+        "isPty": true,
+        "ptyRunning": info.running,
+        "linkedConvId": info.linked_conv_id,
+        "projectId": project_id,
+        "projectName": proj_meta.name,
+        "workspacePath": info.cwd,
+        "title": format!("agy PTY · {}", info.title),
+        "summary": if info.cwd.is_empty() { "Interactive agy ConPTY session".to_string() } else { info.cwd.clone() },
+        "isCurrent": false,
+        "isSwarm": false,
+        "isBtw": false,
+        "source": "cli",
+        "forkStepIndex": 0,
+        "parentConversationId": "",
+        "pinned": info.running,
+        "starred": false,
+        "tags": ["pty"],
+        "status": status,
+        "runState": "",
+        "activity": if !info.last_line.is_empty() { info.last_line } else if info.running { "Interactive agy PTY ready".into() } else { "PTY stopped".into() },
+        "activityKind": "pty",
+        "activeWorkerName": "",
+        "stats": {
+            "totalSteps": 0,
+            "parsedSteps": 0,
+            "userTurns": 0,
+            "plannerTurns": 0,
+            "toolCalls": 0,
+            "errorCount": 0,
+            "checkpointCount": 0,
+            "tokens": { "input": 0, "cacheRead": 0, "output": 0, "total": 0 },
+            "latestModel": humanize_model(&info.model),
+            "models": if info.model.is_empty() { vec![] } else { vec![humanize_model(&info.model)] },
+            "startedAt": info.created_at,
+            "updatedAt": info.last_output_at.max(info.created_at),
+            "toolBreakdown": [],
+        },
+        "contextWindow": Value::Null,
+        "checklist": Value::Null,
+        "checklistHistory": [],
+        "liveFocus": Value::Null,
+        "latestThinking": Value::Null,
+        "subagents": [],
+        "subagentsTotal": 0,
+        "btwThreads": btw_threads,
+        "tasks": [],
+        "artifacts": [],
+        "truncatedHead": false,
+        "offset": 0,
+        "before": 0,
+        "totalVisibleSteps": 0,
+        "steps": [],
+        "etag": etag,
+        "updatedAt": info.last_output_at.max(info.created_at),
+    }))
+}
+
+pub fn get_session_snapshot(
+    conv_id: &str,
+    tail: usize,
+    before: usize,
+    client_etag: &str,
+    current_conv_id: &str,
+    agy: &AgyManager,
+) -> Option<Value> {
+    if is_valid_pty_id(conv_id) {
+        return get_pty_session_snapshot(conv_id, agy);
+    }
     hydrate_meta_cache();
     let (app_data, tr_path) = locate_conv_app_data(conv_id)?;
     let st = stat_of(&tr_path);
@@ -1239,18 +1436,27 @@ pub fn get_session_snapshot(conv_id: &str, tail: usize, before: usize, client_et
     }
 
     let persisted = get_cached_conv_meta(conv_id);
-    let project_id = persisted
+    let source = source_of_app_data(&app_data);
+    let mut project_id = persisted
         .as_ref()
         .map(|c| c.project_id.clone())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && s != "default-cli-project")
         .unwrap_or_else(|| "outside-of-project".into());
-    let project_info = get_cached_project(&project_id);
     let title = persisted
         .as_ref()
         .map(|c| c.title.clone())
         .filter(|s| !s.is_empty())
         .or_else(|| if !fallback_title.is_empty() { Some(fallback_title.clone()) } else { None })
         .unwrap_or_else(|| format!("Conversation {}", &conv_id[..conv_id.len().min(8)]));
+    if project_id == "outside-of-project" && source == "cli" && is_btw {
+        if let Some(ws) = infer_cli_btw_workspace(&title, started_at) {
+            let (pid, _) = resolve_or_register_workspace_project(&ws);
+            project_id = pid;
+        }
+    }
+    let project_info = get_cached_project(&project_id);
+    let linked_pty_id = agy.find_running_by_conv_id(conv_id).unwrap_or_default();
+    let linked_pty_running = !linked_pty_id.is_empty();
 
     let btw_threads: Vec<Value> = if is_btw || project_id == "outside-of-project" {
         Vec::new()
@@ -1282,7 +1488,9 @@ pub fn get_session_snapshot(conv_id: &str, tail: usize, before: usize, client_et
         "isCurrent": !current_conv_id.is_empty() && conv_id == current_conv_id,
         "isSwarm": swarm_ids.contains(conv_id),
         "isBtw": is_btw,
-        "source": source_of_app_data(&app_data),
+        "source": source,
+        "ptyId": linked_pty_id,
+        "ptyRunning": linked_pty_running,
         "forkStepIndex": if is_btw { first_idx } else { 0 },
         "parentConversationId": "",
         "pinned": false,
@@ -1502,7 +1710,7 @@ pub async fn create_session(payload: &Value, bridge: &BridgeClient) -> (u16, Val
     }
 }
 
-pub async fn send_session_message(payload: &Value, bridge: &BridgeClient) -> (u16, Value) {
+pub async fn send_session_message(payload: &Value, bridge: &BridgeClient, agy: &AgyManager) -> (u16, Value) {
     let conv_id = payload.get("conversationId").and_then(|v| v.as_str()).unwrap_or("").trim();
     let msg = payload.get("message").and_then(|v| v.as_str()).unwrap_or("").trim();
     let model = payload.get("model").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -1511,12 +1719,29 @@ pub async fn send_session_message(payload: &Value, bridge: &BridgeClient) -> (u1
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
         .unwrap_or_default();
-    if !is_valid_id(conv_id) {
+    if !is_valid_id(conv_id) && !is_valid_pty_id(conv_id) {
         return (400, json!({ "ok": false, "error": "Invalid conversationId." }));
     }
     let full_msg = format!("{}{}", msg, format_attachments_suffix(&attachments)).trim().to_string();
     if full_msg.is_empty() {
         return (400, json!({ "ok": false, "error": "Message cannot be empty." }));
+    }
+    // Priority 0: route straight into a live agy ConPTY session (supports /btw, /plan, etc.)
+    if is_valid_pty_id(conv_id) {
+        let (code, val) = agy.send_input(conv_id, &full_msg, true, "");
+        return if code == 200 {
+            (200, json!({ "ok": true, "mode": "agy-pty", "ptyId": conv_id }))
+        } else {
+            (code, val)
+        };
+    }
+    if let Some(pty_id) = agy.find_running_by_conv_id(conv_id) {
+        let (code, val) = agy.send_input(&pty_id, &full_msg, true, "");
+        return if code == 200 {
+            (200, json!({ "ok": true, "mode": "agy-pty", "ptyId": pty_id }))
+        } else {
+            (code, val)
+        };
     }
     if std::env::var("ANTIGRAVITY_LS_ADDRESS").unwrap_or_default().is_empty()
         || std::env::var("ANTIGRAVITY_CSRF_TOKEN").unwrap_or_default().is_empty()

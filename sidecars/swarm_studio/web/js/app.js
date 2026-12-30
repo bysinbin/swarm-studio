@@ -18,6 +18,7 @@
     fetchModelUsage,
     fmtNum,
     fmtRel,
+    focusAgyPty,
     getCurrentConvId,
     getLastSwarmId,
     initAgyExtras,
@@ -206,7 +207,7 @@
         ? filteredSessions.map((s) => (
           `<button type="button" class="swarm-item ${state.activeKind === 'session' && s.id === state.selectedSessionId ? 'selected' : ''}" data-pick-session="${esc(s.id)}">` +
           `<div class="swarm-item-top">` +
-          `<span class="swarm-item-name"><span class="state-dot ${s.status === 'working' ? 'working' : s.status === 'error' ? 'error' : 'waiting'}" style="display:inline-block;margin-right:5px;vertical-align:middle"></span>${s.isBtw ? `<span class="badge btw" style="padding:0 4px;font-size:9px;margin-right:4px">BTW</span>` : ''}${s.source === 'cli' ? `<span class="badge role" style="padding:0 4px;font-size:8.8px;margin-right:4px">CLI</span>` : ''}${esc(s.title)}</span>` +
+          `<span class="swarm-item-name"><span class="state-dot ${s.status === 'working' ? 'working' : s.status === 'error' ? 'error' : 'waiting'}" style="display:inline-block;margin-right:5px;vertical-align:middle"></span>${(s.isPty || s.ptyId) ? `<span class="badge pty" style="padding:0 4px;font-size:8.8px;margin-right:4px">PTY</span>` : ''}${s.isBtw ? `<span class="badge btw" style="padding:0 4px;font-size:9px;margin-right:4px">BTW</span>` : ''}${s.source === 'cli' && !s.isPty && !s.ptyId ? `<span class="badge role" style="padding:0 4px;font-size:8.8px;margin-right:4px">CLI</span>` : ''}${esc(s.title)}</span>` +
           `<span class="status-pill ${s.status === 'working' ? 'live' : s.status === 'error' ? 'err' : 'archived'}" style="height:18px;font-size:9.5px;padding:0 6px">` +
           `<span class="status-dot"></span>${s.status === 'working' ? 'Running' : s.status === 'error' ? 'Error' : 'Idle'}` +
           `</span>` +
@@ -846,6 +847,16 @@
       openNewProjectModal();
     } else if (evt.type === 'openAgyPty') {
       openAgyModal({ cwd: evt.cwd || '', autoStart: false });
+    } else if (evt.type === 'focusAgyPty') {
+      focusAgyPty(evt.ptyId || '');
+    } else if (evt.type === 'ptyStopped') {
+      fetchSessionsList().then(() => {
+        if (state.selectedSessionId === evt.ptyId && state.sessions.length) {
+          selectSession(state.sessions[0].id);
+        } else {
+          renderAll({ force: true });
+        }
+      });
     } else if (evt.type === 'switchToSwarm') {
       state.activeKind = 'swarm';
       if (state.tab === 'sessions') state.tab = 'overview';
@@ -1002,7 +1013,11 @@
         if (sel.innerHTML !== desired) sel.innerHTML = desired;
         sel.value = opts.some((o) => o.id === state.composerTarget) ? state.composerTarget : sess.sessionId;
         const input = $('composer-input');
-        if (input) input.placeholder = `Message conversation…`;
+        if (input) {
+          input.placeholder = (sess.isPty || sess.ptyId)
+            ? `Message or /btw <question> (live agy PTY)…`
+            : `Message conversation…`;
+        }
       } else if (s) {
         const members = s.members || [];
         const defaultTarget = s.members.find((m) => m.role === 'coordinator')?.name || members[0]?.name || '';
@@ -1552,7 +1567,12 @@
       try {
         if (window.sidecar.standalone) {
           const res = await window.sidecar.agent.sendMessage(text, targetId, { attachments: attPaths });
-          showToast(res?.mode === 'agy-cli' ? 'Sent via agy CLI' : 'Sent to conversation', 'ok');
+          if (res?.mode === 'agy-pty') {
+            showToast('Sent to live agy PTY', 'ok');
+            if (typeof SS.pollInlinePtyNow === 'function') setTimeout(SS.pollInlinePtyNow, 120);
+          } else {
+            showToast(res?.mode === 'agy-cli' ? 'Sent via agy CLI' : 'Sent to conversation', 'ok');
+          }
         } else {
           await window.sidecar.agent.sendMessage(fullTextForNative, targetId);
           showToast('Sent to conversation', 'ok');
@@ -1722,7 +1742,9 @@
       }
     });
 
-    attachSlashPalette($('composer-input'), { allowPtyOnly: false });
+    attachSlashPalette($('composer-input'), {
+      allowPtyOnly: () => Boolean(state.sessionSnap?.isPty || state.sessionSnap?.ptyId),
+    });
     attachSlashPalette($('nc-prompt'), { allowPtyOnly: false });
 
     initAgyExtras({
@@ -1734,6 +1756,19 @@
       onBridgeChanged: async () => {
         await fetchRuntimeInfo();
         renderAll({ force: true });
+      },
+      onAgySessionsChanged: async (info) => {
+        await fetchSessionsList();
+        if (info?.selectPtyId) {
+          state.activeKind = 'session';
+          switchTab('sessions');
+          await selectSession(info.selectPtyId);
+        } else if (info?.stoppedPtyId && state.selectedSessionId === info.stoppedPtyId) {
+          if (state.sessions.length) await selectSession(state.sessions[0].id);
+          else renderAll({ force: true });
+        } else {
+          renderAll({ force: true });
+        }
       },
     });
 

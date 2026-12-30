@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "console")]
 
 mod agy_pty;
@@ -341,16 +342,16 @@ async fn h_frame(Query(q): Query<HashMap<String, String>>) -> Response {
     }
 }
 
-async fn h_sessions(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+async fn h_sessions(State(st): State<Arc<AppState>>, Query(q): Query<HashMap<String, String>>) -> Json<Value> {
     let conv = q.get("conversationId").map(|s| s.as_str()).unwrap_or("");
     let inc_sw = q.get("includeSwarms").map(|s| s != "0" && s != "false").unwrap_or(true);
     let inc_btw = q.get("includeBtw").map(|s| s != "0" && s != "false").unwrap_or(true);
     let inc_sub = q.get("includeSubagents").map(|s| s == "1" || s == "true").unwrap_or(false);
     let limit = q.get("limit").and_then(|s| s.parse().ok()).unwrap_or(100);
-    Json(list_sessions(conv, inc_sw, inc_btw, inc_sub, limit))
+    Json(list_sessions(conv, inc_sw, inc_btw, inc_sub, limit, &st.agy))
 }
 
-async fn h_session(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+async fn h_session(State(st): State<Arc<AppState>>, Query(q): Query<HashMap<String, String>>) -> Json<Value> {
     let conv = q.get("conversationId").map(|s| s.as_str()).unwrap_or("");
     let sid = q.get("sessionId").map(|s| s.trim()).unwrap_or(conv);
     if sid.is_empty() {
@@ -359,7 +360,7 @@ async fn h_session(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
     let tail = q.get("tail").and_then(|s| s.parse().ok()).unwrap_or(120);
     let before = q.get("before").and_then(|s| s.parse().ok()).unwrap_or(0);
     let etag = q.get("etag").map(|s| s.as_str()).unwrap_or("");
-    match get_session_snapshot(sid, tail, before, etag, conv) {
+    match get_session_snapshot(sid, tail, before, etag, conv, &st.agy) {
         Some(v) => Json(v),
         None => Json(json!({ "sessionId": Value::Null, "empty": true, "error": "Conversation not found" })),
     }
@@ -414,7 +415,7 @@ async fn h_create_session(State(st): State<Arc<AppState>>, Json(body): Json<Valu
 }
 
 async fn h_send_message(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
-    let (code, val) = send_session_message(&body, &st.bridge).await;
+    let (code, val) = send_session_message(&body, &st.bridge, &st.agy).await;
     json_status(code, val)
 }
 

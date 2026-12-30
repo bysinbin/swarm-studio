@@ -195,6 +195,12 @@ pub fn is_valid_id(id: &str) -> bool {
         .is_match(id)
 }
 
+pub fn is_valid_pty_id(id: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^pty-[0-9a-fA-F]{6,}$").unwrap())
+        .is_match(id)
+}
+
 pub fn stat_of(path: &Path) -> FileStat {
     match fs::metadata(path) {
         Ok(m) => {
@@ -900,7 +906,27 @@ fn load_from_summaries_dbs(
     convs: &mut HashMap<String, ConvMeta>,
 ) {
     use rusqlite::{Connection, OpenFlags};
-    for app_data in app_dirs {
+
+    // Process Desktop (non-CLI) DBs first so CLI `default-cli-project` rows merge cleanly.
+    let mut ordered_dirs: Vec<&PathBuf> = app_dirs.iter().collect();
+    ordered_dirs.sort_by_key(|d| {
+        let lower = d.to_string_lossy().to_ascii_lowercase();
+        if lower.contains("cli") { 1 } else { 0 }
+    });
+
+    // Build normalized workspace path -> project_id lookup from existing projects.
+    let mut ws_to_pid: HashMap<String, String> = HashMap::new();
+    for (pid, info) in projects.iter() {
+        if pid.is_empty() || pid == "outside-of-project" || info.workspace_path.is_empty() {
+            continue;
+        }
+        let norm = info.workspace_path.replace('\\', "/").trim_end_matches('/').to_lowercase();
+        if !norm.is_empty() {
+            ws_to_pid.entry(norm).or_insert_with(|| pid.clone());
+        }
+    }
+
+    for app_data in ordered_dirs {
         let db_path = app_data.join("conversation_summaries.db");
         if !db_path.is_file() {
             continue;
@@ -944,21 +970,31 @@ fn load_from_summaries_dbs(
             } else {
                 String::new()
             };
+            let ws_norm = ws_path.replace('\\', "/").trim_end_matches('/').to_lowercase();
 
-            let eff_pid = if !raw_pid.is_empty() && raw_pid != "outside-of-project" {
+            let is_placeholder_pid = raw_pid.is_empty()
+                || raw_pid == "outside-of-project"
+                || raw_pid == "default-cli-project";
+            let eff_pid = if !is_placeholder_pid {
                 raw_pid
-            } else if !ws_path.is_empty() {
-                let norm = ws_path.replace('\\', "/").to_lowercase();
-                let mut h = Sha256::new();
-                h.update(norm.as_bytes());
-                let digest = h.finalize();
-                let hex_str: String = digest.iter().take(6).map(|b| format!("{:02x}", b)).collect();
-                format!("ws-{}", hex_str)
+            } else if !ws_norm.is_empty() {
+                if let Some(existing) = ws_to_pid.get(&ws_norm) {
+                    existing.clone()
+                } else {
+                    let mut h = Sha256::new();
+                    h.update(ws_norm.as_bytes());
+                    let digest = h.finalize();
+                    let hex_str: String = digest.iter().take(6).map(|b| format!("{:02x}", b)).collect();
+                    format!("ws-{}", hex_str)
+                }
             } else {
                 String::new()
             };
 
             if !eff_pid.is_empty() {
+                if !ws_norm.is_empty() {
+                    ws_to_pid.entry(ws_norm).or_insert_with(|| eff_pid.clone());
+                }
                 let pname = project_name_from_ws(&ws_path);
                 merge_project_entry(projects, eff_pid.clone(), pname, ws_path);
             }
@@ -969,7 +1005,12 @@ fn load_from_summaries_dbs(
                 entry.title = title_clean;
             }
             let preserve_local = entry.project_id.starts_with("local-");
-            if !preserve_local && !eff_pid.is_empty() && (entry.project_id.is_empty() || entry.project_id == "outside-of-project") {
+            if !preserve_local
+                && !eff_pid.is_empty()
+                && (entry.project_id.is_empty()
+                    || entry.project_id == "outside-of-project"
+                    || entry.project_id == "default-cli-project")
+            {
                 entry.project_id = eff_pid;
             }
         }
@@ -1111,15 +1152,118 @@ pub fn infer_project_from_path(inferred: &str) -> Option<(String, ProjectMeta)> 
         return None;
     }
     hydrate_meta_cache();
-    let norm = inferred.replace('\\', "/").to_lowercase();
+    let norm = inferred.replace('\\', "/").trim_end_matches('/').to_lowercase();
     let st = meta_cache().lock().unwrap();
     for (pid, info) in &st.projects {
         if info.workspace_path.is_empty() {
             continue;
         }
-        let ws = info.workspace_path.replace('\\', "/").to_lowercase();
+        let ws = info.workspace_path.replace('\\', "/").trim_end_matches('/').to_lowercase();
         if norm == ws || norm.starts_with(&format!("{}/", ws)) {
             return Some((pid.clone(), info.clone()));
+        }
+    }
+    None
+}
+
+pub fn resolve_or_register_workspace_project(ws_path: &str) -> (String, ProjectMeta) {
+    let trimmed = ws_path.trim().trim_end_matches(|c| c == '/' || c == '\\');
+    if trimmed.is_empty() {
+        return (
+            "outside-of-project".into(),
+            ProjectMeta {
+                name: "General".into(),
+                workspace_path: String::new(),
+            },
+        );
+    }
+    if let Some(hit) = infer_project_from_path(trimmed) {
+        return hit;
+    }
+    let norm = trimmed.replace('\\', "/").trim_end_matches('/').to_lowercase();
+    let mut h = Sha256::new();
+    h.update(norm.as_bytes());
+    let digest = h.finalize();
+    let hex_str: String = digest.iter().take(6).map(|b| format!("{:02x}", b)).collect();
+    let pid = format!("ws-{}", hex_str);
+    let name = project_name_from_ws(trimmed);
+    let meta = ProjectMeta {
+        name: if name.is_empty() {
+            format!("Project {}", &pid[..pid.len().min(8)])
+        } else {
+            name
+        },
+        workspace_path: trimmed.to_string(),
+    };
+    if let Ok(mut st) = meta_cache().lock() {
+        st.projects.entry(pid.clone()).or_insert_with(|| meta.clone());
+    }
+    (pid, meta)
+}
+
+#[derive(Default)]
+struct CliHistoryCache {
+    sig: String,
+    entries: Vec<(i64, String, String)>, // (timestamp_ms, workspace, display_without_btw)
+}
+
+fn cli_history_cache() -> &'static Mutex<CliHistoryCache> {
+    static CACHE: OnceLock<Mutex<CliHistoryCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(CliHistoryCache::default()))
+}
+
+pub fn infer_cli_btw_workspace(title: &str, created_at_ms: i64) -> Option<String> {
+    let hist_path = home_dir().join(".gemini").join("antigravity-cli").join("history.jsonl");
+    if !hist_path.is_file() {
+        return None;
+    }
+    let st = stat_of(&hist_path);
+    let mut cache = cli_history_cache().lock().ok()?;
+    if cache.sig != st.sig {
+        let size_u = st.size.max(0) as u64;
+        let len = size_u.min(64 * 1024) as usize;
+        let start = size_u.saturating_sub(len as u64);
+        let mut raw = String::new();
+        if let Ok(mut f) = File::open(&hist_path) {
+            let _ = f.seek(SeekFrom::Start(start));
+            let mut buf = vec![0u8; len];
+            let n = f.read(&mut buf).unwrap_or(0);
+            raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+            if start > 0 {
+                if let Some(nl) = raw.find('\n') {
+                    raw = raw[nl + 1..].to_string();
+                }
+            }
+        }
+        let mut entries = Vec::new();
+        for line in raw.lines() {
+            let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+                continue;
+            };
+            let ws = v.get("workspace").and_then(|x| x.as_str()).unwrap_or("").trim();
+            let disp = v.get("display").and_then(|x| x.as_str()).unwrap_or("").trim();
+            let ts = v.get("timestamp").and_then(|x| x.as_i64()).unwrap_or(0);
+            if ws.is_empty() || !disp.to_ascii_lowercase().starts_with("/btw ") {
+                continue;
+            }
+            let body = disp[5..].trim().to_lowercase();
+            entries.push((ts, ws.to_string(), body));
+        }
+        cache.sig = st.sig;
+        cache.entries = entries;
+    }
+
+    let t_low = title.trim().to_lowercase();
+    for (ts, ws, body) in cache.entries.iter().rev() {
+        if created_at_ms > 0 && *ts > 0 && (created_at_ms - *ts).abs() <= 60_000 {
+            return Some(ws.clone());
+        }
+        if !t_low.is_empty() && !body.is_empty() {
+            let t_pfx: String = t_low.chars().take(28).collect();
+            let b_pfx: String = body.chars().take(28).collect();
+            if body.contains(&t_pfx) || t_low.contains(&b_pfx) {
+                return Some(ws.clone());
+            }
         }
     }
     None
