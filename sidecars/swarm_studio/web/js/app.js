@@ -13,6 +13,7 @@
     clearMarkdownCache,
     closeAgyModal,
     closeBtwDrawer,
+    closeComposerModelPopover,
     closeNewProjectModal,
     closeSlashPalette,
     closeUsagePopover,
@@ -1749,9 +1750,10 @@
     });
 
     document.addEventListener('click', (e) => {
-      if (!e.target.closest('.switcher-wrap') && !e.target.closest('.theme-wrap') && !e.target.closest('.bridge-wrap') && !e.target.closest('.usage-wrap')) {
+      if (!e.target.closest('.switcher-wrap') && !e.target.closest('.theme-wrap') && !e.target.closest('.bridge-wrap') && !e.target.closest('.usage-wrap') && !e.target.closest('#composer-model-wrap')) {
         closeAllPopovers();
         closeUsagePopover();
+        closeComposerModelPopover();
         $('bridge-menu')?.classList.add('hidden');
         $('bridge-btn')?.setAttribute('aria-expanded', 'false');
       } else {
@@ -1769,6 +1771,9 @@
         }
         if (!e.target.closest('.usage-wrap')) {
           closeUsagePopover();
+        }
+        if (!e.target.closest('#composer-model-wrap')) {
+          closeComposerModelPopover();
         }
       }
     });
@@ -1917,16 +1922,6 @@
       const inp = $('composer-input');
       if (inp) inp.placeholder = `Message @${state.composerTarget}…`;
     });
-    const compModelEl = $('composer-model');
-    if (compModelEl) {
-      try {
-        const saved = localStorage.getItem('ss_composer_model') || '';
-        if (saved && [...compModelEl.options].some((o) => o.value === saved)) compModelEl.value = saved;
-      } catch { /* ignore */ }
-      compModelEl.addEventListener('change', (e) => {
-        try { localStorage.setItem('ss_composer_model', e.target.value || ''); } catch { /* ignore */ }
-      });
-    }
     $('composer-send')?.addEventListener('click', sendDirectMessage);
     $('composer-input')?.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && !e.shiftKey) {
@@ -1941,6 +1936,7 @@
           e.target.blur();
           closeAllPopovers();
           closeUsagePopover();
+          closeComposerModelPopover();
           closeSlashPalette();
           closeNewChatModal();
           closeNewProjectModal();
@@ -1954,6 +1950,7 @@
       if (e.key === 'Escape') {
         closeAllPopovers();
         closeUsagePopover();
+        closeComposerModelPopover();
         closeSlashPalette();
         $('raw-modal')?.classList.add('hidden');
         closeNewChatModal();

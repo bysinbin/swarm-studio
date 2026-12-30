@@ -305,14 +305,31 @@
         </button>
         <input id="composer-file-input" type="file" multiple class="hidden" aria-hidden="true">
         <textarea id="composer-input" class="composer-input" rows="1" placeholder="Message @coordinator… (type / for commands & skills)" aria-label="Direct message text"></textarea>
-        <div class="composer-model-wrap" title="Model for outgoing messages &amp; /btw">
-          <label class="sr-only" for="composer-model">Model</label>
-          <select id="composer-model" class="composer-model" aria-label="Model">
-            <option value="">Auto</option>
-            <option value="flash">Flash</option>
-            <option value="pro">Pro</option>
-            <option value="flash_lite">Flash Lite</option>
-          </select>
+        <div class="composer-model-wrap" id="composer-model-wrap">
+          <input type="hidden" id="composer-model" value="">
+          <button id="composer-model-btn" type="button" class="composer-model-btn" aria-haspopup="dialog" aria-expanded="false" title="Select model for outgoing messages &amp; /btw">
+            <span id="composer-model-icon" class="cm-icon" aria-hidden="true"></span>
+            <span id="composer-model-label" class="cm-label">Auto</span>
+            <span id="composer-model-effort" class="cm-effort hidden"></span>
+            <svg class="icon-xs cm-chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>
+          </button>
+          <div id="composer-model-menu" class="popover composer-model-menu hidden" role="dialog" aria-label="Select Model">
+            <div class="popover-head cm-head">
+              <span class="popover-title">Model</span>
+              <button id="composer-model-refresh" type="button" class="icon-btn" style="width:22px;height:22px" title="Refresh models" aria-label="Refresh models">
+                <svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.2 8a5.2 5.2 0 1 1-1.5-3.66M13.2 2.8v2.9h-2.9"/></svg>
+              </button>
+            </div>
+            <div id="composer-model-list" class="cm-list"></div>
+            <div class="cm-divider"></div>
+            <button id="composer-model-usage-btn" type="button" class="cm-footer-row">
+              <span class="cm-footer-left">
+                <svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 11.5a5.5 5.5 0 1 1 11 0"/><path d="M8 11.5l2.8-3.8"/><circle cx="8" cy="11.5" r="1" class="fill"/></svg>
+                <span>View Usage</span>
+              </span>
+              <svg class="icon-xs cm-row-chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
+            </button>
+          </div>
         </div>
         <button id="composer-send" type="button" class="send-btn" title="Send message (Enter)">
           <span>Send</span>

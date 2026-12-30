@@ -741,6 +741,264 @@
   }
 
   let agyModelsLoaded = false;
+  let agyModelsList = [];
+  let composerModelId = '';
+  let expandedModelFamily = '';
+
+  try { composerModelId = localStorage.getItem('ss_composer_model') || ''; } catch { /* ignore */ }
+
+  function modelBrandIconSvg(name) {
+    const s = String(name || '');
+    if (/^gemini/i.test(s)) {
+      return (
+        `<svg class="cm-brand-svg cm-brand-gemini" width="15" height="15" viewBox="0 0 24 24" aria-hidden="true">` +
+        `<defs><linearGradient id="cmGemGrad" x1="0" y1="0" x2="1" y2="1">` +
+        `<stop offset="0%" stop-color="#4285f4"/><stop offset="45%" stop-color="#2dd4bf"/><stop offset="78%" stop-color="#fbbc05"/><stop offset="100%" stop-color="#ea4335"/>` +
+        `</linearGradient></defs>` +
+        `<path fill="url(#cmGemGrad)" d="M12 2c.6 5.2 4.8 9.4 10 10-5.2.6-9.4 4.8-10 10-.6-5.2-4.8-9.4-10-10 5.2-.6 9.4-4.8 10-10Z"/>` +
+        `</svg>`
+      );
+    }
+    if (/^orchestrator/i.test(s)) {
+      return (
+        `<svg class="cm-brand-svg cm-brand-orch" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">` +
+        `<circle cx="5" cy="12" r="2.2"/><circle cx="19" cy="6" r="2.2"/><circle cx="19" cy="18" r="2.2"/>` +
+        `<path d="M7.2 12H12l4.8-5M12 12l4.8 5"/>` +
+        `</svg>`
+      );
+    }
+    if (/^claude/i.test(s)) {
+      return (
+        `<svg class="cm-brand-svg cm-brand-claude" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">` +
+        `<path d="M12 3v18M3 12h18M5.6 5.6l12.8 12.8M18.4 5.6 5.6 18.4"/>` +
+        `</svg>`
+      );
+    }
+    return (
+      `<svg class="cm-brand-svg cm-brand-auto" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" aria-hidden="true">` +
+      `<path d="M12 3l1.9 5.6L19.5 10.5l-5.6 1.9L12 18l-1.9-5.6L4.5 10.5l5.6-1.9L12 3Z"/>` +
+      `</svg>`
+    );
+  }
+
+  function normalizeEffortDisplay(effort) {
+    const e = String(effort || '').trim();
+    if (/^xhigh$/i.test(e)) return 'Extra High';
+    return e;
+  }
+
+  function effortRank(effort) {
+    const e = String(effort || '').toLowerCase();
+    if (e === 'low') return 0;
+    if (e === 'medium') return 1;
+    if (e === 'high') return 2;
+    if (e === 'xhigh' || e === 'extra high') return 3;
+    if (e === 'neon') return 0;
+    if (e === 'carbon') return 1;
+    return 9;
+  }
+
+  function parseModelEntry(m) {
+    const id = String(m?.id || '').trim();
+    const label = String(m?.label || id).trim();
+    const match = /^(.+?)\s*\(([^)]+)\)$/.exec(label);
+    if (match) {
+      const family = match[1].trim();
+      const effort = match[2].trim();
+      return { id, label, family, effort, effortDisplay: normalizeEffortDisplay(effort) };
+    }
+    return { id, label, family: label, effort: '', effortDisplay: '' };
+  }
+
+  function groupModelsByFamily(list) {
+    const src = Array.isArray(list) && list.length ? list : [
+      { id: 'flash', label: 'Flash (Fast)' },
+      { id: 'pro', label: 'Pro (Reasoning)' },
+      { id: 'flash_lite', label: 'Flash Lite (Light)' },
+    ];
+    const groupsMap = new Map();
+    for (const raw of src) {
+      const parsed = parseModelEntry(raw);
+      if (!parsed.id) continue;
+      if (!groupsMap.has(parsed.family)) {
+        groupsMap.set(parsed.family, {
+          family: parsed.family,
+          isNew: /^(gemini neon|gemini helium|orchestrator)$/i.test(parsed.family),
+          variants: [],
+        });
+      }
+      groupsMap.get(parsed.family).variants.push(parsed);
+    }
+    const groups = [...groupsMap.values()];
+    for (const g of groups) {
+      g.variants.sort((a, b) => effortRank(a.effort) - effortRank(b.effort));
+    }
+    return groups;
+  }
+
+  function humanizeFallbackModelId(id) {
+    const s = String(id || '').trim();
+    if (!s) return { family: 'Auto', effortDisplay: '' };
+    if (s === 'flash') return { family: 'Flash', effortDisplay: '' };
+    if (s === 'pro') return { family: 'Pro', effortDisplay: '' };
+    if (s === 'flash_lite') return { family: 'Flash Lite', effortDisplay: '' };
+    const parts = s.split(/[-_]+/).filter(Boolean).map((p) => p.charAt(0).toUpperCase() + p.slice(1));
+    if (parts.length > 1 && /^(low|medium|high|xhigh|neon|carbon)$/i.test(parts[parts.length - 1])) {
+      const eff = parts.pop();
+      return { family: parts.join(' '), effortDisplay: normalizeEffortDisplay(eff) };
+    }
+    return { family: parts.join(' '), effortDisplay: '' };
+  }
+
+  function renderComposerModelTrigger() {
+    const hiddenInp = document.getElementById('composer-model');
+    if (hiddenInp) hiddenInp.value = composerModelId;
+    const iconEl = document.getElementById('composer-model-icon');
+    const lblEl = document.getElementById('composer-model-label');
+    const effEl = document.getElementById('composer-model-effort');
+    if (!lblEl) return;
+
+    if (!composerModelId) {
+      if (iconEl) iconEl.innerHTML = modelBrandIconSvg('Auto');
+      lblEl.textContent = 'Auto';
+      if (effEl) { effEl.textContent = ''; effEl.classList.add('hidden'); }
+      return;
+    }
+    const found = agyModelsList.find((m) => m.id === composerModelId);
+    const info = found ? parseModelEntry(found) : humanizeFallbackModelId(composerModelId);
+    if (iconEl) iconEl.innerHTML = modelBrandIconSvg(info.family);
+    lblEl.textContent = info.family;
+    if (effEl) {
+      effEl.textContent = info.effortDisplay || '';
+      effEl.classList.toggle('hidden', !info.effortDisplay);
+    }
+  }
+
+  function setComposerModel(id, { close = true } = {}) {
+    composerModelId = String(id || '').trim();
+    try { localStorage.setItem('ss_composer_model', composerModelId); } catch { /* ignore */ }
+    renderComposerModelTrigger();
+    renderComposerModelMenu();
+    if (close) closeComposerModelPopover();
+  }
+
+  function renderComposerModelMenu() {
+    const listEl = document.getElementById('composer-model-list');
+    if (!listEl) return;
+    const groups = groupModelsByFamily(agyModelsList);
+    const checkSvg = `<svg class="icon-xs cm-check" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8.4l3 3 6.6-6.8"/></svg>`;
+    const chevSvg = `<svg class="icon-xs cm-row-chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>`;
+
+    const autoActive = !composerModelId;
+    let html = (
+      `<button type="button" class="cm-row ${autoActive ? 'active' : ''}" data-cm-pick="">` +
+      `<span class="cm-icon">${modelBrandIconSvg('Auto')}</span>` +
+      `<span class="cm-row-title">Auto</span>` +
+      `<span class="cm-row-effort">Default</span>` +
+      `<span class="spacer"></span>` +
+      (autoActive ? checkSvg : '') +
+      `</button>`
+    );
+
+    for (const g of groups) {
+      const activeVar = g.variants.find((v) => v.id === composerModelId) || null;
+      const previewVar = activeVar
+        || g.variants.find((v) => /^medium$/i.test(v.effort))
+        || g.variants.find((v) => /^high$/i.test(v.effort))
+        || g.variants[0];
+      const hasMulti = g.variants.length > 1;
+      const isExpanded = hasMulti && expandedModelFamily === g.family;
+
+      html += (
+        `<button type="button" class="cm-row ${activeVar ? 'active' : ''} ${isExpanded ? 'expanded' : ''}" ` +
+        (hasMulti ? `data-cm-family="${esc(g.family)}"` : `data-cm-pick="${esc(previewVar?.id || '')}"`) +
+        `>` +
+        `<span class="cm-icon">${modelBrandIconSvg(g.family)}</span>` +
+        `<span class="cm-row-title">${esc(g.family)}</span>` +
+        (previewVar?.effortDisplay ? `<span class="cm-row-effort">${esc(previewVar.effortDisplay)}</span>` : '') +
+        (g.isNew ? `<span class="cm-new-pill">New</span>` : '') +
+        `<span class="spacer"></span>` +
+        (activeVar ? checkSvg : '') +
+        (hasMulti ? chevSvg : '') +
+        `</button>`
+      );
+
+      if (isExpanded) {
+        html += `<div class="cm-effort-strip">` + g.variants.map((v) => {
+          const vActive = v.id === composerModelId;
+          return (
+            `<button type="button" class="cm-effort-pill ${vActive ? 'active' : ''}" data-cm-pick="${esc(v.id)}">` +
+            `<span>${esc(v.effortDisplay || v.label)}</span>` +
+            `</button>`
+          );
+        }).join('') + `</div>`;
+      }
+    }
+
+    listEl.innerHTML = html;
+    listEl.querySelectorAll('[data-cm-family]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const fam = btn.dataset.cmFamily || '';
+        expandedModelFamily = expandedModelFamily === fam ? '' : fam;
+        renderComposerModelMenu();
+      });
+    });
+    listEl.querySelectorAll('[data-cm-pick]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        setComposerModel(btn.dataset.cmPick || '', { close: true });
+      });
+    });
+  }
+
+  function closeComposerModelPopover() {
+    document.getElementById('composer-model-menu')?.classList.add('hidden');
+    document.getElementById('composer-model-btn')?.setAttribute('aria-expanded', 'false');
+  }
+
+  function openComposerModelPopover() {
+    const menu = document.getElementById('composer-model-menu');
+    const btn = document.getElementById('composer-model-btn');
+    if (!menu || !btn) return;
+    document.querySelectorAll('.popover').forEach((p) => { if (p !== menu) p.classList.add('hidden'); });
+    const found = agyModelsList.find((m) => m.id === composerModelId);
+    if (found) {
+      expandedModelFamily = parseModelEntry(found).family;
+    }
+    renderComposerModelMenu();
+    menu.classList.remove('hidden');
+    btn.setAttribute('aria-expanded', 'true');
+    if (!agyModelsLoaded) loadAgyModels(false);
+  }
+
+  function initComposerModelPopover() {
+    renderComposerModelTrigger();
+    renderComposerModelMenu();
+    const btn = document.getElementById('composer-model-btn');
+    const menu = document.getElementById('composer-model-menu');
+    if (!btn || !menu) return;
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (menu.classList.contains('hidden')) openComposerModelPopover();
+      else closeComposerModelPopover();
+    });
+    document.getElementById('composer-model-refresh')?.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const rb = e.currentTarget;
+      rb.classList.add('spinning');
+      try {
+        await loadAgyModels(true);
+      } finally {
+        setTimeout(() => rb.classList.remove('spinning'), 320);
+      }
+    });
+    document.getElementById('composer-model-usage-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      closeComposerModelPopover();
+      openUsagePopover();
+    });
+  }
 
   async function loadAgyModels(force = false) {
     if (agyModelsLoaded && !force) return;
@@ -749,6 +1007,7 @@
       const list = Array.isArray(res?.models) ? res.models : [];
       if (!list.length) return;
       agyModelsLoaded = true;
+      agyModelsList = list;
       const agySel = document.getElementById('agy-model');
       if (agySel) {
         const prev = agySel.value;
@@ -770,23 +1029,10 @@
           `</optgroup>`;
         if (prev && [...ncSel.options].some((o) => o.value === prev)) ncSel.value = prev;
       }
-      const compSel = document.getElementById('composer-model');
-      if (compSel) {
-        let saved = '';
-        try { saved = localStorage.getItem('ss_composer_model') || ''; } catch { /* ignore */ }
-        const prev = compSel.value || saved;
-        compSel.innerHTML =
-          `<option value="">Auto</option>` +
-          `<option value="flash">Flash</option>` +
-          `<option value="pro">Pro</option>` +
-          `<option value="flash_lite">Flash Lite</option>` +
-          `<optgroup label="Models">` +
-          list.map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('') +
-          `</optgroup>`;
-        if (prev && [...compSel.options].some((o) => o.value === prev)) compSel.value = prev;
-      }
+      renderComposerModelTrigger();
+      renderComposerModelMenu();
     } catch {
-      // Keep default model dropdown options if agy models is unavailable.
+      // Keep fallback model options if agy models is unavailable.
     }
   }
 
@@ -1473,6 +1719,7 @@
     wireBtwDrawerEvents();
     initBridgePopover();
     initUsagePopover();
+    initComposerModelPopover();
   }
 
   Object.assign(SS, {
@@ -1481,6 +1728,7 @@
     attachSlashPalette,
     closeAgyModal,
     closeBtwDrawer,
+    closeComposerModelPopover,
     closeNewProjectModal,
     closeSlashPalette,
     closeUsagePopover,
