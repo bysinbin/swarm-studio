@@ -44,6 +44,40 @@ fn is_meta_tool(name: &str) -> bool {
     name == "update_focus" || name == "update_steps"
 }
 
+fn finalize_checklist_value(cl: &mut Value) {
+    let Some(obj) = cl.as_object_mut() else {
+        return;
+    };
+    let Some(items) = obj.get_mut("items").and_then(|v| v.as_array_mut()) else {
+        return;
+    };
+    let mut done = 0usize;
+    let mut in_progress = 0usize;
+    let mut pending = 0usize;
+    let mut failed = 0usize;
+    for it in items.iter() {
+        match it.get("status").and_then(|v| v.as_str()).unwrap_or("") {
+            "done" => done += 1,
+            "in_progress" => in_progress += 1,
+            "failed" => failed += 1,
+            "skipped" => {}
+            _ => pending += 1,
+        }
+    }
+    if in_progress > 0 && pending == 0 && failed == 0 {
+        for it in items.iter_mut() {
+            if let Some(io) = it.as_object_mut() {
+                if io.get("status").and_then(|v| v.as_str()) == Some("in_progress") {
+                    io.insert("status".into(), json!("done"));
+                }
+            }
+        }
+        obj.insert("done".into(), json!(done + in_progress));
+        obj.insert("inProgress".into(), json!(0));
+        obj.insert("currentTitle".into(), json!("All steps completed"));
+    }
+}
+
 fn btw_index_cache() -> &'static Mutex<Vec<Value>> {
     static CACHE: OnceLock<Mutex<Vec<Value>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(Vec::new()))
@@ -1323,7 +1357,11 @@ pub fn get_session_snapshot(
             .iter()
             .rev()
             .take(6)
-            .map(|r| r.1.clone())
+            .map(|r| {
+                let mut c = r.1.clone();
+                finalize_checklist_value(&mut c);
+                c
+            })
             .collect()
     } else {
         Vec::new()
@@ -1433,6 +1471,12 @@ pub fn get_session_snapshot(
                 activity = format!("@{}: {}", active_worker_name, wa);
                 activity_kind = "worker".into();
             }
+        }
+    }
+
+    if status == "waiting" {
+        if let Some(ref mut cl) = checklist {
+            finalize_checklist_value(cl);
         }
     }
 

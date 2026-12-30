@@ -454,6 +454,29 @@ pub fn parse_checklist_steps(raw: Option<&Value>) -> Vec<ChecklistItem> {
     out
 }
 
+pub fn finalize_completed_checklist_items(items: &mut [ChecklistItem]) -> bool {
+    let mut in_progress = 0usize;
+    let mut pending = 0usize;
+    let mut failed = 0usize;
+    for it in items.iter() {
+        match it.status.as_str() {
+            "done" | "skipped" => {}
+            "in_progress" => in_progress += 1,
+            "failed" => failed += 1,
+            _ => pending += 1,
+        }
+    }
+    if in_progress > 0 && pending == 0 && failed == 0 {
+        for it in items.iter_mut() {
+            if it.status == "in_progress" {
+                it.status = "done".into();
+            }
+        }
+        return true;
+    }
+    false
+}
+
 pub fn summarize_checklist(items: &[ChecklistItem]) -> Option<ChecklistSummary> {
     if items.is_empty() {
         return None;
@@ -705,6 +728,11 @@ fn summarize_lines(lines: &[String], mtime: i64, is_partial: bool) -> (Transcrip
     }
 
     let idle = turn_ended(lines);
+    let clean_idle = idle
+        && !last
+            .as_ref()
+            .map(|l| l.step_type == "ERROR_MESSAGE" || l.status == "ERROR")
+            .unwrap_or(false);
     let mut checklist_summary: Option<ChecklistSummary> = None;
     let mut focus = String::new();
     for line in lines.iter().rev() {
@@ -726,7 +754,10 @@ fn summarize_lines(lines: &[String], mtime: i64, is_partial: bool) -> (Transcrip
             for tc in arr.iter().rev() {
                 let nm = tc.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 if has_steps && checklist_summary.is_none() && nm == "update_steps" {
-                    let items = parse_checklist_steps(tc.get("args").and_then(|a| a.get("steps")));
+                    let mut items = parse_checklist_steps(tc.get("args").and_then(|a| a.get("steps")));
+                    if clean_idle {
+                        finalize_completed_checklist_items(&mut items);
+                    }
                     checklist_summary = summarize_checklist(&items);
                 } else if has_focus && focus.is_empty() && nm == "update_focus" {
                     let f = value_str(tc.get("args").and_then(|a| a.get("focus")));

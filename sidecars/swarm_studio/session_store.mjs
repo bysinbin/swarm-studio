@@ -51,6 +51,31 @@ const ARTIFACT_IMG_MAX_BYTES = 8 * 1024 * 1024;
 const STEP_TEXT_CAP = 4000;
 const STEP_THINKING_CAP = 2500;
 const META_TOOLS = new Set(['update_focus', 'update_steps']);
+
+function finalizeChecklistObj(cl) {
+  if (!cl || !Array.isArray(cl.items) || !cl.items.length) return cl;
+  let done = 0;
+  let inProgress = 0;
+  let pending = 0;
+  let failed = 0;
+  for (const it of cl.items) {
+    const st = String(it?.status || 'pending');
+    if (st === 'done') done++;
+    else if (st === 'in_progress') inProgress++;
+    else if (st === 'failed') failed++;
+    else if (st !== 'skipped') pending++;
+  }
+  if (inProgress > 0 && pending === 0 && failed === 0) {
+    return {
+      ...cl,
+      items: cl.items.map((it) => (it?.status === 'in_progress' ? { ...it, status: 'done' } : it)),
+      done: done + inProgress,
+      inProgress: 0,
+      currentTitle: 'All steps completed',
+    };
+  }
+  return cl;
+}
 const MODEL_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
 function isValidModelId(m) {
   return !m || MODEL_ID_RE.test(String(m));
@@ -1453,7 +1478,7 @@ function parseSessionTranscript(appData, convId, st) {
     .map(([name, count]) => ({ name, count }));
 
   const checklistHistory = checklistRuns.length > 1
-    ? checklistRuns.slice(0, -1).reverse().slice(0, 6).map((r) => r.checklist)
+    ? checklistRuns.slice(0, -1).reverse().slice(0, 6).map((r) => finalizeChecklistObj(r.checklist))
     : [];
 
   let contextWindow = null;
@@ -1664,7 +1689,9 @@ export async function getSessionSnapshot(convId, {
     activeWorkerName,
     stats,
     contextWindow: parsed.contextWindow || null,
-    checklist: parsed.checklist || null,
+    checklist: parsed.checklist
+      ? (status === 'waiting' ? finalizeChecklistObj(parsed.checklist) : parsed.checklist)
+      : null,
     checklistHistory: parsed.checklistHistory || [],
     liveFocus: parsed.liveFocus || null,
     latestThinking: parsed.latestThinking || null,

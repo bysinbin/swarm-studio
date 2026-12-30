@@ -464,6 +464,24 @@ function parseChecklistSteps(raw) {
   return out;
 }
 
+function finalizeCompletedChecklistItems(items) {
+  if (!Array.isArray(items) || !items.length) return items;
+  let inProgress = 0;
+  let pending = 0;
+  let failed = 0;
+  for (const it of items) {
+    const st = String(it?.status || 'pending');
+    if (st === 'done' || st === 'skipped') continue;
+    if (st === 'in_progress') inProgress++;
+    else if (st === 'failed') failed++;
+    else pending++;
+  }
+  if (inProgress > 0 && pending === 0 && failed === 0) {
+    return items.map((it) => (it?.status === 'in_progress' ? { ...it, status: 'done' } : it));
+  }
+  return items;
+}
+
 function summarizeChecklist(items) {
   if (!Array.isArray(items) || !items.length) return null;
   let done = 0;
@@ -691,6 +709,7 @@ function summarizeLines(lines, mtime, isPartial) {
     break;
   }
   const idle = turnEnded(lines);
+  const cleanIdle = idle && last?.type !== 'ERROR_MESSAGE' && last?.status !== 'ERROR';
   const bgCommands = idle ? backgroundCommands(lines) : [];
   let checklistSummary = null;
   let focus = '';
@@ -710,7 +729,8 @@ function summarizeLines(lines, mtime, isPartial) {
       const tc = step.tool_calls[j];
       if (!tc) continue;
       if (hasSteps && !checklistSummary && tc.name === 'update_steps') {
-        checklistSummary = summarizeChecklist(parseChecklistSteps(tc.args?.steps));
+        const items = parseChecklistSteps(tc.args?.steps);
+        checklistSummary = summarizeChecklist(cleanIdle ? finalizeCompletedChecklistItems(items) : items);
       } else if (hasFocus && !focus && tc.name === 'update_focus') {
         const f = oneLine(unquote(tc.args?.focus), 100);
         if (f) focus = f;
@@ -1569,6 +1589,7 @@ export function getRawFiles(swarmId) {
 export {
   brainPath,
   describeToolCall,
+  finalizeCompletedChecklistItems,
   isUiOnlySystemMessage,
   okBrainFile,
   oneLine,
