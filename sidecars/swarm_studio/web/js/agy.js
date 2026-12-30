@@ -770,6 +770,21 @@
           `</optgroup>`;
         if (prev && [...ncSel.options].some((o) => o.value === prev)) ncSel.value = prev;
       }
+      const compSel = document.getElementById('composer-model');
+      if (compSel) {
+        let saved = '';
+        try { saved = localStorage.getItem('ss_composer_model') || ''; } catch { /* ignore */ }
+        const prev = compSel.value || saved;
+        compSel.innerHTML =
+          `<option value="">Auto</option>` +
+          `<option value="flash">Flash</option>` +
+          `<option value="pro">Pro</option>` +
+          `<option value="flash_lite">Flash Lite</option>` +
+          `<optgroup label="Models">` +
+          list.map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('') +
+          `</optgroup>`;
+        if (prev && [...compSel.options].some((o) => o.value === prev)) compSel.value = prev;
+      }
     } catch {
       // Keep default model dropdown options if agy models is unavailable.
     }

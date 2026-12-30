@@ -305,6 +305,15 @@
         </button>
         <input id="composer-file-input" type="file" multiple class="hidden" aria-hidden="true">
         <textarea id="composer-input" class="composer-input" rows="1" placeholder="Message @coordinator… (type / for commands & skills)" aria-label="Direct message text"></textarea>
+        <div class="composer-model-wrap" title="Model for outgoing messages &amp; /btw">
+          <label class="sr-only" for="composer-model">Model</label>
+          <select id="composer-model" class="composer-model" aria-label="Model">
+            <option value="">Auto</option>
+            <option value="flash">Flash</option>
+            <option value="pro">Pro</option>
+            <option value="flash_lite">Flash Lite</option>
+          </select>
+        </div>
         <button id="composer-send" type="button" class="send-btn" title="Send message (Enter)">
           <span>Send</span>
           <svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8l12-5-3.5 10-2.7-3.6L2 8Z"/></svg>

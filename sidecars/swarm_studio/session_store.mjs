@@ -51,7 +51,10 @@ const ARTIFACT_IMG_MAX_BYTES = 8 * 1024 * 1024;
 const STEP_TEXT_CAP = 4000;
 const STEP_THINKING_CAP = 2500;
 const META_TOOLS = new Set(['update_focus', 'update_steps']);
-const ALLOWED_MODELS = new Set(['', 'flash_lite', 'flash', 'pro']);
+const MODEL_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+function isValidModelId(m) {
+  return !m || MODEL_ID_RE.test(String(m));
+}
 const UPLOAD_MAX_BYTES = 8 * 1024 * 1024;
 const UPLOAD_FILE_RE = /^\d+-[0-9a-f]{8}-[A-Za-z0-9._-]+$/;
 const TASK_LOG_RE = /^task-[A-Za-z0-9_-]+\.log$/;
@@ -2126,7 +2129,7 @@ export async function createSession({
   attachments = [],
 } = {}) {
   const cleanModel = String(model || '').trim();
-  if (!ALLOWED_MODELS.has(cleanModel)) {
+  if (!isValidModelId(cleanModel)) {
     return { ok: false, status: 400, error: 'Unsupported model selection.' };
   }
   const cleanProj = String(projectId || '').trim();
@@ -2188,7 +2191,7 @@ export async function sendSessionMessage({ conversationId = '', message = '', mo
   if (!cleanMsg) {
     return { ok: false, status: 400, error: 'Message cannot be empty.' };
   }
-  if (cleanModel && !ALLOWED_MODELS.has(cleanModel)) {
+  if (cleanModel && !isValidModelId(cleanModel)) {
     return { ok: false, status: 400, error: 'Unsupported model selection.' };
   }
   if (!hasDesktopBridgeEnv()) {
@@ -2223,19 +2226,31 @@ export async function sendSessionMessage({ conversationId = '', message = '', mo
     await execFileAsync(file, argsWithUser, { timeout: 10000, windowsHide: true });
     return { ok: true, status: 200 };
   } catch (err) {
-    const errText = `${err?.stderr || ''} ${err?.message || ''}`.toLowerCase();
-    if (errText.includes('unknown flag') || errText.includes('as-user')) {
-      const fallbackArgs = [...baseArgs];
-      if (cleanModel) fallbackArgs.push(`--model=${cleanModel}`);
-      fallbackArgs.push(safeId, cleanMsg);
+    const outErr = `${err?.stderr || ''}\n${err?.stdout || ''}`.trim();
+    const outErrLower = outErr.toLowerCase();
+    const extractAgentApiErr = (rawOut, fallbackErr) => {
+      for (const candidate of [rawOut, String(fallbackErr?.stdout || ''), String(fallbackErr?.stderr || '')]) {
+        const t = candidate.trim();
+        if (t.startsWith('{')) {
+          try {
+            const parsed = JSON.parse(t);
+            if (parsed?.error) return String(parsed.error);
+          } catch { /* ignore */ }
+        }
+      }
+      return rawOut || fallbackErr?.message || 'Failed to send message.';
+    };
+    if (!cleanModel && (outErrLower.includes('unknown flag') || outErrLower.includes('only be used by a sidecar'))) {
+      const fallbackArgs = [...baseArgs, safeId, cleanMsg];
       try {
         await execFileAsync(file, fallbackArgs, { timeout: 10000, windowsHide: true });
         return { ok: true, status: 200 };
       } catch (retryErr) {
-        return { ok: false, status: 502, error: retryErr?.message || 'Failed to send message.' };
+        const retryOut = `${retryErr?.stderr || ''}\n${retryErr?.stdout || ''}`.trim();
+        return { ok: false, status: 502, error: extractAgentApiErr(retryOut, retryErr) };
       }
     }
-    return { ok: false, status: 502, error: err?.message || 'Failed to send message.' };
+    return { ok: false, status: 502, error: extractAgentApiErr(outErr, err) };
   }
 }
 

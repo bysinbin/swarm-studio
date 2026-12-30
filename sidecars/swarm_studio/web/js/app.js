@@ -1619,6 +1619,8 @@
     const text = (input?.value || '').trim();
     if (!text && !composerAttachments.length) return;
 
+    const selectedModel = ($('composer-model')?.value || '').trim();
+
     // Intercept `/btw <question>` natively in Workspace (no black terminal popup!)
     const isRawPtyTarget = Boolean(state.sessionSnap?.isPty || state.sessionSnap?.ptyId);
     if (!isRawPtyTarget && /^\/btw\s+/i.test(text)) {
@@ -1629,6 +1631,7 @@
         askBtwInWorkspace({
           question: q,
           cwd: state.sessionSnap?.workspacePath || '',
+          model: selectedModel,
           contextTitle: state.sessionSnap?.title || '',
           contextSnippet: lastModel ? String(lastModel.text).slice(0, 1600) : '',
         });
@@ -1651,7 +1654,7 @@
       btn.disabled = true;
       try {
         if (window.sidecar.standalone) {
-          const res = await window.sidecar.agent.sendMessage(text, targetId, { attachments: attPaths });
+          const res = await window.sidecar.agent.sendMessage(text, targetId, { model: selectedModel, attachments: attPaths });
           if (res?.mode === 'agy-pty') {
             showToast('Sent to live agy PTY', 'ok');
             if (typeof SS.pollInlinePtyNow === 'function') setTimeout(SS.pollInlinePtyNow, 120);
@@ -1669,7 +1672,7 @@
             showToast(res?.mode === 'agy-cli' ? 'Sent via agy CLI' : 'Sent to conversation', 'ok');
           }
         } else {
-          await window.sidecar.agent.sendMessage(fullTextForNative, targetId);
+          await window.sidecar.agent.sendMessage(fullTextForNative, targetId, selectedModel ? { model: selectedModel } : undefined);
           showToast('Sent to conversation', 'ok');
         }
         input.value = '';
@@ -1697,9 +1700,9 @@
     btn.disabled = true;
     try {
       if (window.sidecar.standalone) {
-        await window.sidecar.agent.sendMessage(text, target.conversation_id, { attachments: attPaths });
+        await window.sidecar.agent.sendMessage(text, target.conversation_id, { model: selectedModel, attachments: attPaths });
       } else {
-        await window.sidecar.agent.sendMessage(fullTextForNative, target.conversation_id);
+        await window.sidecar.agent.sendMessage(fullTextForNative, target.conversation_id, selectedModel ? { model: selectedModel } : undefined);
       }
       input.value = '';
       composerAttachments = [];
@@ -1914,6 +1917,16 @@
       const inp = $('composer-input');
       if (inp) inp.placeholder = `Message @${state.composerTarget}…`;
     });
+    const compModelEl = $('composer-model');
+    if (compModelEl) {
+      try {
+        const saved = localStorage.getItem('ss_composer_model') || '';
+        if (saved && [...compModelEl.options].some((o) => o.value === saved)) compModelEl.value = saved;
+      } catch { /* ignore */ }
+      compModelEl.addEventListener('change', (e) => {
+        try { localStorage.setItem('ss_composer_model', e.target.value || ''); } catch { /* ignore */ }
+      });
+    }
     $('composer-send')?.addEventListener('click', sendDirectMessage);
     $('composer-input')?.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && !e.shiftKey) {

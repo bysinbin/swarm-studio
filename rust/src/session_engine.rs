@@ -1662,6 +1662,14 @@ pub fn read_session_task_log(conv_id: &str, file_name: &str) -> Result<Value, (u
     }))
 }
 
+fn is_valid_model_id(raw: &str) -> bool {
+    let s = raw.trim();
+    s.is_empty()
+        || (s.len() <= 64
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.'))
+}
+
 fn has_sidecar_direct_env() -> bool {
     !std::env::var("ANTIGRAVITY_LS_ADDRESS").unwrap_or_default().is_empty()
         && !std::env::var("ANTIGRAVITY_CSRF_TOKEN").unwrap_or_default().is_empty()
@@ -1702,8 +1710,9 @@ pub async fn create_session(payload: &Value, bridge: &BridgeClient) -> (u16, Val
         }
     }
     if let Some(model) = payload.get("model").and_then(|v| v.as_str()) {
-        if matches!(model, "flash_lite" | "flash" | "pro") {
-            body.insert("model".into(), json!(model));
+        let m = model.trim();
+        if !m.is_empty() && is_valid_model_id(m) {
+            body.insert("model".into(), json!(m));
         }
     }
     let prompt_txt = format!("{}{}", payload.get("prompt").and_then(|v| v.as_str()).unwrap_or("").trim(), suffix);
@@ -1818,7 +1827,7 @@ pub async fn send_session_message(
         c.arg("agentapi").arg("send-message").arg("--as-user");
         c
     };
-    if matches!(model, "flash_lite" | "flash" | "pro") {
+    if !model.is_empty() && is_valid_model_id(model) {
         cmd.arg(format!("--model={}", model));
     }
     cmd.arg(conv_id).arg(&full_msg);
