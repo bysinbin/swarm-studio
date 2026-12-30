@@ -10,7 +10,7 @@
  */
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve as resolvePath, sep } from 'node:path';
 import { promisify } from 'node:util';
@@ -79,6 +79,107 @@ let globalSubIdsCache = { at: 0, set: new Set() };
 let btwIndexCache = { at: 0, list: [] }; // cached summaries of /btw threads for parent linking
 let metaCacheHydrated = false;
 let metaSaveTimer = null;
+let sqliteModPromise = null;
+let summariesDbSync = { lastCheck: 0, sig: '' };
+
+async function loadSqliteModule() {
+  if (!sqliteModPromise) {
+    sqliteModPromise = import('node:sqlite').catch(() => null);
+  }
+  return sqliteModPromise;
+}
+
+async function hydrateFromSummariesDb() {
+  const now = Date.now();
+  if (summariesDbSync.lastCheck > 0 && now - summariesDbSync.lastCheck < 10000 && projectMetaCache.size > 0) {
+    return;
+  }
+  summariesDbSync.lastCheck = now;
+  const appDirs = findAppDataDirs();
+  const sigParts = [];
+  for (const d of appDirs) {
+    const dbSt = statOf(join(d, 'conversation_summaries.db'));
+    const walSt = statOf(join(d, 'conversation_summaries.db-wal'));
+    sigParts.push(`${dbSt.mtime}:${dbSt.size}`, `${walSt.mtime}:${walSt.size}`);
+  }
+  const curSig = sigParts.join('|');
+  if (curSig === summariesDbSync.sig && projectMetaCache.size > 0) return;
+
+  const sqlite = await loadSqliteModule();
+  if (!sqlite?.DatabaseSync) return;
+
+  let changed = false;
+  for (const d of appDirs) {
+    const dbPath = join(d, 'conversation_summaries.db');
+    if (!existsSync(dbPath)) continue;
+    let db;
+    try {
+      db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+      const rows = db.prepare(
+        'SELECT conversation_id, title, project_id, workspace_uris FROM conversation_summaries WHERE length(conversation_id) >= 8'
+      ).all();
+      for (const row of rows) {
+        const cid = String(row.conversation_id || '');
+        if (!cid) continue;
+        let wsPath = '';
+        const rawUris = String(row.workspace_uris || '');
+        if (rawUris.trim().startsWith('[')) {
+          try {
+            const arr = JSON.parse(rawUris);
+            if (Array.isArray(arr)) {
+              const first = arr.find((u) => typeof u === 'string' && u.trim());
+              if (first) wsPath = decodeWorkspaceUri(first);
+            }
+          } catch {
+            // Ignore malformed workspace_uris JSON.
+          }
+        }
+        const rawPid = String(row.project_id || '');
+        let effPid = rawPid && rawPid !== 'outside-of-project' ? rawPid : '';
+        if (!effPid && wsPath) {
+          const norm = wsPath.replace(/\\/g, '/').toLowerCase();
+          effPid = `ws-${createHash('sha256').update(norm).digest('hex').slice(0, 12)}`;
+        }
+        if (effPid) {
+          const cleanWs = wsPath.replace(/\\/g, '/').replace(/\/+$/, '');
+          const name = cleanWs ? (basename(cleanWs) || cleanWs) : `Project ${effPid.slice(0, 8)}`;
+          const prevP = projectMetaCache.get(effPid);
+          if (!prevP) {
+            projectMetaCache.set(effPid, { name, workspacePath: wsPath });
+            changed = true;
+          } else {
+            const prevPlaceholder = !prevP.name || prevP.name.startsWith('Project ');
+            if (prevPlaceholder && name && !name.startsWith('Project ')) {
+              prevP.name = name;
+              changed = true;
+            }
+            if (!prevP.workspacePath && wsPath) {
+              prevP.workspacePath = wsPath;
+              changed = true;
+            }
+          }
+        }
+        const cleanTitle = String(row.title || '').trim();
+        const prevC = persistedConvMeta.get(cid) || { title: '', projectId: '' };
+        const nextTitle = prevC.title || cleanTitle;
+        const preserveLocal = prevC.projectId.startsWith('local-');
+        const nextProj = (!preserveLocal && effPid && (!prevC.projectId || prevC.projectId === 'outside-of-project'))
+          ? effPid
+          : prevC.projectId;
+        if (nextTitle !== prevC.title || nextProj !== prevC.projectId) {
+          persistedConvMeta.set(cid, { title: nextTitle, projectId: nextProj });
+          changed = true;
+        }
+      }
+    } catch {
+      // Ignore locked or incompatible SQLite file cleanly.
+    } finally {
+      try { db?.close(); } catch { /* ignore */ }
+    }
+  }
+  summariesDbSync.sig = curSig;
+  if (changed) scheduleSaveMetaCache();
+}
 
 function lruSet(map, key, val, limit) {
   map.delete(key);
@@ -125,7 +226,8 @@ function hydrateMetaCache() {
       }
     }
   } catch {
-    // Ignore corrupt cache file.
+    // Self-heal corrupt or zero-byte meta_cache.json files.
+    try { unlinkSync(p); } catch { /* ignore */ }
   }
 }
 
@@ -135,6 +237,7 @@ function scheduleSaveMetaCache() {
     metaSaveTimer = null;
     const p = getMetaCachePath();
     if (!p) return;
+    const tmp = `${p}.tmp.${process.pid}`;
     try {
       mkdirSync(dirname(p), { recursive: true });
       const projects = {};
@@ -151,9 +254,10 @@ function scheduleSaveMetaCache() {
           convs[cid] = { title: info.title || '', projectId: info.projectId || '' };
         }
       }
-      writeFileSync(p, JSON.stringify({ projects, convs }, null, 2), 'utf-8');
+      writeFileSync(tmp, JSON.stringify({ projects, convs }, null, 2), 'utf-8');
+      renameSync(tmp, p);
     } catch {
-      // Ignore read-only disk errors.
+      try { unlinkSync(tmp); } catch { /* ignore */ }
     }
   }, 1500);
 }
@@ -618,6 +722,7 @@ export async function listSessions({
   limit = 100,
 } = {}) {
   hydrateMetaCache();
+  await hydrateFromSummariesDb();
   const safeLimit = Math.max(10, Math.min(250, Number(limit) || 100));
   const [lsRes, diskList] = await Promise.all([
     fetchLsConversations(),
@@ -1401,6 +1506,7 @@ export async function getSessionSnapshot(convId, {
   currentConvId = '',
 } = {}) {
   hydrateMetaCache();
+  await hydrateFromSummariesDb();
   const safeId = String(convId || '').trim();
   if (!safeId || !isValidId(safeId)) return null;
 

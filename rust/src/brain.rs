@@ -89,7 +89,9 @@ struct MetaCacheDisk {
 }
 
 struct MetaCacheState {
-    hydrated: bool,
+    last_check_ms: i64,
+    meta_sig: String,
+    db_sig: String,
     projects: HashMap<String, ProjectMeta>,
     convs: HashMap<String, ConvMeta>,
 }
@@ -98,7 +100,9 @@ fn meta_cache() -> &'static Mutex<MetaCacheState> {
     static CACHE: OnceLock<Mutex<MetaCacheState>> = OnceLock::new();
     CACHE.get_or_init(|| {
         Mutex::new(MetaCacheState {
-            hydrated: false,
+            last_check_ms: 0,
+            meta_sig: String::new(),
+            db_sig: String::new(),
             projects: HashMap::new(),
             convs: HashMap::new(),
         })
@@ -805,26 +809,240 @@ fn meta_cache_path() -> Option<PathBuf> {
         .map(|d| d.join("sidecar_data").join("swarm-studio").join("meta_cache.json"))
 }
 
-pub fn hydrate_meta_cache() {
-    let mut st = meta_cache().lock().unwrap();
-    if st.hydrated {
+fn decode_workspace_uri(uri: &str) -> String {
+    let mut s = uri.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("file:///") {
+        s = &s[8..];
+    } else if lower.starts_with("file://") {
+        s = &s[7..];
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out)
+        .trim_end_matches(|c| c == '/' || c == '\\')
+        .to_string()
+}
+
+fn project_name_from_ws(ws_path: &str) -> String {
+    let norm = ws_path.replace('\\', "/");
+    let trimmed = norm.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    trimmed
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+fn summaries_db_sig(app_dirs: &[PathBuf]) -> String {
+    let mut parts = Vec::with_capacity(app_dirs.len() * 2);
+    for d in app_dirs {
+        let db = d.join("conversation_summaries.db");
+        let wal = d.join("conversation_summaries.db-wal");
+        parts.push(stat_of(&db).sig);
+        parts.push(stat_of(&wal).sig);
+    }
+    parts.join("|")
+}
+
+fn merge_project_entry(projects: &mut HashMap<String, ProjectMeta>, pid: String, name: String, ws_path: String) {
+    if pid.is_empty() || pid == "outside-of-project" {
         return;
     }
-    st.hydrated = true;
-    let Some(p) = meta_cache_path() else {
+    if let Some(existing) = projects.get_mut(&pid) {
+        let existing_placeholder = existing.name.is_empty() || existing.name.starts_with("Project ");
+        if existing_placeholder && !name.is_empty() && !name.starts_with("Project ") {
+            existing.name = name;
+        }
+        if existing.workspace_path.is_empty() && !ws_path.is_empty() {
+            existing.workspace_path = ws_path;
+        }
         return;
+    }
+    let final_name = if !name.is_empty() {
+        name
+    } else {
+        format!("Project {}", &pid[..pid.len().min(8)])
     };
-    let Ok(raw) = fs::read_to_string(p) else {
+    projects.insert(
+        pid,
+        ProjectMeta {
+            name: final_name,
+            workspace_path: ws_path,
+        },
+    );
+}
+
+fn load_from_summaries_dbs(
+    app_dirs: &[PathBuf],
+    projects: &mut HashMap<String, ProjectMeta>,
+    convs: &mut HashMap<String, ConvMeta>,
+) {
+    use rusqlite::{Connection, OpenFlags};
+    for app_data in app_dirs {
+        let db_path = app_data.join("conversation_summaries.db");
+        if !db_path.is_file() {
+            continue;
+        }
+        let Ok(conn) = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) else {
+            continue;
+        };
+        let _ = conn.busy_timeout(std::time::Duration::from_millis(500));
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT conversation_id, title, project_id, workspace_uris \
+             FROM conversation_summaries \
+             WHERE length(conversation_id) >= 8",
+        ) else {
+            continue;
+        };
+        let Ok(rows) = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0).unwrap_or_default(),
+                row.get::<_, String>(1).unwrap_or_default(),
+                row.get::<_, String>(2).unwrap_or_default(),
+                row.get::<_, String>(3).unwrap_or_default(),
+            ))
+        }) else {
+            continue;
+        };
+
+        for row in rows.flatten() {
+            let (conv_id, title, raw_pid, raw_uris) = row;
+            if conv_id.is_empty() {
+                continue;
+            }
+            let ws_path = if raw_uris.trim().starts_with('[') {
+                serde_json::from_str::<Vec<String>>(&raw_uris)
+                    .ok()
+                    .and_then(|arr| arr.into_iter().find(|u| !u.trim().is_empty()))
+                    .map(|u| decode_workspace_uri(&u))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+
+            let eff_pid = if !raw_pid.is_empty() && raw_pid != "outside-of-project" {
+                raw_pid
+            } else if !ws_path.is_empty() {
+                let norm = ws_path.replace('\\', "/").to_lowercase();
+                let mut h = Sha256::new();
+                h.update(norm.as_bytes());
+                let digest = h.finalize();
+                let hex_str: String = digest.iter().take(6).map(|b| format!("{:02x}", b)).collect();
+                format!("ws-{}", hex_str)
+            } else {
+                String::new()
+            };
+
+            if !eff_pid.is_empty() {
+                let pname = project_name_from_ws(&ws_path);
+                merge_project_entry(projects, eff_pid.clone(), pname, ws_path);
+            }
+
+            let title_clean = title.trim().to_string();
+            let entry = convs.entry(conv_id).or_default();
+            if entry.title.is_empty() && !title_clean.is_empty() {
+                entry.title = title_clean;
+            }
+            let preserve_local = entry.project_id.starts_with("local-");
+            if !preserve_local && !eff_pid.is_empty() && (entry.project_id.is_empty() || entry.project_id == "outside-of-project") {
+                entry.project_id = eff_pid;
+            }
+        }
+    }
+}
+
+pub fn hydrate_meta_cache() {
+    let now = now_ms();
+    let mut st = meta_cache().lock().unwrap();
+    if st.last_check_ms > 0 && now - st.last_check_ms < 5000 && !st.projects.is_empty() {
         return;
-    };
-    let Ok(parsed) = serde_json::from_str::<MetaCacheDisk>(&raw) else {
-        return;
-    };
-    st.projects = parsed.projects;
-    st.convs = parsed.convs;
+    }
+    st.last_check_ms = now;
+
+    let app_dirs = find_app_data_dirs();
+    let meta_path = app_dirs
+        .first()
+        .map(|d| d.join("sidecar_data").join("swarm-studio").join("meta_cache.json"));
+    let cur_meta_sig = meta_path.as_deref().map(|p| stat_of(p).sig).unwrap_or_default();
+    let cur_db_sig = summaries_db_sig(&app_dirs);
+    let mut corrupt_meta = false;
+
+    if cur_meta_sig != st.meta_sig {
+        if let Some(ref p) = meta_path {
+            if p.is_file() {
+                match fs::read_to_string(p) {
+                    Ok(raw) => match serde_json::from_str::<MetaCacheDisk>(&raw) {
+                        Ok(parsed) => {
+                            for (pid, info) in parsed.projects {
+                                merge_project_entry(&mut st.projects, pid, info.name, info.workspace_path);
+                            }
+                            for (cid, info) in parsed.convs {
+                                let entry = st.convs.entry(cid).or_default();
+                                if !info.title.is_empty() && entry.title.is_empty() {
+                                    entry.title = info.title;
+                                }
+                                if !info.project_id.is_empty()
+                                    && info.project_id != "outside-of-project"
+                                    && (entry.project_id.is_empty() || info.project_id.starts_with("local-"))
+                                {
+                                    entry.project_id = info.project_id;
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            corrupt_meta = true;
+                        }
+                    },
+                    Err(_) => {
+                        corrupt_meta = true;
+                    }
+                }
+            }
+        }
+        st.meta_sig = cur_meta_sig;
+    }
+
+    if cur_db_sig != st.db_sig || st.projects.is_empty() {
+        let st_ref = &mut *st;
+        load_from_summaries_dbs(&app_dirs, &mut st_ref.projects, &mut st_ref.convs);
+        st_ref.db_sig = cur_db_sig;
+    }
+
+    if corrupt_meta && !st.projects.is_empty() {
+        save_meta_cache_locked(&st);
+        if let Some(ref p) = meta_path {
+            st.meta_sig = stat_of(p).sig;
+        }
+    }
 }
 
 fn save_meta_cache_locked(st: &MetaCacheState) {
+    use std::io::Write;
     let Some(p) = meta_cache_path() else {
         return;
     };
@@ -842,8 +1060,25 @@ fn save_meta_cache_locked(st: &MetaCacheState) {
             disk.convs.insert(k.clone(), v.clone());
         }
     }
-    if let Ok(json_str) = serde_json::to_string_pretty(&disk) {
-        let _ = fs::write(p, json_str);
+    let Ok(json_str) = serde_json::to_string_pretty(&disk) else {
+        return;
+    };
+    let tmp = p.with_file_name(format!("meta_cache.json.tmp.{}", std::process::id()));
+    let write_ok = (|| -> std::io::Result<()> {
+        let mut f = File::create(&tmp)?;
+        f.write_all(json_str.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if write_ok.is_err() {
+        let _ = fs::remove_file(&tmp);
+        return;
+    }
+    if fs::rename(&tmp, &p).is_err() {
+        let _ = fs::remove_file(&p);
+        if fs::rename(&tmp, &p).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
     }
 }
 
