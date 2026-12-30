@@ -1819,6 +1819,10 @@
     });
 
     $('agy-pty-btn')?.addEventListener('click', () => openAgyModal());
+    $('runtime-pill')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (typeof openBridgePopover === 'function') openBridgePopover();
+    });
 
     $('composer-attach-btn')?.addEventListener('click', () => $('composer-file-input')?.click());
     $('composer-file-input')?.addEventListener('change', async (e) => {

@@ -137,7 +137,7 @@
                 <div id="bridge-url-box" class="bridge-url-box hidden"></div>
               </div>
               <div id="bridge-client-pane" class="hidden">
-                <p class="muted" style="font-size:11px;margin:2px 0 8px;line-height:1.45">Auto-connects whenever Swarm Studio is open in Antigravity Desktop. Or paste a local/LAN bridge URL below:</p>
+                <p class="muted" style="font-size:11px;margin:2px 0 8px;line-height:1.45">Auto-connects automatically whenever Antigravity Desktop is running (background bridge sidecar — no need to open Swarm Studio inside Antigravity). Or paste a LAN URL:</p>
                 <label class="nc-field">
                   <span>Sidecar Bridge URL</span>
                   <input id="bridge-connect-url" type="url" placeholder="http://127.0.0.1:4790" autocomplete="off">
@@ -147,6 +147,7 @@
                   <button id="bridge-connect-btn" type="button" class="send-btn" style="flex:1;height:28px;font-size:11.5px">Connect</button>
                   <button id="bridge-disconnect-btn" type="button" class="btn-ghost sm hidden" style="height:28px;padding:0 10px">Disconnect</button>
                 </div>
+                <p id="bridge-diag-note" class="muted hidden" style="font-size:10.5px;margin:8px 0 0;line-height:1.4"></p>
               </div>
             </div>
           </div>

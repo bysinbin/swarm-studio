@@ -1068,6 +1068,7 @@
 
       if (isClient) {
         const connected = Boolean(st?.connected);
+        const diagNote = document.getElementById('bridge-diag-note');
         if (badge) {
           badge.textContent = connected
             ? (st?.autoConnected ? 'Connected (Auto)' : 'Connected')
@@ -1078,18 +1079,35 @@
         if (connUrlInp && connected && st?.url) connUrlInp.value = st.url;
         if (connBtn) connBtn.textContent = connected ? 'Reconnect' : 'Connect';
         if (discBtn) discBtn.classList.toggle('hidden', !connected);
+        if (diagNote) {
+          if (connected) {
+            diagNote.textContent = st?.autoConnected
+              ? 'Paired automatically with Antigravity Desktop.'
+              : 'Connected to bridge URL.';
+            diagNote.classList.remove('hidden');
+          } else if (st?.desktopBridgeInstalled) {
+            diagNote.textContent = 'Antigravity Desktop Bridge waiting… If Antigravity is already open, reload the Swarm Studio plugin once (or restart Antigravity).';
+            diagNote.classList.remove('hidden');
+          } else {
+            diagNote.textContent = 'Run install.ps1 to install the background Desktop Bridge sidecar.';
+            diagNote.classList.remove('hidden');
+          }
+        }
         return;
       }
 
       const running = Boolean(st?.running);
+      const isDaemon = st?.managedBy === 'desktop_bridge';
       if (badge) {
-        badge.textContent = running ? `Live :${st.port}` : 'Stopped';
+        badge.textContent = running
+          ? (isDaemon ? `Auto Daemon :${st.port}` : `Live :${st.port}`)
+          : 'Stopped';
         badge.className = `badge ${running ? 'done' : ''}`;
       }
       if (bridgeBtn) bridgeBtn.classList.toggle('active', running);
       if (toggleBtn) {
-        toggleBtn.textContent = running ? 'Stop Bridge' : 'Start Bridge';
-        toggleBtn.dataset.running = running ? '1' : '0';
+        toggleBtn.textContent = running && !isDaemon ? 'Stop Bridge' : (isDaemon ? 'Start LAN Bridge' : 'Start Bridge');
+        toggleBtn.dataset.running = running && !isDaemon ? '1' : '0';
       }
       if (portInp && !running && st?.port) portInp.value = String(st.port);
       if (lanTick && !running) lanTick.checked = Boolean(st?.lan);

@@ -2861,7 +2861,10 @@ button, input, select, textarea {
   font-size: 10px;
   font-weight: 600;
   flex-shrink: 0;
+  cursor: pointer;
+  transition: opacity 0.15s ease;
 }
+.runtime-pill:hover { opacity: 0.85; }
 :root[data-scheme="light"] .runtime-pill { color: #6d28d9; }
 
 .badge.btw {

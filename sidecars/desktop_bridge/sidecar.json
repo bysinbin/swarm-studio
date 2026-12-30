@@ -1,0 +1,7 @@
+{
+  "command": "node",
+  "args": ["../swarm_studio/main.mjs", "--bridge-daemon"],
+  "restart_policy": "always",
+  "display_name": "Swarm Studio Desktop Bridge",
+  "description": "Always-on local loopback bridge connecting Swarm Studio standalone/browser UI to Antigravity Desktop automatically."
+}

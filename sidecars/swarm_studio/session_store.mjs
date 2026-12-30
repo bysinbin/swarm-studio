@@ -1827,6 +1827,28 @@ function formatAttachmentsSuffix(attachments) {
   return lines.length ? `\n\n${lines.join('\n')}` : '';
 }
 
+export function findAgentApiBinary() {
+  const envExe = String(process.env.ANTIGRAVITY_AGENTAPI_EXE || '').trim();
+  if (envExe && existsSync(envExe)) return envExe;
+  const names = process.platform === 'win32' ? ['agentapi.exe', 'agentapi'] : ['agentapi'];
+  const pathDirs = String(process.env.PATH || '').split(process.platform === 'win32' ? ';' : ':');
+  for (const dir of pathDirs) {
+    if (!dir) continue;
+    for (const name of names) {
+      const full = join(dir, name);
+      if (existsSync(full)) return full;
+    }
+  }
+  return '';
+}
+
+export function hasDesktopBridgeEnv() {
+  return Boolean(
+    (process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN) ||
+    findAgentApiBinary()
+  );
+}
+
 export function findAgyBinary() {
   const candidates = [];
   if (process.platform === 'win32') {
@@ -2122,17 +2144,37 @@ export async function createSession({
   if (cleanModel) payload.model = cleanModel;
   if (cleanPrompt) payload.prompt = [{ text: cleanPrompt }];
 
-  const res = await lsPost('CreateConversation', payload, 5000);
-  if (!res) {
-    return { ok: false, status: 503, error: 'Could not reach Antigravity ConversationService.' };
+  const hasLs = Boolean(process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN);
+  if (hasLs) {
+    const res = await lsPost('CreateConversation', payload, 5000);
+    if (res) {
+      lsListCache.at = 0;
+      diskScanCache.at = 0;
+      const conversation = res.conversation || res;
+      if (isLocalProj && conversation?.id) {
+        rememberConvMeta(conversation.id, { projectId: cleanProj });
+      }
+      return { ok: true, status: 200, conversation };
+    }
   }
-  lsListCache.at = 0;
-  diskScanCache.at = 0;
-  const conversation = res.conversation || res;
-  if (isLocalProj && conversation?.id) {
-    rememberConvMeta(conversation.id, { projectId: cleanProj });
+  const agentApiExe = findAgentApiBinary();
+  if (agentApiExe) {
+    const useEnvPrefix = Boolean(
+      process.env.ANTIGRAVITY_AGENTAPI_EXE &&
+      agentApiExe === String(process.env.ANTIGRAVITY_AGENTAPI_EXE).trim()
+    );
+    const args = useEnvPrefix ? ['agentapi', 'new-conversation'] : ['new-conversation'];
+    args.push(cleanPrompt || cleanTitle || 'New conversation');
+    try {
+      await execFileAsync(agentApiExe, args, { timeout: 15000, windowsHide: true });
+      lsListCache.at = 0;
+      diskScanCache.at = 0;
+      return { ok: true, status: 200, mode: 'agentapi', conversation: {} };
+    } catch (err) {
+      return { ok: false, status: 502, error: err?.message || 'Failed to create conversation via agentapi.' };
+    }
   }
-  return { ok: true, status: 200, conversation };
+  return { ok: false, status: 503, error: 'Could not reach Antigravity ConversationService.' };
 }
 
 export async function sendSessionMessage({ conversationId = '', message = '', model = '', attachments = [] } = {}) {
@@ -2149,7 +2191,7 @@ export async function sendSessionMessage({ conversationId = '', message = '', mo
   if (cleanModel && !ALLOWED_MODELS.has(cleanModel)) {
     return { ok: false, status: 400, error: 'Unsupported model selection.' };
   }
-  if (!process.env.ANTIGRAVITY_LS_ADDRESS || !process.env.ANTIGRAVITY_CSRF_TOKEN) {
+  if (!hasDesktopBridgeEnv()) {
     const loc = locateConversationAppData(safeId);
     const isCli = Boolean(loc?.appData && String(loc.appData).toLowerCase().includes('cli'));
     const agyBin = isCli ? findAgyBinary() : null;
@@ -2172,14 +2214,27 @@ export async function sendSessionMessage({ conversationId = '', message = '', mo
     };
   }
   const exe = process.env.ANTIGRAVITY_AGENTAPI_EXE;
-  const file = exe || 'agentapi';
-  const args = exe ? ['agentapi', 'send-message', '--as-user'] : ['send-message', '--as-user'];
-  if (cleanModel) args.push(`--model=${cleanModel}`);
-  args.push(safeId, cleanMsg);
+  const file = exe || findAgentApiBinary() || 'agentapi';
+  const baseArgs = exe ? ['agentapi', 'send-message'] : ['send-message'];
+  const argsWithUser = [...baseArgs, '--as-user'];
+  if (cleanModel) argsWithUser.push(`--model=${cleanModel}`);
+  argsWithUser.push(safeId, cleanMsg);
   try {
-    await execFileAsync(file, args, { timeout: 10000, windowsHide: true });
+    await execFileAsync(file, argsWithUser, { timeout: 10000, windowsHide: true });
     return { ok: true, status: 200 };
   } catch (err) {
+    const errText = `${err?.stderr || ''} ${err?.message || ''}`.toLowerCase();
+    if (errText.includes('unknown flag') || errText.includes('as-user')) {
+      const fallbackArgs = [...baseArgs];
+      if (cleanModel) fallbackArgs.push(`--model=${cleanModel}`);
+      fallbackArgs.push(safeId, cleanMsg);
+      try {
+        await execFileAsync(file, fallbackArgs, { timeout: 10000, windowsHide: true });
+        return { ok: true, status: 200 };
+      } catch (retryErr) {
+        return { ok: false, status: 502, error: retryErr?.message || 'Failed to send message.' };
+      }
+    }
     return { ok: false, status: 502, error: err?.message || 'Failed to send message.' };
   }
 }

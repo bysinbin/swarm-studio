@@ -12,7 +12,7 @@
 import { execFile } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { createServer, get as httpGet } from 'node:http';
 import { networkInterfaces } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -20,12 +20,14 @@ import {
   controlAgyServer,
   createProject,
   createSession,
+  findAgentApiBinary,
   findAgyBinary,
   getAgyModels,
   getAgyServerStatus,
   getModelUsage,
   getSessionRaw,
   getSessionSnapshot,
+  hasDesktopBridgeEnv,
   listSessions,
   listSlashCommands,
   pickFolderNative,
@@ -130,6 +132,7 @@ function readLogoSvg() {
 function parseCliArgs(argv) {
   const out = {
     standalone: false,
+    bridgeDaemon: false,
     lan: false,
     open: false,
     port: Number(process.env.PORT) || 4789,
@@ -139,6 +142,7 @@ function parseCliArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--standalone' || a === '--web') out.standalone = true;
+    else if (a === '--bridge-daemon') out.bridgeDaemon = true;
     else if (a === '--lan') { out.lan = true; out.host = '0.0.0.0'; }
     else if (a === '--open') out.open = true;
     else if (a === '--port' && argv[i + 1]) { out.port = Number(argv[++i]) || out.port; }
@@ -158,25 +162,118 @@ function getLocalBridgeFile() {
   return join(dirs[0], 'sidecar_data', 'swarm-studio', 'local_bridge.json');
 }
 
-function writeLocalBridgeFile(port) {
+function writeLocalBridgeFile(port, kind = 'swarm_studio') {
   const file = getLocalBridgeFile();
   if (!file) return;
   const tmp = `${file}.tmp.${process.pid}`;
   try {
     mkdirSync(dirname(file), { recursive: true });
-    // Stores ONLY loopback URL and PID — never tokens or secrets.
-    writeFileSync(tmp, JSON.stringify({ url: `http://127.0.0.1:${port}`, pid: process.pid, startedAt: Date.now() }), 'utf-8');
+    // Stores ONLY loopback URL, PID, timestamp, and kind — never tokens or secrets.
+    writeFileSync(
+      tmp,
+      JSON.stringify({ url: `http://127.0.0.1:${port}`, pid: process.pid, startedAt: Date.now(), kind }),
+      'utf-8'
+    );
     renameSync(tmp, file);
   } catch {
     try { unlinkSync(tmp); } catch { /* ignore */ }
   }
 }
 
+function readLocalBridgeRaw() {
+  const file = getLocalBridgeFile();
+  if (!file) return null;
+  try {
+    const text = readFileSync(file, 'utf-8').replace(/^\uFEFF/, '');
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+function probeLocalBridgeFile(timeoutMs = 700) {
+  const raw = readLocalBridgeRaw();
+  const url = String(raw?.url || '').trim();
+  const m = /^http:\/\/127\.0\.0\.1:(\d+)$/.exec(url);
+  if (!m) return Promise.resolve({ alive: false });
+  if (Number(raw?.pid) === process.pid) return Promise.resolve({ alive: false, self: true });
+  const port = Number(m[1]) || 0;
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val) => {
+      if (!settled) {
+        settled = true;
+        resolve(val);
+      }
+    };
+    const req = httpGet(`${url}/api/health`, { timeout: timeoutMs }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        if (res.statusCode !== 200) {
+          finish({ alive: false });
+          return;
+        }
+        try {
+          const j = JSON.parse(Buffer.concat(chunks).toString('utf-8'));
+          const lsOk = Boolean(j?.lsConnected || j?.canSend);
+          if (j?.ok === true && lsOk) {
+            finish({
+              alive: true,
+              url,
+              port,
+              pid: Number(raw?.pid) || 0,
+              kind: String(raw?.kind || j?.bridgeKind || ''),
+              lsConnected: Boolean(j?.lsConnected),
+            });
+          } else {
+            finish({ alive: false });
+          }
+        } catch {
+          finish({ alive: false });
+        }
+      });
+    });
+    req.on('timeout', () => {
+      req.destroy();
+      finish({ alive: false });
+    });
+    req.on('error', () => finish({ alive: false }));
+  });
+}
+
+function watchBackendFiles(onReload) {
+  const files = [
+    join(__dirname, 'main.mjs'),
+    join(__dirname, 'session_store.mjs'),
+    join(__dirname, 'swarm_store.mjs'),
+  ];
+  const boot = new Map();
+  for (const f of files) {
+    try { boot.set(f, statSync(f).mtimeMs); } catch { /* ignore */ }
+  }
+  const timer = setInterval(() => {
+    for (const f of files) {
+      try {
+        const next = statSync(f).mtimeMs;
+        const prev = boot.get(f);
+        if (prev && next && next !== prev) {
+          clearInterval(timer);
+          onReload(f);
+          return;
+        }
+      } catch { /* ignore */ }
+    }
+  }, 5000);
+  timer.unref?.();
+  return timer;
+}
+
 function clearLocalBridgeFile() {
   const file = getLocalBridgeFile();
   if (!file) return;
   try {
-    const raw = JSON.parse(readFileSync(file, 'utf-8'));
+    const raw = JSON.parse(readFileSync(file, 'utf-8').replace(/^\uFEFF/, ''));
     if (Number(raw?.pid) === process.pid) unlinkSync(file);
   } catch {
     // Ignore missing or concurrently replaced file.
@@ -274,12 +371,13 @@ function createHandlers(defaultConvFn, meta = {}) {
 
   return {
     health: () => {
-      const lsConnected = Boolean(process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN);
+      const lsConnected = hasDesktopBridgeEnv();
       const agyBin = findAgyBinary();
       return {
         ok: true,
         engine: meta.engine || 'node',
         mode: meta.mode || 'sidecar',
+        bridgeKind: meta.bridgeKind || '',
         lsConnected,
         canSend: meta.mode === 'sidecar' || lsConnected,
         canCreate: lsConnected,
@@ -506,13 +604,28 @@ async function startSidecar() {
   }, 'POST');
   app.api('/api/agy/status', () => h.agyStatus(), 'GET');
 
-  // Sidecar External Web / LAN Bridge (auto-starts strictly on 127.0.0.1 for zero-friction Rust pairing)
+  // Sidecar External Web / LAN Bridge (auto-starts strictly on 127.0.0.1 unless background desktop_bridge daemon owns it)
   let bridgeState = { server: null, port: 0, host: '127.0.0.1', lan: false, token: '', lanUrls: [] };
+  let externalDaemon = null;
   const bridgeStatusPayload = () => {
     const running = Boolean(bridgeState.server);
+    if (!running && externalDaemon?.alive) {
+      return {
+        running: true,
+        managedBy: 'desktop_bridge',
+        port: externalDaemon.port,
+        host: '127.0.0.1',
+        lan: false,
+        authRequired: false,
+        localUrl: externalDaemon.url,
+        lanUrls: [],
+        tokenHint: '',
+      };
+    }
     const tokQ = bridgeState.token ? `/?access=${encodeURIComponent(bridgeState.token)}` : '';
     return {
       running,
+      managedBy: running ? 'swarm_studio' : '',
       port: running ? bridgeState.port : 4790,
       host: bridgeState.host,
       lan: bridgeState.lan,
@@ -543,6 +656,7 @@ async function startSidecar() {
       const bh = createHandlers(() => app.config.conversationId || '', {
         mode: 'web',
         engine: 'node-bridge',
+        bridgeKind: 'swarm_studio',
         host: reqHost,
         port: candidatePort,
         lanUrls,
@@ -558,7 +672,7 @@ async function startSidecar() {
           });
         });
         bridgeState = { server: srv, port: candidatePort, host: reqHost, lan: reqLan, token: bridgeToken, lanUrls };
-        if (!reqLan) writeLocalBridgeFile(candidatePort);
+        if (!reqLan) writeLocalBridgeFile(candidatePort, 'swarm_studio');
         return { ok: true, ...bridgeStatusPayload() };
       } catch (err) {
         lastErr = err;
@@ -568,7 +682,13 @@ async function startSidecar() {
     return { ok: false, error: lastErr?.message || 'Failed to bind loopback bridge port' };
   };
 
-  app.api('/api/bridge/status', () => bridgeStatusPayload(), 'GET');
+  app.api('/api/bridge/status', async () => {
+    if (!bridgeState.server) {
+      const existing = await probeLocalBridgeFile();
+      externalDaemon = existing.alive && existing.kind === 'desktop_bridge' ? existing : null;
+    }
+    return bridgeStatusPayload();
+  }, 'GET');
   app.api('/api/bridge/start', async (data) => {
     const out = await startBridgeInternal({ port: Number(data?.port) || 4790, lan: Boolean(data?.lan), tryRange: false });
     if (!out.ok) {
@@ -578,6 +698,8 @@ async function startSidecar() {
   }, 'POST');
   app.api('/api/bridge/stop', async () => {
     stopBridgeInternal();
+    const existing = await probeLocalBridgeFile();
+    externalDaemon = existing.alive && existing.kind === 'desktop_bridge' ? existing : null;
     return { ok: true, ...bridgeStatusPayload() };
   }, 'POST');
   app.api('/api/frame', (data) => {
@@ -593,30 +715,113 @@ async function startSidecar() {
   process.on('SIGINT', () => { clearLocalBridgeFile(); process.exit(0); });
   process.on('SIGTERM', () => { clearLocalBridgeFile(); process.exit(0); });
 
-  const selfFile = fileURLToPath(import.meta.url);
-  let bootMtime = 0;
-  try { bootMtime = statSync(selfFile).mtimeMs; } catch { /* ignore */ }
-  const selfWatch = setInterval(() => {
-    try {
-      const next = statSync(selfFile).mtimeMs;
-      if (bootMtime && next && next !== bootMtime) {
-        console.log('[swarm-studio] main.mjs updated on disk, restarting sidecar cleanly');
-        stopBridgeInternal();
-        process.exit(0);
-      }
-    } catch { /* ignore */ }
-  }, 5000);
-  selfWatch.unref?.();
+  watchBackendFiles((changedFile) => {
+    console.log(`[swarm-studio] backend file updated (${changedFile}), restarting sidecar cleanly`);
+    stopBridgeInternal();
+    process.exit(0);
+  });
 
-  const autoRes = await startBridgeInternal({ port: 4790, lan: false, tryRange: true });
-  if (autoRes.ok) {
-    console.log(`[swarm-studio] auto loopback bridge ready at ${autoRes.localUrl}`);
+  const existingDaemon = await probeLocalBridgeFile();
+  if (existingDaemon.alive && existingDaemon.kind === 'desktop_bridge') {
+    externalDaemon = existingDaemon;
+    console.log(`[swarm-studio] using background desktop_bridge at ${existingDaemon.url}`);
   } else {
-    console.warn(`[swarm-studio] auto loopback bridge skipped: ${autoRes.error}`);
+    const autoRes = await startBridgeInternal({ port: 4790, lan: false, tryRange: true });
+    if (autoRes.ok) {
+      console.log(`[swarm-studio] auto loopback bridge ready at ${autoRes.localUrl}`);
+    } else {
+      console.warn(`[swarm-studio] auto loopback bridge skipped: ${autoRes.error}`);
+    }
   }
   console.log(`[swarm-studio] sidecar starting with appData: ${findAppDataDirs().join(', ')}`);
   await app.run();
   return true;
+}
+
+async function startBridgeDaemon() {
+  const hasLs = Boolean(process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN);
+  const hasAgentApi = Boolean(findAgentApiBinary());
+  console.log(`[swarm-studio:bridge] starting (ls=${hasLs}, agentapi=${hasAgentApi})`);
+  if (!hasLs && !hasAgentApi && !process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR) {
+    console.warn('[swarm-studio:bridge] no Antigravity sidecar env detected; exiting cleanly');
+    process.exit(0);
+  }
+
+  let server = null;
+  let boundPort = 0;
+
+  const closeDaemon = () => {
+    if (server) {
+      try { server.close(); } catch { /* ignore */ }
+      server = null;
+      boundPort = 0;
+    }
+    clearLocalBridgeFile();
+  };
+
+  const ensureListening = async () => {
+    if (server && boundPort > 0) {
+      const cur = readLocalBridgeRaw();
+      if (!cur || Number(cur.pid) !== process.pid) {
+        const probe = await probeLocalBridgeFile();
+        if (!probe.alive) {
+          writeLocalBridgeFile(boundPort, 'desktop_bridge');
+        }
+      }
+      return;
+    }
+    const existing = await probeLocalBridgeFile();
+    if (existing.alive && existing.kind === 'desktop_bridge') {
+      return;
+    }
+    for (let candidatePort = 4790; candidatePort <= 4799; candidatePort++) {
+      const bh = createHandlers(() => '', {
+        mode: 'web',
+        engine: 'node-bridge',
+        bridgeKind: 'desktop_bridge',
+        host: '127.0.0.1',
+        port: candidatePort,
+        lanUrls: [],
+        authRequired: false,
+      });
+      const srv = createStandaloneHttpServer(bh, { port: candidatePort, host: '127.0.0.1', token: '' });
+      try {
+        await new Promise((resolve, reject) => {
+          srv.once('error', reject);
+          srv.listen(candidatePort, '127.0.0.1', () => {
+            srv.off('error', reject);
+            resolve();
+          });
+        });
+        server = srv;
+        boundPort = candidatePort;
+        writeLocalBridgeFile(boundPort, 'desktop_bridge');
+        console.log(`[swarm-studio:bridge] auto loopback bridge ready at http://127.0.0.1:${boundPort}`);
+        return;
+      } catch {
+        try { srv.close(); } catch { /* ignore */ }
+      }
+    }
+  };
+
+  process.on('exit', clearLocalBridgeFile);
+  process.on('SIGINT', () => { closeDaemon(); process.exit(0); });
+  process.on('SIGTERM', () => { closeDaemon(); process.exit(0); });
+
+  watchBackendFiles((changedFile) => {
+    console.log(`[swarm-studio:bridge] backend file updated (${changedFile}), restarting daemon cleanly`);
+    closeDaemon();
+    process.exit(0);
+  });
+
+  await ensureListening();
+  const keepalive = setInterval(() => {
+    ensureListening().catch(() => { /* ignore */ });
+  }, 15000);
+  keepalive.unref?.();
+
+  // Keep event loop alive inside Antigravity sidecar supervisor.
+  await new Promise(() => {});
 }
 
 function createStandaloneHttpServer(h, { port, host, token = '' }) {
@@ -873,6 +1078,10 @@ function startStandalone() {
 }
 
 (async () => {
+  if (cli.bridgeDaemon) {
+    await startBridgeDaemon();
+    return;
+  }
   if (!cli.standalone && hasSidecarEnv) {
     const started = await startSidecar();
     if (started) return;

@@ -1,4 +1,4 @@
-use crate::brain::find_app_data_dirs;
+use crate::brain::{find_app_data_dirs, home_dir};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
@@ -14,6 +14,7 @@ struct BridgeTarget {
     host_port: String,
     token: String,
     auto_connected: bool,
+    bridge_kind: String,
 }
 
 #[derive(Clone, Default)]
@@ -26,6 +27,36 @@ fn local_bridge_file() -> Option<PathBuf> {
     find_app_data_dirs()
         .first()
         .map(|d| d.join("sidecar_data").join("swarm-studio").join("local_bridge.json"))
+}
+
+fn is_desktop_bridge_installed() -> bool {
+    home_dir()
+        .join(".gemini")
+        .join("config")
+        .join("plugins")
+        .join("swarm-studio")
+        .join("sidecars")
+        .join("desktop_bridge")
+        .join("sidecar.json")
+        .is_file()
+}
+
+fn read_local_bridge_entry() -> Option<(String, String)> {
+    let file = local_bridge_file()?;
+    let raw = fs::read_to_string(&file).ok()?;
+    let clean = raw.trim_start_matches('\u{feff}');
+    let v = serde_json::from_str::<Value>(clean).ok()?;
+    let url = v.get("url").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+    if !(url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:")) {
+        return None;
+    }
+    let kind = v
+        .get("kind")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    Some((url, kind))
 }
 
 fn percent_decode(input: &str) -> String {
@@ -122,7 +153,7 @@ fn parse_bridge_url(raw: &str) -> Result<BridgeTarget, String> {
 
     let host_port = format!("{}:{}", host_str, port_num);
     let base_url = format!("http://{}", host_port);
-    Ok(BridgeTarget { base_url, host_port, token, auto_connected: false })
+    Ok(BridgeTarget { base_url, host_port, token, auto_connected: false, bridge_kind: String::new() })
 }
 
 fn decode_chunked(mut src: &[u8]) -> Vec<u8> {
@@ -253,12 +284,17 @@ impl BridgeClient {
         let guard = self.inner.read().ok();
         let target = guard.as_deref().and_then(|o| o.as_ref());
         let user_disc = self.is_user_disconnected();
+        let desktop_bridge_installed = is_desktop_bridge_installed();
+        let bridge_file_exists = local_bridge_file().map(|p| p.is_file()).unwrap_or(false);
         match target {
             Some(t) => json!({
                 "mode": "client",
                 "connected": true,
                 "autoConnected": t.auto_connected,
                 "userDisconnected": user_disc,
+                "managedBy": t.bridge_kind,
+                "desktopBridgeInstalled": desktop_bridge_installed,
+                "bridgeFileExists": bridge_file_exists,
                 "url": t.base_url,
                 "hasToken": !t.token.is_empty(),
             }),
@@ -267,6 +303,9 @@ impl BridgeClient {
                 "connected": false,
                 "autoConnected": false,
                 "userDisconnected": user_disc,
+                "managedBy": "",
+                "desktopBridgeInstalled": desktop_bridge_installed,
+                "bridgeFileExists": bridge_file_exists,
                 "url": "",
                 "hasToken": false,
             }),
@@ -275,10 +314,16 @@ impl BridgeClient {
 
     pub async fn connect(&self, raw_url: &str, explicit_token: &str) -> (u16, Value) {
         self.user_disconnected.store(false, Ordering::Relaxed);
-        self.connect_inner(raw_url, explicit_token, false).await
+        self.connect_inner(raw_url, explicit_token, false, "").await
     }
 
-    async fn connect_inner(&self, raw_url: &str, explicit_token: &str, auto: bool) -> (u16, Value) {
+    async fn connect_inner(
+        &self,
+        raw_url: &str,
+        explicit_token: &str,
+        auto: bool,
+        hint_kind: &str,
+    ) -> (u16, Value) {
         let mut target = match parse_bridge_url(raw_url) {
             Ok(t) => t,
             Err(e) => return (400, json!({ "ok": false, "error": e })),
@@ -320,6 +365,14 @@ impl BridgeClient {
             );
         }
 
+        let resolved_kind = val
+            .get("bridgeKind")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(hint_kind)
+            .to_string();
+        target.bridge_kind = resolved_kind.clone();
+
         let url_out = target.base_url.clone();
         let has_tok = !target.token.is_empty();
         if let Ok(mut g) = self.inner.write() {
@@ -331,6 +384,7 @@ impl BridgeClient {
                 "ok": true,
                 "connected": true,
                 "autoConnected": auto,
+                "managedBy": resolved_kind,
                 "url": url_out,
                 "hasToken": has_tok,
                 "lsConnected": true,
@@ -342,21 +396,48 @@ impl BridgeClient {
         if self.is_connected() || self.is_user_disconnected() {
             return false;
         }
-        let Some(file) = local_bridge_file() else {
+        let Some((url, kind)) = read_local_bridge_entry() else {
             return false;
         };
-        let Ok(raw) = fs::read_to_string(&file) else {
-            return false;
-        };
-        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
-            return false;
-        };
-        let url = v.get("url").and_then(|x| x.as_str()).unwrap_or("").trim();
-        if !(url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:")) {
-            return false;
-        }
-        let (code, _) = self.connect_inner(url, "", true).await;
+        let (code, _) = self.connect_inner(&url, "", true, &kind).await;
         code == 200
+    }
+
+    pub async fn verify_or_reconnect(&self) {
+        if self.is_user_disconnected() {
+            return;
+        }
+        let current = self.inner.read().ok().and_then(|g| g.clone());
+        let Some(target) = current else {
+            let _ = self.auto_connect_local().await;
+            return;
+        };
+        if !target.auto_connected {
+            return;
+        }
+        let entry = read_local_bridge_entry();
+        let url_changed = entry
+            .as_ref()
+            .map(|(u, _)| u != &target.base_url)
+            .unwrap_or(false);
+        let healthy = if url_changed {
+            false
+        } else {
+            match http_json_request(&target.host_port, "GET", "/api/health", &target.token, None).await {
+                Ok((200, val)) => {
+                    val.get("ok").and_then(|v| v.as_bool()) == Some(true)
+                        && (val.get("lsConnected").and_then(|v| v.as_bool()).unwrap_or(false)
+                            || val.get("canSend").and_then(|v| v.as_bool()).unwrap_or(false))
+                }
+                _ => false,
+            }
+        };
+        if !healthy {
+            if let Ok(mut g) = self.inner.write() {
+                *g = None;
+            }
+            let _ = self.auto_connect_local().await;
+        }
     }
 
     pub async fn trigger_auto_connect(&self) -> (u16, Value) {
@@ -375,13 +456,12 @@ impl BridgeClient {
             }
             (200, st)
         } else {
-            (
-                404,
-                json!({
-                    "ok": false,
-                    "error": "No running Antigravity Sidecar bridge found. Open Swarm Studio inside Antigravity Desktop."
-                }),
-            )
+            let msg = if is_desktop_bridge_installed() {
+                "Antigravity Desktop Bridge is not running yet. Start Antigravity Desktop—or if it is already open, toggle Plugins → Swarm Studio off/on once (or restart Antigravity) to activate the background bridge."
+            } else {
+                "Antigravity Desktop Bridge sidecar is not installed. Run install.ps1 and enable Swarm Studio in Antigravity Desktop."
+            };
+            (404, json!({ "ok": false, "error": msg }))
         }
     }
 
@@ -395,6 +475,7 @@ impl BridgeClient {
 
     pub async fn forward_post(&self, path: &str, payload: &Value) -> Option<(u16, Value)> {
         let target = self.inner.read().ok()?.clone()?;
+        let was_auto = target.auto_connected;
         let body = serde_json::to_string(payload).unwrap_or_else(|_| "{}".into());
         match http_json_request(&target.host_port, "POST", path, &target.token, Some(&body)).await {
             Ok((code, val)) => Some((code, val)),
@@ -402,6 +483,16 @@ impl BridgeClient {
                 // Drop stale bridge so background watcher auto-pairs again if Sidecar restarts.
                 if let Ok(mut g) = self.inner.write() {
                     *g = None;
+                }
+                if was_auto && !self.is_user_disconnected() && self.auto_connect_local().await {
+                    if let Some(retry_target) = self.inner.read().ok().and_then(|g| g.clone()) {
+                        if let Ok((code, val)) =
+                            http_json_request(&retry_target.host_port, "POST", path, &retry_target.token, Some(&body))
+                                .await
+                        {
+                            return Some((code, val));
+                        }
+                    }
                 }
                 Some((
                     502,

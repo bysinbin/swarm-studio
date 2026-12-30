@@ -787,10 +787,14 @@ fn main() {
         tokio::spawn(async move {
             let _ = b.auto_connect_local().await;
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(4));
+            let mut tick: u64 = 0;
             loop {
                 interval.tick().await;
+                tick = tick.wrapping_add(1);
                 if !b.is_connected() && !b.is_user_disconnected() {
                     let _ = b.auto_connect_local().await;
+                } else if tick % 3 == 0 && b.is_connected() && b.is_auto_connected() {
+                    b.verify_or_reconnect().await;
                 }
             }
         });
