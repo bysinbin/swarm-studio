@@ -84,7 +84,7 @@ const STANDALONE_PRELOAD: &str = r#"(() => {
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok || data.ok === false) {
-          const err = new Error(data.error || 'Direct messaging requires live Antigravity connection.');
+          const err = new Error(data.error || (res.ok ? 'Message send failed.' : 'Message send failed (HTTP ' + res.status + ').'));
           err.needsBridge = Boolean(data.needsBridge);
           throw err;
         }
@@ -273,7 +273,8 @@ fn json_status(code: u16, val: Value) -> Response {
 
 async fn h_health(State(st): State<Arc<AppState>>) -> Json<Value> {
     let env_ls = !std::env::var("ANTIGRAVITY_LS_ADDRESS").unwrap_or_default().is_empty()
-        && !std::env::var("ANTIGRAVITY_CSRF_TOKEN").unwrap_or_default().is_empty();
+        && !std::env::var("ANTIGRAVITY_CSRF_TOKEN").unwrap_or_default().is_empty()
+        && !std::env::var("ANTIGRAVITY_EXECUTABLE_DATA_DIR").unwrap_or_default().is_empty();
     let bridge_connected = st.bridge.is_connected();
     let agy_bin = find_agy_binary();
     Json(json!({

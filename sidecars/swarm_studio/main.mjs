@@ -100,7 +100,7 @@ const STANDALONE_PRELOAD = `(() => {
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok || data.ok === false) {
-          const err = new Error(data.error || 'Direct messaging requires live Antigravity connection.');
+          const err = new Error(data.error || (res.ok ? 'Message send failed.' : 'Message send failed (HTTP ' + res.status + ').'));
           err.needsBridge = Boolean(data.needsBridge);
           throw err;
         }

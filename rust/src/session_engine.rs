@@ -1662,22 +1662,28 @@ pub fn read_session_task_log(conv_id: &str, file_name: &str) -> Result<Value, (u
     }))
 }
 
+fn has_sidecar_direct_env() -> bool {
+    !std::env::var("ANTIGRAVITY_LS_ADDRESS").unwrap_or_default().is_empty()
+        && !std::env::var("ANTIGRAVITY_CSRF_TOKEN").unwrap_or_default().is_empty()
+        && !std::env::var("ANTIGRAVITY_EXECUTABLE_DATA_DIR").unwrap_or_default().is_empty()
+}
+
 pub async fn create_session(payload: &Value, bridge: &BridgeClient) -> (u16, Value) {
-    let addr = std::env::var("ANTIGRAVITY_LS_ADDRESS").unwrap_or_default();
-    let token = std::env::var("ANTIGRAVITY_CSRF_TOKEN").unwrap_or_default();
-    if addr.is_empty() || token.is_empty() {
-        if !bridge.is_connected() && !bridge.is_user_disconnected() {
-            let _ = bridge.auto_connect_local().await;
-        }
-        if let Some(resp) = bridge.forward_post("/api/sessions/create", payload).await {
-            return resp;
-        }
+    if !bridge.is_connected() && !bridge.is_user_disconnected() {
+        let _ = bridge.auto_connect_local().await;
+    }
+    if let Some(resp) = bridge.forward_post("/api/sessions/create", payload).await {
+        return resp;
+    }
+    if !has_sidecar_direct_env() {
         return (503, json!({
             "ok": false,
             "needsBridge": true,
             "error": "Open Swarm Studio inside Antigravity Desktop (auto-connects) or switch Runtime to agy CLI (Live PTY)."
         }));
     }
+    let addr = std::env::var("ANTIGRAVITY_LS_ADDRESS").unwrap_or_default();
+    let token = std::env::var("ANTIGRAVITY_CSRF_TOKEN").unwrap_or_default();
     let attachments: Vec<String> = payload
         .get("attachments")
         .and_then(|v| v.as_array())
@@ -1752,49 +1758,50 @@ pub async fn send_session_message(
             (code, val)
         };
     }
-    if std::env::var("ANTIGRAVITY_LS_ADDRESS").unwrap_or_default().is_empty()
-        || std::env::var("ANTIGRAVITY_CSRF_TOKEN").unwrap_or_default().is_empty()
-    {
-        if !bridge.is_connected() && !bridge.is_user_disconnected() {
-            let _ = bridge.auto_connect_local().await;
-        }
-        if let Some(resp) = bridge.forward_post("/api/sessions/send", payload).await {
-            return resp;
-        }
-        if conversation_source(conv_id) == Some("cli") {
-            let ws_cwd = get_cached_conv_meta(conv_id)
-                .map(|m| get_cached_project(&m.project_id).workspace_path)
-                .unwrap_or_default();
-            let (code, val) = streams.start_turn(
-                "chat",
-                &full_msg,
-                msg,
-                &ws_cwd,
-                conv_id,
-                model,
-                "",
-                "",
-                false,
+    // Priority 1: CLI conversations always run via native agy stream-json even when Desktop Bridge is connected.
+    if conversation_source(conv_id) == Some("cli") {
+        let ws_cwd = get_cached_conv_meta(conv_id)
+            .map(|m| get_cached_project(&m.project_id).workspace_path)
+            .unwrap_or_default();
+        let (code, val) = streams.start_turn(
+            "chat",
+            &full_msg,
+            msg,
+            &ws_cwd,
+            conv_id,
+            model,
+            "",
+            "",
+            false,
+        );
+        if code == 200 {
+            let run_id = val
+                .get("run")
+                .and_then(|r| r.get("runId"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            return (
+                200,
+                json!({
+                    "ok": true,
+                    "mode": "agy-stream",
+                    "runId": run_id,
+                    "run": val.get("run").cloned().unwrap_or(Value::Null),
+                }),
             );
-            if code == 200 {
-                let run_id = val
-                    .get("run")
-                    .and_then(|r| r.get("runId"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                return (
-                    200,
-                    json!({
-                        "ok": true,
-                        "mode": "agy-stream",
-                        "runId": run_id,
-                        "run": val.get("run").cloned().unwrap_or(Value::Null),
-                    }),
-                );
-            }
-            return (code, val);
         }
+        return (code, val);
+    }
+    // Priority 2: Desktop / Swarm conversations always prefer the connected Sidecar Desktop Bridge.
+    if !bridge.is_connected() && !bridge.is_user_disconnected() {
+        let _ = bridge.auto_connect_local().await;
+    }
+    if let Some(resp) = bridge.forward_post("/api/sessions/send", payload).await {
+        return resp;
+    }
+    // Priority 3: Fallback only when running as an actual Antigravity sidecar.
+    if !has_sidecar_direct_env() {
         return (503, json!({
             "ok": false,
             "needsBridge": true,
@@ -1817,7 +1824,20 @@ pub async fn send_session_message(
     cmd.arg(conv_id).arg(&full_msg);
     match cmd.output().await {
         Ok(out) if out.status.success() => (200, json!({ "ok": true })),
-        Ok(out) => (502, json!({ "ok": false, "error": String::from_utf8_lossy(&out.stderr).trim().to_string() })),
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let msg = if !stderr.is_empty() && !stdout.is_empty() {
+                format!("{} ({})", stderr, stdout)
+            } else if !stderr.is_empty() {
+                stderr
+            } else if !stdout.is_empty() {
+                stdout
+            } else {
+                format!("agentapi exited with status {}", out.status)
+            };
+            (502, json!({ "ok": false, "error": msg }))
+        }
         Err(e) => (502, json!({ "ok": false, "error": e.to_string() })),
     }
 }
