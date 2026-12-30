@@ -461,16 +461,20 @@
   }
 
   function formatQuestionAnswers(questions, draft) {
-    const lines = [];
+    const bodyLines = [];
     (questions || []).forEach((q, idx) => {
       const vals = [];
       const set = draft?.selections?.get(idx);
       if (set && set.size) vals.push(...set);
       const custom = String(draft?.customText?.get(idx) || '').trim();
       if (custom) vals.push(custom);
-      if (vals.length) lines.push(`A${idx + 1}: ${vals.join(', ')}`);
+      if (vals.length) {
+        if (q?.question) bodyLines.push(`Q${idx + 1}: ${q.question}`);
+        bodyLines.push(`A${idx + 1}: ${vals.join(', ')}`);
+      }
     });
-    return lines.join('\n');
+    if (!bodyLines.length) return '';
+    return `[ask_question response]\n${bodyLines.join('\n')}`;
   }
 
   function renderStepMediaHtml(media) {
@@ -521,11 +525,12 @@
     return false;
   }
 
-  function renderAskQuestionCard(qObj, { sessionId = '', stepIndex = 0, isPending = false, isPty = false } = {}) {
+  function renderAskQuestionCard(qObj, { sessionId = '', stepIndex = 0, isPending = false, isPty = false, scope = 'step' } = {}) {
     const questions = Array.isArray(qObj?.questions) ? qObj.questions : [];
     if (!questions.length) return '';
     const answers = qObj?.answers && typeof qObj.answers === 'object' ? qObj.answers : {};
     const answered = Boolean(qObj?.answered) && !isPending;
+    const canceled = Boolean(qObj?.canceled) && !answered && !isPending;
     const key = `${sessionId}:${stepIndex}`;
     const draft = isPending ? getQuestionDraft(key) : null;
     const canOpenAg = Boolean(window.sidecar?.ui?.toggleConversation);
@@ -534,6 +539,8 @@
       ? `<span class="badge live">Waiting for answer</span>`
       : answered
       ? `<span class="badge done">Answered</span>`
+      : canceled
+      ? `<span class="badge blocked">Canceled</span>`
       : `<span class="badge waiting">Questions</span>`;
 
     const body = questions.map((q, idx) => {
@@ -554,7 +561,7 @@
           const inpType = isMulti ? 'checkbox' : 'radio';
           return (
             `<label class="ask-q-opt is-interactive ${selected ? 'selected' : ''}">` +
-            `<input type="${inpType}" name="aq-${esc(key)}-${idx}" value="${esc(opt)}" data-aq-key="${esc(key)}" data-aq-q="${idx}" data-aq-multi="${isMulti ? '1' : '0'}" data-aq-opt="${oi}" ${selected ? 'checked' : ''}>` +
+            `<input type="${inpType}" name="aq-${esc(scope)}-${esc(key)}-${idx}" value="${esc(opt)}" data-aq-key="${esc(key)}" data-aq-q="${idx}" data-aq-multi="${isMulti ? '1' : '0'}" data-aq-opt="${oi}" ${selected ? 'checked' : ''}>` +
             `<span>${esc(opt)}</span>` +
             `</label>`
           );
@@ -598,7 +605,7 @@
         (canOpenAg ? `<button type="button" class="btn-ghost sm" data-aq-open-ag="${esc(sessionId)}">Open in Antigravity</button>` : '') +
         `</div>` +
         (!isPty
-          ? `<div class="ask-q-note">Note: Antigravity Desktop's native <code>ask_question</code> dialog gate can only be confirmed inside Antigravity itself (no external resolve RPC exists). <strong>Send Answer</strong> posts a formatted reply via the bridge.</div>`
+          ? `<div class="ask-q-note">Selecting options and clicking <strong>Send Answer</strong> sends your answers via Desktop Bridge (cancels the waiting prompt and resumes the agent immediately).</div>`
           : '')
       : '';
 
@@ -651,18 +658,39 @@
       getQuestionDraft(key).customText.set(qIdx, inp.value || '');
     });
 
+    function lookupQuestionsByKey(key) {
+      const curSnap = state.sessionSnap;
+      const parts = String(key || '').split(':');
+      const targetStepIdx = Number(parts[parts.length - 1]);
+      if (curSnap?.pendingQuestion && Number(curSnap.pendingQuestion.stepIndex) === targetStepIdx) {
+        return curSnap.pendingQuestion.questions || [];
+      }
+      const st = (state.sessionAllSteps || []).find((s) => Number(s.index) === targetStepIdx);
+      const tc = (st?.toolCalls || []).find((c) => Array.isArray(c.questions) && c.questions.length);
+      return tc?.questions || curSnap?.pendingQuestion?.questions || [];
+    }
+
     rootEl.addEventListener('click', (e) => {
+      const jumpBtn = e.target.closest('[data-aq-jump]');
+      if (jumpBtn) {
+        const key = jumpBtn.dataset.aqJump || '';
+        const card = document.querySelector(`#sess-steps-slot [data-aq-card="${CSS.escape(key)}"]`);
+        if (card) card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        return;
+      }
       const sendBtn = e.target.closest('[data-aq-send]');
       if (sendBtn) {
         const key = sendBtn.dataset.aqSend || '';
         const draft = getQuestionDraft(key);
         const curSnap = state.sessionSnap;
-        const pq = curSnap?.pendingQuestion;
-        const txt = formatQuestionAnswers(pq?.questions || [], draft);
+        const txt = formatQuestionAnswers(lookupQuestionsByKey(key), draft);
         if (!txt) {
           if (typeof SS.showToast === 'function') SS.showToast('Select an option or type an answer first.', 'error');
           return;
         }
+        sendBtn.disabled = true;
+        sendBtn.textContent = 'Sending…';
+        pendingQuestionState.delete(key);
         onAction?.({ type: 'sendQuickMessage', text: txt, targetId: curSnap?.sessionId || '' });
         return;
       }
@@ -670,7 +698,7 @@
       if (copyBtn) {
         const key = copyBtn.dataset.aqCopy || '';
         const draft = getQuestionDraft(key);
-        const txt = formatQuestionAnswers(state.sessionSnap?.pendingQuestion?.questions || [], draft);
+        const txt = formatQuestionAnswers(lookupQuestionsByKey(key), draft);
         if (!txt) {
           if (typeof SS.showToast === 'function') SS.showToast('Nothing selected to copy.', 'error');
           return;
@@ -801,13 +829,22 @@
     if (activeEl && slot.contains(activeEl) && activeEl.matches?.('[data-aq-other]')) {
       return;
     }
+    const showStepsInline = ['all', 'chat', 'model'].includes(state.sessionStepType) && !state.sessionStepSearch;
     const pendingQHtml = snap.pendingQuestion
-      ? renderAskQuestionCard(snap.pendingQuestion, {
-          sessionId: snap.sessionId,
-          stepIndex: snap.pendingQuestion.stepIndex,
-          isPending: true,
-          isPty: Boolean(snap.isPty || snap.ptyId),
-        })
+      ? showStepsInline
+        ? `<button type="button" class="ask-q-jump-bar" data-aq-jump="${esc(`${snap.sessionId}:${snap.pendingQuestion.stepIndex}`)}">` +
+          `<span class="state-dot working"></span>` +
+          `<span>Waiting for your answer (<strong>#${snap.pendingQuestion.stepIndex}</strong>) — click to jump to interactive card</span>` +
+          `<span class="spacer"></span>` +
+          `<span class="badge live">Jump ↓</span>` +
+          `</button>`
+        : renderAskQuestionCard(snap.pendingQuestion, {
+            sessionId: snap.sessionId,
+            stepIndex: snap.pendingQuestion.stepIndex,
+            isPending: true,
+            isPty: Boolean(snap.isPty || snap.ptyId),
+            scope: 'hdr',
+          })
       : '';
 
     slot.innerHTML =
@@ -956,12 +993,20 @@
         `</div>`
       : '';
 
-    const askCardsHtml = askCards.map((tc) => renderAskQuestionCard(tc, {
-      sessionId,
-      stepIndex: st.index,
-      isPending: false,
-      isPty: false,
-    })).join('');
+    const askCardsHtml = askCards.map((tc) => {
+      const isStepPending = Boolean(
+        !tc.answered &&
+        !tc.canceled &&
+        state.sessionSnap?.pendingQuestion?.stepIndex === st.index
+      );
+      return renderAskQuestionCard(tc, {
+        sessionId,
+        stepIndex: st.index,
+        isPending: isStepPending,
+        isPty: Boolean(state.sessionSnap?.isPty || state.sessionSnap?.ptyId),
+        scope: 'step',
+      });
+    }).join('');
 
     const mediaHtml = renderStepMediaHtml(st.media);
 
@@ -1029,6 +1074,10 @@
   function renderSessionStepsSlot(container) {
     const slot = container.querySelector('#sess-steps-slot');
     if (!slot) return;
+    const activeEl = document.activeElement;
+    if (activeEl && slot.contains(activeEl) && activeEl.matches?.('[data-aq-other]')) {
+      return;
+    }
     const snap = state.sessionSnap;
 
     container.querySelectorAll('[data-stype]').forEach((btn) => {

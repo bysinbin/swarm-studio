@@ -1340,6 +1340,7 @@ function parseSessionTranscript(appData, convId, st) {
   let firstPlannerIn = 0;
   let latestCtx = null;
   let pendingAskPos = null;
+  let lastCanceledAskPos = null;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
@@ -1389,6 +1390,20 @@ function parseSessionTranscript(appData, convId, st) {
       const media = extractStepMedia(appData, convId, rawContent);
       let clean = stripUserRequestWrapper(rawContent);
       if (media.length) clean = stripRenderedUploadLines(clean);
+      const activeOrCanceledAsk = pendingAskPos || lastCanceledAskPos;
+      if (activeOrCanceledAsk) {
+        const ans = parseAskAnswers(clean);
+        if (Object.keys(ans).length > 0) {
+          const badge = steps[activeOrCanceledAsk.sIdx]?.toolCalls?.[activeOrCanceledAsk.bIdx];
+          if (badge) {
+            badge.answered = true;
+            badge.canceled = false;
+            badge.answers = ans;
+          }
+        }
+        pendingAskPos = null;
+        lastCanceledAskPos = null;
+      }
       if (!fallbackTitle && clean) fallbackTitle = oneLine(clean, 96);
       steps.push({
         index: stepIndex,
@@ -1448,6 +1463,7 @@ function parseSessionTranscript(appData, convId, st) {
               argsPreview: '',
               questions: qs,
               answered: false,
+              canceled: false,
               answers: {},
             });
             continue;
@@ -1499,6 +1515,7 @@ function parseSessionTranscript(appData, convId, st) {
       }
       const media = extractStepMedia(appData, convId, mediaScanBuf);
       if (askBadgeIdx >= 0) {
+        lastCanceledAskPos = null;
         pendingAskPos = { sIdx: steps.length, bIdx: askBadgeIdx, askStepIdx: stepIndex, ts };
       }
 
@@ -1559,13 +1576,25 @@ function parseSessionTranscript(appData, convId, st) {
 
       const isAskAnswer = toolName === 'ask_question';
       if (isAskAnswer && pendingAskPos && plannerIndex === pendingAskPos.askStepIdx) {
-        const answers = parseAskAnswers(content);
+        const stUp = String(status || '').toUpperCase();
+        const lowContent = String(content || '').toLowerCase();
+        const isCanceledTxt = lowContent.includes('step was canceled') || lowContent.includes('tool execution was canceled');
         const badge = steps[pendingAskPos.sIdx]?.toolCalls?.[pendingAskPos.bIdx];
-        if (badge) {
-          badge.answered = true;
-          badge.answers = answers;
+        if (stUp === 'CANCELED' || stUp === 'ERROR' || isCanceledTxt) {
+          if (badge) badge.canceled = true;
+          lastCanceledAskPos = pendingAskPos;
+          pendingAskPos = null;
+        } else if (stUp === 'DONE') {
+          const answers = parseAskAnswers(content);
+          if (badge) {
+            badge.answered = true;
+            badge.canceled = false;
+            badge.answers = answers;
+          }
+          pendingAskPos = null;
+          lastCanceledAskPos = null;
         }
-        pendingAskPos = null;
+        // If RUNNING/WAITING/PENDING, keep pendingAskPos active!
       }
       const media = extractStepMedia(appData, convId, content);
       const isErr = status === 'ERROR' || (exitCode !== null && exitCode !== 0);

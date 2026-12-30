@@ -658,12 +658,16 @@
         `</div>`
       : '';
 
-    const pendingQHtml = snap.pendingQuestion
+    const pendingAlreadyVisible = Boolean(
+      snap.pendingQuestion && visible.some((st) => st.index === snap.pendingQuestion.stepIndex)
+    );
+    const pendingQHtml = snap.pendingQuestion && !pendingAlreadyVisible
       ? renderAskQuestionCard(snap.pendingQuestion, {
           sessionId: snap.sessionId,
           stepIndex: snap.pendingQuestion.stepIndex,
           isPending: true,
           isPty: Boolean(snap.isPty || snap.ptyId),
+          scope: 'chat-hdr',
         })
       : '';
 
@@ -780,12 +784,20 @@
           `</div>`
         : '';
 
-      const askCardsHtml = askCards.map((tc) => renderAskQuestionCard(tc, {
-        sessionId: snap.sessionId,
-        stepIndex: st.index,
-        isPending: false,
-        isPty: false,
-      })).join('');
+      const askCardsHtml = askCards.map((tc) => {
+        const isStepPending = Boolean(
+          !tc.answered &&
+          !tc.canceled &&
+          snap.pendingQuestion?.stepIndex === st.index
+        );
+        return renderAskQuestionCard(tc, {
+          sessionId: snap.sessionId,
+          stepIndex: st.index,
+          isPending: isStepPending,
+          isPty: Boolean(snap.isPty || snap.ptyId),
+          scope: 'chat',
+        });
+      }).join('');
       const mediaHtml = renderStepMediaHtml(st.media);
 
       const thinkHtml = vState.chatShowThinking && st.thinking
@@ -796,10 +808,18 @@
         ? renderMarkdown(st.text, { cacheKey: `chat:${snap.sessionId}:${st.index}:${st.text.length}` })
         : '';
 
+      const badgeLabel = isUser
+        ? 'You'
+        : isErr
+        ? 'Error'
+        : st.category === 'tool'
+        ? (st.toolName || 'Tool')
+        : 'Assistant';
+
       return (
         `<article class="sv-chat-card ${isUser ? 'is-user' : isErr ? 'is-err' : 'is-model'}">` +
         `<div class="step-head">` +
-        `<span class="badge step-cat-badge ${esc(st.category)}">${isUser ? 'You' : isErr ? 'Error' : 'Assistant'}</span>` +
+        `<span class="badge step-cat-badge ${esc(st.category)}">${esc(badgeLabel)}</span>` +
         (st.model ? `<span class="badge model">${esc(st.model)}</span>` : '') +
         `<span class="step-index mono">#${st.index}</span>` +
         `<span class="spacer"></span>` +
@@ -823,12 +843,16 @@
       ? `<button type="button" class="btn-ghost load-earlier-btn" id="sv-chat-more">Show ${Math.min(60, hiddenCount)} more turns (${hiddenCount} remaining)</button>`
       : '';
 
-    const pendingQHtml = snap.pendingQuestion
+    const pendingAlreadyVisible = Boolean(
+      snap.pendingQuestion && visible.some((st) => st.index === snap.pendingQuestion.stepIndex)
+    );
+    const pendingQHtml = snap.pendingQuestion && !pendingAlreadyVisible
       ? renderAskQuestionCard(snap.pendingQuestion, {
           sessionId: snap.sessionId,
           stepIndex: snap.pendingQuestion.stepIndex,
           isPending: true,
           isPty: Boolean(snap.isPty || snap.ptyId),
+          scope: 'chat-hdr',
         })
       : '';
 
@@ -1033,12 +1057,16 @@
         `</div>`
       : '';
 
-    const pendingQHtml = snap.pendingQuestion
+    const pendingAlreadyVisible = Boolean(
+      snap.pendingQuestion && visible.some((st) => st.index === snap.pendingQuestion.stepIndex)
+    );
+    const pendingQHtml = snap.pendingQuestion && !pendingAlreadyVisible
       ? renderAskQuestionCard(snap.pendingQuestion, {
           sessionId: snap.sessionId,
           stepIndex: snap.pendingQuestion.stepIndex,
           isPending: true,
           isPty: Boolean(snap.isPty || snap.ptyId),
+          scope: 'chat-hdr',
         })
       : '';
 
@@ -1167,12 +1195,16 @@
         `</div>`
       : '';
 
-    const pendingQHtml = snap.pendingQuestion
+    const pendingAlreadyVisible = Boolean(
+      snap.pendingQuestion && visible.some((st) => st.index === snap.pendingQuestion.stepIndex)
+    );
+    const pendingQHtml = snap.pendingQuestion && !pendingAlreadyVisible
       ? renderAskQuestionCard(snap.pendingQuestion, {
           sessionId: snap.sessionId,
           stepIndex: snap.pendingQuestion.stepIndex,
           isPending: true,
           isPty: Boolean(snap.isPty || snap.ptyId),
+          scope: 'chat-hdr',
         })
       : '';
 

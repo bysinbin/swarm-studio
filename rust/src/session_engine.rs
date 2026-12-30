@@ -1209,6 +1209,7 @@ pub fn get_session_snapshot(
     let mut first_planner_in: i64 = 0;
     let mut latest_ctx: Option<(i64, String, usize)> = None;
     let mut pending_ask_pos: Option<(usize, usize, usize, i64)> = None;
+    let mut last_canceled_ask_pos: Option<(usize, usize, usize, i64)> = None;
 
     for (i, line) in raw.lines().enumerate() {
         let t = line.trim();
@@ -1274,6 +1275,23 @@ pub fn get_session_snapshot(
                 let mut clean = strip_user_request_wrapper(raw_content);
                 if !media.is_empty() {
                     clean = strip_rendered_upload_lines(&clean);
+                }
+                if let Some((s_idx, b_idx, _, _)) = pending_ask_pos.or(last_canceled_ask_pos) {
+                    let ans = parse_ask_answers(&clean);
+                    if !ans.is_empty() {
+                        if let Some(badge) = steps
+                            .get_mut(s_idx)
+                            .and_then(|s: &mut Value| s.get_mut("toolCalls"))
+                            .and_then(|tcs| tcs.get_mut(b_idx))
+                            .and_then(|b| b.as_object_mut())
+                        {
+                            badge.insert("answered".into(), json!(true));
+                            badge.insert("canceled".into(), json!(false));
+                            badge.insert("answers".into(), Value::Object(ans));
+                        }
+                    }
+                    pending_ask_pos = None;
+                    last_canceled_ask_pos = None;
                 }
                 if fallback_title.is_empty() && !clean.is_empty() {
                     fallback_title = one_line(&clean, 96);
@@ -1350,6 +1368,7 @@ pub fn get_session_snapshot(
                                 "argsPreview": "",
                                 "questions": qs,
                                 "answered": false,
+                                "canceled": false,
                                 "answers": {},
                             }));
                             continue;
@@ -1443,6 +1462,7 @@ pub fn get_session_snapshot(
                 let media = extract_step_media(&app_data, conv_id, &media_scan_buf);
                 let cat = if !error.is_empty() || status == "ERROR" { "error" } else { "model" };
                 if let Some(b_idx) = ask_badge_idx {
+                    last_canceled_ask_pos = None;
                     pending_ask_pos = Some((steps.len(), b_idx, step_index, ts));
                 }
                 steps.push(json!({
@@ -1511,19 +1531,38 @@ pub fn get_session_snapshot(
                 }
                 let is_ask_answer = tool_name == "ask_question";
                 if is_ask_answer {
-                    if let Some((s_idx, b_idx, ask_step_idx, _)) = pending_ask_pos {
+                    if let Some((s_idx, b_idx, ask_step_idx, ask_ts)) = pending_ask_pos {
                         if planner_index == Some(ask_step_idx as i64) {
-                            let answers = parse_ask_answers(content);
-                            if let Some(badge) = steps
-                                .get_mut(s_idx)
-                                .and_then(|s| s.get_mut("toolCalls"))
-                                .and_then(|tcs| tcs.get_mut(b_idx))
-                                .and_then(|b| b.as_object_mut())
-                            {
-                                badge.insert("answered".into(), json!(true));
-                                badge.insert("answers".into(), Value::Object(answers));
+                            let st_up = status.to_ascii_uppercase();
+                            let canceled_text = content.to_ascii_lowercase().contains("step was canceled")
+                                || content.to_ascii_lowercase().contains("tool execution was canceled");
+                            if st_up == "CANCELED" || st_up == "ERROR" || canceled_text {
+                                if let Some(badge) = steps
+                                    .get_mut(s_idx)
+                                    .and_then(|s| s.get_mut("toolCalls"))
+                                    .and_then(|tcs| tcs.get_mut(b_idx))
+                                    .and_then(|b| b.as_object_mut())
+                                {
+                                    badge.insert("canceled".into(), json!(true));
+                                }
+                                last_canceled_ask_pos = Some((s_idx, b_idx, ask_step_idx, ask_ts));
+                                pending_ask_pos = None;
+                            } else if st_up == "DONE" {
+                                let answers = parse_ask_answers(content);
+                                if let Some(badge) = steps
+                                    .get_mut(s_idx)
+                                    .and_then(|s| s.get_mut("toolCalls"))
+                                    .and_then(|tcs| tcs.get_mut(b_idx))
+                                    .and_then(|b| b.as_object_mut())
+                                {
+                                    badge.insert("answered".into(), json!(true));
+                                    badge.insert("canceled".into(), json!(false));
+                                    badge.insert("answers".into(), Value::Object(answers));
+                                }
+                                pending_ask_pos = None;
+                                last_canceled_ask_pos = None;
                             }
-                            pending_ask_pos = None;
+                            // If RUNNING/WAITING/PENDING, keep pending_ask_pos active!
                         }
                     }
                 }
