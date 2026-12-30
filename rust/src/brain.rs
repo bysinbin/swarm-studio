@@ -1758,3 +1758,132 @@ pub async fn get_model_usage(force: bool) -> Value {
     }
     payload
 }
+
+fn agy_models_cache() -> &'static Mutex<(i64, Option<Value>)> {
+    static CACHE: OnceLock<Mutex<(i64, Option<Value>)>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new((0, None)))
+}
+
+pub async fn get_agy_models(force: bool) -> Value {
+    let now = now_ms();
+    if !force {
+        if let Ok(guard) = agy_models_cache().lock() {
+            if let Some(ref cached) = guard.1 {
+                if now - guard.0 < 5 * 60 * 1000 {
+                    return cached.clone();
+                }
+            }
+        }
+    }
+    let Some(bin) = find_agy_binary() else {
+        return json!({ "ok": false, "error": "agy CLI not found", "models": [] });
+    };
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.arg("models");
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = match tokio::time::timeout(std::time::Duration::from_secs(12), cmd.output()).await {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => return json!({ "ok": false, "error": e.to_string(), "models": [] }),
+        Err(_) => return json!({ "ok": false, "error": "agy models timed out", "models": [] }),
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut models = Vec::new();
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || !line.contains('\t') {
+            continue;
+        }
+        let mut parts = line.splitn(2, '\t');
+        let id = parts.next().unwrap_or("").trim();
+        let label = parts.next().unwrap_or(id).trim();
+        if !id.is_empty() {
+            models.push(json!({ "id": id, "label": if label.is_empty() { id } else { label } }));
+        }
+    }
+    let payload = json!({
+        "ok": !models.is_empty(),
+        "fetchedAt": now,
+        "models": models,
+    });
+    if !models.is_empty() {
+        if let Ok(mut guard) = agy_models_cache().lock() {
+            *guard = (now, Some(payload.clone()));
+        }
+    }
+    payload
+}
+
+pub async fn get_agy_server_status() -> Value {
+    let Some(bin) = find_agy_binary() else {
+        return json!({ "ok": false, "running": false, "statusText": "agy CLI not found" });
+    };
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.arg("server").arg("status");
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    match tokio::time::timeout(std::time::Duration::from_secs(8), cmd.output()).await {
+        Ok(Ok(out)) => {
+            let text = format!(
+                "{} {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let lower = text.to_lowercase();
+            let running = lower.contains("running") || (lower.contains("active") && !lower.contains("inactive"));
+            json!({
+                "ok": true,
+                "running": running,
+                "statusText": one_line(if text.trim().is_empty() { "inactive" } else { text.trim() }, 180),
+            })
+        }
+        Ok(Err(e)) => json!({ "ok": false, "running": false, "statusText": e.to_string() }),
+        Err(_) => json!({ "ok": false, "running": false, "statusText": "agy server status timed out" }),
+    }
+}
+
+pub async fn control_agy_server(action: &str) -> (u16, Value) {
+    let clean = action.trim().to_ascii_lowercase();
+    if clean == "status" {
+        return (200, get_agy_server_status().await);
+    }
+    if !matches!(clean.as_str(), "start" | "stop" | "restart") {
+        return (400, json!({ "ok": false, "error": "Unsupported server action (use start, stop, or restart)." }));
+    }
+    let Some(bin) = find_agy_binary() else {
+        return (404, json!({ "ok": false, "error": "agy CLI not found." }));
+    };
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.arg("server").arg(&clean);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    match tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output()).await {
+        Ok(Ok(out)) => {
+            let note = one_line(
+                &format!(
+                    "{} {}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+                180,
+            );
+            let mut st = get_agy_server_status().await;
+            if let Some(obj) = st.as_object_mut() {
+                obj.insert("action".into(), json!(clean));
+                obj.insert("note".into(), json!(note));
+            }
+            (200, st)
+        }
+        Ok(Err(e)) => (500, json!({ "ok": false, "error": e.to_string() })),
+        Err(_) => (504, json!({ "ok": false, "error": format!("agy server {} timed out", clean) })),
+    }
+}

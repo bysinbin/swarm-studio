@@ -26,6 +26,7 @@
     isTimelineScrubbing,
     loadEarlier,
     loadEarlierSessionSteps,
+    loadAgyModels,
     loadSlashCommands,
     openAgyModal,
     openBridgePopover,
@@ -54,6 +55,7 @@
     renderUsageWidget,
     setIncludeConversations,
     setLastSwarmId,
+    startAgyForConversation,
     state,
     stopReplayTimer,
     toggleReplayPlay,
@@ -847,6 +849,10 @@
       openNewProjectModal();
     } else if (evt.type === 'openAgyPty') {
       openAgyModal({ cwd: evt.cwd || '', autoStart: false });
+    } else if (evt.type === 'resumePty') {
+      startAgyForConversation({ cwd: evt.cwd || '', conversationId: evt.conversationId || '' })
+        .then(() => showToast('Resumed conversation in live agy PTY', 'ok'))
+        .catch((err) => showToast(err?.message || 'Failed to resume in PTY', 'error'));
     } else if (evt.type === 'focusAgyPty') {
       focusAgyPty(evt.ptyId || '');
     } else if (evt.type === 'ptyStopped') {
@@ -1320,6 +1326,9 @@
         }
       }
       if (pollTick % 28 === 0) fetchModelUsage(false);
+      if ((!state.runtimeInfo?.lsConnected && pollTick % 4 === 0) || pollTick % 15 === 0) {
+        fetchRuntimeInfo();
+      }
     }, 2200);
   }
 
@@ -1478,13 +1487,36 @@
     const model = $('nc-model')?.value || '';
     const title = ($('nc-title')?.value || '').trim();
     const prompt = ($('nc-prompt')?.value || '').trim();
+    const target = $('nc-target')?.value || 'auto';
     const openInAg = Boolean($('nc-open-in-ag')?.checked);
+
+    const usePty = target === 'agy-pty' || (
+      target === 'auto' &&
+      !state.runtimeInfo?.lsConnected &&
+      Boolean(state.runtimeInfo?.agyPty)
+    );
 
     if (submitBtn) {
       submitBtn.disabled = true;
-      submitBtn.textContent = 'Creating…';
+      submitBtn.textContent = usePty ? 'Starting PTY…' : 'Creating…';
     }
     try {
+      if (usePty) {
+        const proj = (state.projects || []).find((p) => p.id === projectId);
+        const attSuffix = ncAttachments.length
+          ? ` ${ncAttachments.map((a) => `[Attached file: ${a.path}]`).join(' ')}`
+          : '';
+        await startAgyForConversation({
+          cwd: proj?.workspacePath || '',
+          model,
+          prompt: `${prompt}${attSuffix}`.trim(),
+        });
+        ncAttachments = [];
+        renderAttachmentChips($('nc-attachments'), ncAttachments, removeNcAttachment);
+        closeNewChatModal();
+        showToast('Started live agy PTY conversation', 'ok');
+        return;
+      }
       const res = await apiPost('/api/sessions/create', {
         projectId,
         model,
@@ -1876,6 +1908,7 @@
       switchTab(state.tab);
       fetchRuntimeInfo();
       loadSlashCommands();
+      loadAgyModels(false);
       fetchModelUsage(false);
       await fetchSwarmsList();
       if (state.includeConversations || state.tab === 'sessions' || state.activeKind === 'session') {

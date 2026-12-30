@@ -19,8 +19,9 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use brain::{
-    create_project, find_agy_binary, find_app_data_dirs, get_model_usage, list_slash_commands,
-    pick_folder_native, read_upload_preview, save_upload, urlencoding_simple,
+    control_agy_server, create_project, find_agy_binary, find_app_data_dirs, get_agy_models,
+    get_agy_server_status, get_model_usage, list_slash_commands, pick_folder_native,
+    read_upload_preview, save_upload, urlencoding_simple,
 };
 use rand::RngCore;
 use serde_json::{json, Value};
@@ -282,6 +283,7 @@ async fn h_health(State(st): State<Arc<AppState>>) -> Json<Value> {
         "bridgeSupported": false,
         "bridgeClientSupported": true,
         "bridgeConnected": bridge_connected,
+        "bridgeAutoConnected": st.bridge.is_auto_connected(),
         "bridgeUrl": st.bridge.display_url(),
         "agyPty": true,
         "agyInstalled": agy_bin.is_some(),
@@ -434,6 +436,26 @@ async fn h_bridge_disconnect(State(st): State<Arc<AppState>>) -> Json<Value> {
     Json(st.bridge.disconnect())
 }
 
+async fn h_bridge_autoconnect(State(st): State<Arc<AppState>>) -> Response {
+    let (code, val) = st.bridge.trigger_auto_connect().await;
+    json_status(code, val)
+}
+
+async fn h_agy_models(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+    let force = q.get("force").map(|s| s == "1" || s == "true").unwrap_or(false);
+    Json(get_agy_models(force).await)
+}
+
+async fn h_agy_server_status() -> Json<Value> {
+    Json(get_agy_server_status().await)
+}
+
+async fn h_agy_server_control(Json(body): Json<Value>) -> Response {
+    let action = body.get("action").and_then(|v| v.as_str()).unwrap_or("status");
+    let (code, val) = control_agy_server(action).await;
+    json_status(code, val)
+}
+
 async fn h_slash_commands() -> Json<Value> {
     Json(list_slash_commands())
 }
@@ -577,6 +599,9 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/bridge/status", get(h_bridge_status))
         .route("/api/bridge/connect", post(h_bridge_connect))
         .route("/api/bridge/disconnect", post(h_bridge_disconnect))
+        .route("/api/bridge/autoconnect", post(h_bridge_autoconnect))
+        .route("/api/agy/models", get(h_agy_models))
+        .route("/api/agy/server", get(h_agy_server_status).post(h_agy_server_control))
         .route("/api/slash-commands", get(h_slash_commands))
         .route("/api/usage", get(h_usage))
         .route("/api/uploads", post(h_upload))
@@ -680,9 +705,24 @@ fn main() {
         tray::open_url(&local_url);
     }
 
+    let bridge_watch_a = state.bridge.clone();
+    let spawn_bridge_watcher = |b: BridgeClient| {
+        tokio::spawn(async move {
+            let _ = b.auto_connect_local().await;
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(4));
+            loop {
+                interval.tick().await;
+                if !b.is_connected() && !b.is_user_disconnected() {
+                    let _ = b.auto_connect_local().await;
+                }
+            }
+        });
+    };
+
     if args.no_tray {
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
         rt.block_on(async move {
+            spawn_bridge_watcher(bridge_watch_a);
             let listener = tokio::net::TcpListener::bind(bind_addr).await.expect("bind port");
             let app = build_router(state);
             let agy_shutdown = agy.clone();
@@ -700,6 +740,7 @@ fn main() {
         std::thread::spawn(move || {
             let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
             rt.block_on(async move {
+                spawn_bridge_watcher(bridge_watch_a);
                 let listener = tokio::net::TcpListener::bind(bind_addr).await.expect("bind port");
                 let app = build_router(srv_state);
                 axum::serve(listener, app).await.expect("server failed");

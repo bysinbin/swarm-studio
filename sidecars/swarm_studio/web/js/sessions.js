@@ -590,7 +590,10 @@
       (snap.isSwarm
         ? `<button type="button" class="btn-ghost sm" data-open-swarm="${esc(snap.sessionId)}" title="Open Swarm Board &amp; Agents">Swarm View</button>`
         : '') +
-      (state.runtimeInfo?.agyPty && !snap.isPty && !snap.ptyId
+      (state.runtimeInfo?.agyPty && snap.source === 'cli' && !snap.isPty && !snap.ptyId
+        ? `<button type="button" class="btn-ghost sm" data-resume-pty-conv="${esc(snap.sessionId)}" data-resume-pty-cwd="${esc(snap.workspacePath || '')}" title="Resume this CLI conversation inside live agy PTY">Resume in PTY</button>`
+        : '') +
+      (state.runtimeInfo?.agyPty && !snap.isPty && !snap.ptyId && snap.source !== 'cli'
         ? `<button type="button" class="btn-ghost sm" data-open-agy="${esc(snap.workspacePath || '')}" title="Open interactive agy PTY (/btw) in this project">agy PTY</button>`
         : '') +
       (canOpen && !snap.isPty
@@ -797,6 +800,11 @@
         `<button type="button" class="btn-ghost sm" data-inline-pty-cmd="/usage">/usage</button>` +
         `<button type="button" class="btn-ghost sm" data-inline-pty-cmd="/compact">/compact</button>` +
         `<span class="spacer"></span>` +
+        `<button type="button" class="btn-ghost sm" data-inline-pty-key="up" title="Arrow Up">↑</button>` +
+        `<button type="button" class="btn-ghost sm" data-inline-pty-key="down" title="Arrow Down">↓</button>` +
+        `<button type="button" class="btn-ghost sm" data-inline-pty-key="tab" title="Tab">Tab</button>` +
+        `<button type="button" class="btn-ghost sm" data-inline-pty-key="esc" title="Escape">Esc</button>` +
+        `<button type="button" class="btn-ghost sm" data-inline-pty-key="enter" title="Enter">⏎</button>` +
         `<button type="button" class="btn-ghost sm" data-inline-pty-ctrlc="${esc(activePty)}">Ctrl+C</button>` +
         `<button type="button" class="btn-ghost sm" data-focus-pty="${esc(activePty)}">Pop out</button>` +
         `<button type="button" class="btn-ghost sm" data-inline-pty-stop="${esc(activePty)}">Stop</button>` +
@@ -1019,6 +1027,15 @@
           container.__ssSessAction?.({ type: 'switchToSwarm', id: openSwarmBtn.dataset.openSwarm });
           return;
         }
+        const resumeBtn = e.target.closest('[data-resume-pty-conv]');
+        if (resumeBtn) {
+          container.__ssSessAction?.({
+            type: 'resumePty',
+            conversationId: resumeBtn.dataset.resumePtyConv,
+            cwd: resumeBtn.dataset.resumePtyCwd || '',
+          });
+          return;
+        }
         const openAgyBtn = e.target.closest('[data-open-agy]');
         if (openAgyBtn) {
           container.__ssSessAction?.({ type: 'openAgyPty', cwd: openAgyBtn.dataset.openAgy || '' });
@@ -1062,6 +1079,15 @@
         const openSwarmBtn = e.target.closest('[data-open-swarm]');
         if (openSwarmBtn) {
           container.__ssSessAction?.({ type: 'switchToSwarm', id: openSwarmBtn.dataset.openSwarm });
+          return;
+        }
+        const resumeBtn = e.target.closest('[data-resume-pty-conv]');
+        if (resumeBtn) {
+          container.__ssSessAction?.({
+            type: 'resumePty',
+            conversationId: resumeBtn.dataset.resumePtyConv,
+            cwd: resumeBtn.dataset.resumePtyCwd || '',
+          });
           return;
         }
         const openAgyBtn = e.target.closest('[data-open-agy]');
@@ -1156,6 +1182,15 @@
           const pty = state.sessionSnap?.ptyId || (state.sessionSnap?.isPty ? state.sessionSnap.sessionId : '');
           if (pty) {
             SS.apiPost('/api/agy/input', { id: pty, text: cmdBtn.dataset.inlinePtyCmd || '', sendEnter: true })
+              .then(() => setTimeout(pollInlinePtyNow, 120));
+          }
+          return;
+        }
+        const keyBtn = e.target.closest('[data-inline-pty-key]');
+        if (keyBtn) {
+          const pty = state.sessionSnap?.ptyId || (state.sessionSnap?.isPty ? state.sessionSnap.sessionId : '');
+          if (pty) {
+            SS.apiPost('/api/agy/input', { id: pty, text: '', sendEnter: false, rawKey: keyBtn.dataset.inlinePtyKey || '' })
               .then(() => setTimeout(pollInlinePtyNow, 120));
           }
           return;

@@ -11,15 +11,18 @@
  */
 import { execFile } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { networkInterfaces } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  controlAgyServer,
   createProject,
   createSession,
   findAgyBinary,
+  getAgyModels,
+  getAgyServerStatus,
   getModelUsage,
   getSessionRaw,
   getSessionSnapshot,
@@ -147,6 +150,37 @@ function parseCliArgs(argv) {
 
 function isLoopbackHost(host) {
   return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+}
+
+function getLocalBridgeFile() {
+  const dirs = findAppDataDirs();
+  if (!dirs.length) return '';
+  return join(dirs[0], 'sidecar_data', 'swarm-studio', 'local_bridge.json');
+}
+
+function writeLocalBridgeFile(port) {
+  const file = getLocalBridgeFile();
+  if (!file) return;
+  const tmp = `${file}.tmp.${process.pid}`;
+  try {
+    mkdirSync(dirname(file), { recursive: true });
+    // Stores ONLY loopback URL and PID — never tokens or secrets.
+    writeFileSync(tmp, JSON.stringify({ url: `http://127.0.0.1:${port}`, pid: process.pid, startedAt: Date.now() }), 'utf-8');
+    renameSync(tmp, file);
+  } catch {
+    try { unlinkSync(tmp); } catch { /* ignore */ }
+  }
+}
+
+function clearLocalBridgeFile() {
+  const file = getLocalBridgeFile();
+  if (!file) return;
+  try {
+    const raw = JSON.parse(readFileSync(file, 'utf-8'));
+    if (Number(raw?.pid) === process.pid) unlinkSync(file);
+  } catch {
+    // Ignore missing or concurrently replaced file.
+  }
 }
 
 function getLanUrls(port) {
@@ -345,6 +379,9 @@ function createHandlers(defaultConvFn, meta = {}) {
     createProject: (data) => createProject(data || {}),
     pickFolder: () => pickFolderNative(),
     usage: (data) => getModelUsage({ force: data?.force === '1' || data?.force === 'true' }),
+    agyModels: (data) => getAgyModels({ force: data?.force === '1' || data?.force === 'true' }),
+    agyServerStatus: () => getAgyServerStatus(),
+    agyServerControl: (data) => controlAgyServer(data?.action || 'status'),
     agyStatus: () => {
       const bin = findAgyBinary();
       return {
@@ -458,9 +495,18 @@ async function startSidecar() {
   }, 'POST');
   app.api('/api/pick-folder', () => h.pickFolder(), 'POST');
   app.api('/api/usage', (data) => h.usage(data), 'GET');
+  app.api('/api/agy/models', (data) => h.agyModels(data), 'GET');
+  app.api('/api/agy/server', () => h.agyServerStatus(), 'GET');
+  app.api('/api/agy/server', async (data) => {
+    const out = await h.agyServerControl(data);
+    if (!out.ok && out.status) {
+      return new Response(JSON.stringify(out), { status: out.status, contentType: 'application/json; charset=utf-8' });
+    }
+    return out;
+  }, 'POST');
   app.api('/api/agy/status', () => h.agyStatus(), 'GET');
 
-  // Sidecar External Web / LAN Bridge (exposes live Antigravity session over HTTP)
+  // Sidecar External Web / LAN Bridge (auto-starts strictly on 127.0.0.1 for zero-friction Rust pairing)
   let bridgeState = { server: null, port: 0, host: '127.0.0.1', lan: false, token: '', lanUrls: [] };
   const bridgeStatusPayload = () => {
     const running = Boolean(bridgeState.server);
@@ -476,48 +522,62 @@ async function startSidecar() {
       tokenHint: bridgeState.token ? `${bridgeState.token.slice(0, 4)}…${bridgeState.token.slice(-4)}` : '',
     };
   };
+  const stopBridgeInternal = () => {
+    if (bridgeState.server) {
+      try { bridgeState.server.close(); } catch { /* ignore */ }
+      bridgeState = { server: null, port: 0, host: '127.0.0.1', lan: false, token: '', lanUrls: [] };
+    }
+    clearLocalBridgeFile();
+  };
+  const startBridgeInternal = async ({ port = 4790, lan = false, tryRange = false } = {}) => {
+    const reqLan = Boolean(lan);
+    const reqHost = reqLan ? '0.0.0.0' : '127.0.0.1';
+    stopBridgeInternal();
+    const candidates = tryRange && !reqLan
+      ? Array.from({ length: 10 }, (_, idx) => 4790 + idx)
+      : [Math.max(1024, Math.min(65535, Number(port) || 4790))];
+    let lastErr = null;
+    for (const candidatePort of candidates) {
+      const bridgeToken = reqLan ? randomBytes(16).toString('hex') : '';
+      const lanUrls = reqLan ? getLanUrls(candidatePort) : [];
+      const bh = createHandlers(() => app.config.conversationId || '', {
+        mode: 'web',
+        engine: 'node-bridge',
+        host: reqHost,
+        port: candidatePort,
+        lanUrls,
+        authRequired: Boolean(bridgeToken),
+      });
+      const srv = createStandaloneHttpServer(bh, { port: candidatePort, host: reqHost, token: bridgeToken });
+      try {
+        await new Promise((resolve, reject) => {
+          srv.once('error', reject);
+          srv.listen(candidatePort, reqHost, () => {
+            srv.off('error', reject);
+            resolve();
+          });
+        });
+        bridgeState = { server: srv, port: candidatePort, host: reqHost, lan: reqLan, token: bridgeToken, lanUrls };
+        if (!reqLan) writeLocalBridgeFile(candidatePort);
+        return { ok: true, ...bridgeStatusPayload() };
+      } catch (err) {
+        lastErr = err;
+        try { srv.close(); } catch { /* ignore */ }
+      }
+    }
+    return { ok: false, error: lastErr?.message || 'Failed to bind loopback bridge port' };
+  };
+
   app.api('/api/bridge/status', () => bridgeStatusPayload(), 'GET');
   app.api('/api/bridge/start', async (data) => {
-    const reqPort = Math.max(1024, Math.min(65535, Number(data?.port) || 4790));
-    const reqLan = Boolean(data?.lan);
-    const reqHost = reqLan ? '0.0.0.0' : '127.0.0.1';
-    if (bridgeState.server) {
-      try { bridgeState.server.close(); } catch { /* ignore */ }
-      bridgeState = { server: null, port: 0, host: '127.0.0.1', lan: false, token: '', lanUrls: [] };
+    const out = await startBridgeInternal({ port: Number(data?.port) || 4790, lan: Boolean(data?.lan), tryRange: false });
+    if (!out.ok) {
+      return new Response(JSON.stringify(out), { status: 500, contentType: 'application/json; charset=utf-8' });
     }
-    const bridgeToken = reqLan ? randomBytes(16).toString('hex') : '';
-    const lanUrls = reqLan ? getLanUrls(reqPort) : [];
-    const bh = createHandlers(() => app.config.conversationId || '', {
-      mode: 'web',
-      engine: 'node-bridge',
-      host: reqHost,
-      port: reqPort,
-      lanUrls,
-      authRequired: Boolean(bridgeToken),
-    });
-    const srv = createStandaloneHttpServer(bh, { port: reqPort, host: reqHost, token: bridgeToken });
-    try {
-      await new Promise((resolve, reject) => {
-        srv.once('error', reject);
-        srv.listen(reqPort, reqHost, () => {
-          srv.off('error', reject);
-          resolve();
-        });
-      });
-      bridgeState = { server: srv, port: reqPort, host: reqHost, lan: reqLan, token: bridgeToken, lanUrls };
-      return { ok: true, ...bridgeStatusPayload() };
-    } catch (err) {
-      return new Response(
-        JSON.stringify({ ok: false, error: err?.message || `Failed to bind port ${reqPort}` }),
-        { status: 500, contentType: 'application/json; charset=utf-8' }
-      );
-    }
+    return out;
   }, 'POST');
   app.api('/api/bridge/stop', async () => {
-    if (bridgeState.server) {
-      try { bridgeState.server.close(); } catch { /* ignore */ }
-      bridgeState = { server: null, port: 0, host: '127.0.0.1', lan: false, token: '', lanUrls: [] };
-    }
+    stopBridgeInternal();
     return { ok: true, ...bridgeStatusPayload() };
   }, 'POST');
   app.api('/api/frame', (data) => {
@@ -529,6 +589,16 @@ async function startSidecar() {
     });
   }, 'GET');
 
+  process.on('exit', clearLocalBridgeFile);
+  process.on('SIGINT', () => { clearLocalBridgeFile(); process.exit(0); });
+  process.on('SIGTERM', () => { clearLocalBridgeFile(); process.exit(0); });
+
+  const autoRes = await startBridgeInternal({ port: 4790, lan: false, tryRange: true });
+  if (autoRes.ok) {
+    console.log(`[swarm-studio] auto loopback bridge ready at ${autoRes.localUrl}`);
+  } else {
+    console.warn(`[swarm-studio] auto loopback bridge skipped: ${autoRes.error}`);
+  }
   console.log(`[swarm-studio] sidecar starting with appData: ${findAppDataDirs().join(', ')}`);
   await app.run();
   return true;
@@ -551,6 +621,24 @@ function createStandaloneHttpServer(h, { port, host, token = '' }) {
         res.writeHead(200, { 'Content-Type': 'application/manifest+json; charset=utf-8', 'Cache-Control': 'no-cache' });
         res.end(PWA_MANIFEST);
         return;
+      }
+
+      // Loopback-only CSRF & DNS-rebinding protection when no bearer token is active
+      if (!authToken && isLoopbackHost(host)) {
+        const hostHdr = String(req.headers.host || '').trim();
+        if (hostHdr && !/^(127\.0\.0\.1|localhost|\[::1\]):\d+$/.test(hostHdr)) {
+          res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: 'Forbidden host header' }));
+          return;
+        }
+        if (req.method === 'POST') {
+          const origin = String(req.headers.origin || '').trim();
+          if (origin && !/^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/.test(origin)) {
+            res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ error: 'Forbidden cross-origin POST request' }));
+            return;
+          }
+        }
       }
 
       // Enforce access token when configured (always auto-enabled for --lan / 0.0.0.0)
@@ -700,6 +788,13 @@ function createStandaloneHttpServer(h, { port, host, token = '' }) {
         res.end(JSON.stringify(out));
         return;
       }
+      if (req.method === 'POST' && url.pathname === '/api/agy/server') {
+        const bodyObj = await readJsonBody(req);
+        const out = await h.agyServerControl(bodyObj);
+        res.writeHead(out.status || 200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' });
+        res.end(JSON.stringify(out));
+        return;
+      }
       const routeMap = {
         '/api/health': h.health,
         '/api/swarms': h.swarms,
@@ -711,6 +806,8 @@ function createStandaloneHttpServer(h, { port, host, token = '' }) {
         '/api/session/raw': h.sessionRaw,
         '/api/slash-commands': h.slashCommands,
         '/api/usage': h.usage,
+        '/api/agy/models': h.agyModels,
+        '/api/agy/server': h.agyServerStatus,
         '/api/agy/status': h.agyStatus,
       };
       if (routeMap[url.pathname]) {

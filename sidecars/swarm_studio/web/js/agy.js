@@ -740,11 +740,82 @@
     renderAttachmentChips(document.getElementById('agy-attachments'), agyAttachments, removeAgyAttachment);
   }
 
+  let agyModelsLoaded = false;
+
+  async function loadAgyModels(force = false) {
+    if (agyModelsLoaded && !force) return;
+    try {
+      const res = await apiGet(`/api/agy/models${force ? '?force=1' : ''}`);
+      const list = Array.isArray(res?.models) ? res.models : [];
+      if (!list.length) return;
+      agyModelsLoaded = true;
+      const agySel = document.getElementById('agy-model');
+      if (agySel) {
+        const prev = agySel.value;
+        agySel.innerHTML =
+          `<option value="">Default model</option>` +
+          list.map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('');
+        if (prev && [...agySel.options].some((o) => o.value === prev)) agySel.value = prev;
+      }
+      const ncSel = document.getElementById('nc-model');
+      if (ncSel) {
+        const prev = ncSel.value;
+        ncSel.innerHTML =
+          `<option value="">Default (Auto)</option>` +
+          `<option value="flash">Flash</option>` +
+          `<option value="pro">Pro</option>` +
+          `<option value="flash_lite">Flash Lite</option>` +
+          `<optgroup label="agy CLI Models">` +
+          list.map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('') +
+          `</optgroup>`;
+        if (prev && [...ncSel.options].some((o) => o.value === prev)) ncSel.value = prev;
+      }
+    } catch {
+      // Keep default model dropdown options if agy models is unavailable.
+    }
+  }
+
+  async function refreshAgyServerStatus() {
+    const pill = document.getElementById('agy-server-pill');
+    const toggle = document.getElementById('agy-server-toggle');
+    if (!pill && !toggle) return;
+    try {
+      const st = await apiGet('/api/agy/server');
+      const run = Boolean(st?.running);
+      if (pill) {
+        pill.textContent = run ? 'CLI Server: Active' : 'CLI Server: Off';
+        pill.className = `badge ${run ? 'done' : ''}`;
+        pill.title = st?.statusText || '';
+      }
+      if (toggle) {
+        toggle.textContent = run ? 'Stop' : 'Start';
+        toggle.dataset.running = run ? '1' : '0';
+      }
+    } catch {
+      if (pill) pill.textContent = 'CLI Server: N/A';
+    }
+  }
+
+  async function startAgyForConversation({ cwd = '', conversationId = '', model = '', prompt = '' } = {}) {
+    const res = await apiPost('/api/agy/start', { cwd, conversationId, model, prompt });
+    if (!res?.ok || !res.session?.id) {
+      throw new Error(res?.error || 'Could not start agy PTY session');
+    }
+    activePtyId = res.session.id;
+    agySeqByPty.set(activePtyId, 0);
+    agyBufByPty.set(activePtyId, '');
+    await refreshAgyStatus();
+    agyCallbacks.onAgySessionsChanged?.({ selectPtyId: activePtyId });
+    return res.session;
+  }
+
   async function openAgyModal({ cwd = '', prefill = '', autoStart = false } = {}) {
     const modal = document.getElementById('agy-modal');
     if (!modal) return;
     populateProjectSelect(document.getElementById('agy-project'), cwd || state.sessionSnap?.workspacePath || '');
     modal.classList.remove('hidden');
+    loadAgyModels(false);
+    refreshAgyServerStatus();
     await refreshAgyStatus();
     if (prefill) {
       const inp = document.getElementById('agy-input');
@@ -784,6 +855,26 @@
       if (e.target.id === 'agy-modal') closeAgyModal();
     });
     document.getElementById('agy-start-btn')?.addEventListener('click', () => startAgySession());
+    document.getElementById('agy-server-toggle')?.addEventListener('click', async () => {
+      const btn = document.getElementById('agy-server-toggle');
+      const run = btn?.dataset?.running === '1';
+      const action = run ? 'stop' : 'start';
+      if (btn) { btn.disabled = true; btn.textContent = run ? 'Stopping…' : 'Starting…'; }
+      try {
+        const res = await apiPost('/api/agy/server', { action });
+        showToast(res?.ok ? `agy CLI server ${action}ed` : (res?.error || 'Server action failed'), res?.ok ? 'ok' : 'error');
+        await refreshAgyServerStatus();
+      } catch (err) {
+        showToast(err?.message || 'CLI server toggle failed', 'error');
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
+    document.querySelectorAll('[data-agy-key]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        sendAgyInput('', { rawKey: btn.dataset.agyKey || '', sendEnter: false });
+      });
+    });
     document.getElementById('agy-pin-workspace-btn')?.addEventListener('click', () => {
       const targetId = activePtyId;
       closeAgyModal();
@@ -978,7 +1069,9 @@
       if (isClient) {
         const connected = Boolean(st?.connected);
         if (badge) {
-          badge.textContent = connected ? 'Connected' : 'Disconnected';
+          badge.textContent = connected
+            ? (st?.autoConnected ? 'Connected (Auto)' : 'Connected')
+            : 'Disconnected';
           badge.className = `badge ${connected ? 'done' : ''}`;
         }
         if (bridgeBtn) bridgeBtn.classList.toggle('active', connected);
@@ -1067,6 +1160,20 @@
         showToast(err?.message || 'Bridge toggle failed', 'error');
       }
     });
+    document.getElementById('bridge-auto-btn')?.addEventListener('click', async () => {
+      const ab = document.getElementById('bridge-auto-btn');
+      if (ab) ab.disabled = true;
+      try {
+        const res = await apiPost('/api/bridge/autoconnect', {});
+        showToast(res?.ok ? `Auto-connected to ${res.url}` : (res?.error || 'No local Antigravity bridge found'), res?.ok ? 'ok' : 'error');
+        await refreshBridgeStatus();
+        agyCallbacks.onBridgeChanged?.();
+      } catch (err) {
+        showToast(err?.message || 'Auto-connect failed', 'error');
+      } finally {
+        if (ab) ab.disabled = false;
+      }
+    });
     document.getElementById('bridge-connect-btn')?.addEventListener('click', async () => {
       const url = (document.getElementById('bridge-connect-url')?.value || '').trim();
       if (!url) {
@@ -1125,6 +1232,7 @@
     focusAgyPty,
     initAgyExtras,
     isAgyModalOpen,
+    loadAgyModels,
     loadSlashCommands,
     openAgyModal,
     openBridgePopover,
@@ -1133,6 +1241,7 @@
     refreshBridgeStatus,
     renderAttachmentChips,
     renderUsageWidget,
+    startAgyForConversation,
     uploadFilesToServer,
     wireDropAndPaste,
   });

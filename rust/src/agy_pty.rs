@@ -375,6 +375,12 @@ impl AgyManager {
             "ctrl-c" => sess.write_raw(&[0x03]),
             "ctrl-d" => sess.write_raw(&[0x04]),
             "esc" => sess.write_raw(&[0x1b]),
+            "tab" => sess.write_raw(&[0x09]),
+            "enter" => sess.write_raw(&[0x0d]),
+            "up" => sess.write_raw(b"\x1b[A"),
+            "down" => sess.write_raw(b"\x1b[B"),
+            "right" => sess.write_raw(b"\x1b[C"),
+            "left" => sess.write_raw(b"\x1b[D"),
             _ => {
                 let mut payload = text.to_string();
                 if send_enter {

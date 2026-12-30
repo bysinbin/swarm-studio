@@ -95,6 +95,9 @@
       `<strong class="sv-head-title" title="${esc(snap.title)}">${esc(snap.title)}</strong>` +
       `</div>` +
       `<div class="sv-head-actions">` +
+      (state.runtimeInfo?.agyPty && snap.source === 'cli' && !snap.isPty && !snap.ptyId
+        ? `<button type="button" class="btn-ghost sm" data-sv-act="resumePty">Resume in PTY</button>`
+        : '') +
       (snap.isSwarm
         ? `<button type="button" class="btn-ghost sm" data-sv-act="openSwarm">Swarm View</button>`
         : '') +
@@ -114,6 +117,7 @@
         const act = btn.dataset.svAct;
         if (act === 'popParent') onAction({ type: 'popSessionParent' });
         else if (act === 'openSwarm') onAction({ type: 'switchToSwarm', id: snap.sessionId });
+        else if (act === 'resumePty') onAction({ type: 'resumePty', conversationId: snap.sessionId, cwd: snap.workspacePath || '' });
         else if (act === 'gotoWorkspace') onAction({ type: 'switchTab', tab: 'sessions' });
         else if (act === 'gotoChat') onAction({ type: 'switchTab', tab: 'board' });
         else if (act === 'gotoHierarchy') onAction({ type: 'switchTab', tab: 'hierarchy' });

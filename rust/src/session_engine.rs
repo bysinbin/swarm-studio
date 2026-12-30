@@ -1665,13 +1665,16 @@ pub async fn create_session(payload: &Value, bridge: &BridgeClient) -> (u16, Val
     let addr = std::env::var("ANTIGRAVITY_LS_ADDRESS").unwrap_or_default();
     let token = std::env::var("ANTIGRAVITY_CSRF_TOKEN").unwrap_or_default();
     if addr.is_empty() || token.is_empty() {
+        if !bridge.is_connected() && !bridge.is_user_disconnected() {
+            let _ = bridge.auto_connect_local().await;
+        }
         if let Some(resp) = bridge.forward_post("/api/sessions/create", payload).await {
             return resp;
         }
         return (503, json!({
             "ok": false,
             "needsBridge": true,
-            "error": "Connect Antigravity Sidecar Bridge (🌐 in topbar) to create Desktop chats, or use 'agy PTY' for CLI sessions."
+            "error": "Open Swarm Studio inside Antigravity Desktop (auto-connects) or switch Runtime to agy CLI (Live PTY)."
         }));
     }
     let attachments: Vec<String> = payload
@@ -1746,6 +1749,9 @@ pub async fn send_session_message(payload: &Value, bridge: &BridgeClient, agy: &
     if std::env::var("ANTIGRAVITY_LS_ADDRESS").unwrap_or_default().is_empty()
         || std::env::var("ANTIGRAVITY_CSRF_TOKEN").unwrap_or_default().is_empty()
     {
+        if !bridge.is_connected() && !bridge.is_user_disconnected() {
+            let _ = bridge.auto_connect_local().await;
+        }
         if let Some(resp) = bridge.forward_post("/api/sessions/send", payload).await {
             return resp;
         }

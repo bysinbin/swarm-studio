@@ -2241,3 +2241,77 @@ export async function getModelUsage({ force = false } = {}) {
     return { ok: false, error: msg.slice(0, 260), groups: [] };
   }
 }
+
+let agyModelsCache = { at: 0, payload: null };
+const AGY_MODELS_TTL_MS = 5 * 60 * 1000;
+
+export async function getAgyModels({ force = false } = {}) {
+  const now = Date.now();
+  if (!force && agyModelsCache.payload && now - agyModelsCache.at < AGY_MODELS_TTL_MS) {
+    return agyModelsCache.payload;
+  }
+  const bin = findAgyBinary();
+  if (!bin) return { ok: false, error: 'agy CLI not found', models: [] };
+  try {
+    const { stdout } = await execFileAsync(bin, ['models'], {
+      timeout: 12000,
+      maxBuffer: 512 * 1024,
+      windowsHide: true,
+    });
+    const models = [];
+    for (const rawLine of String(stdout || '').split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || !line.includes('\t')) continue;
+      const [id, ...rest] = line.split('\t');
+      const cleanId = id.trim();
+      const label = rest.join(' ').trim() || cleanId;
+      if (cleanId) models.push({ id: cleanId, label });
+    }
+    const payload = { ok: true, fetchedAt: now, models };
+    agyModelsCache = { at: now, payload };
+    return payload;
+  } catch (err) {
+    return { ok: false, error: String(err?.message || 'Failed to list agy models').slice(0, 200), models: [] };
+  }
+}
+
+export async function getAgyServerStatus() {
+  const bin = findAgyBinary();
+  if (!bin) return { ok: false, running: false, statusText: 'agy CLI not found' };
+  try {
+    const { stdout, stderr } = await execFileAsync(bin, ['server', 'status'], {
+      timeout: 8000,
+      windowsHide: true,
+    });
+    const text = `${stdout || ''} ${stderr || ''}`.trim();
+    const lower = text.toLowerCase();
+    const running = lower.includes('running') || (lower.includes('active') && !lower.includes('inactive'));
+    return { ok: true, running, statusText: oneLine(text || (running ? 'active' : 'inactive'), 180) };
+  } catch (err) {
+    const text = `${err?.stdout || ''} ${err?.stderr || err?.message || ''}`.trim();
+    const lower = text.toLowerCase();
+    const running = lower.includes('running') || (lower.includes('active') && !lower.includes('inactive'));
+    return { ok: true, running, statusText: oneLine(text || 'inactive', 180) };
+  }
+}
+
+export async function controlAgyServer(action = 'status') {
+  const clean = String(action || '').trim().toLowerCase();
+  if (clean === 'status') return getAgyServerStatus();
+  if (!['start', 'stop', 'restart'].includes(clean)) {
+    return { ok: false, status: 400, error: 'Unsupported server action.' };
+  }
+  const bin = findAgyBinary();
+  if (!bin) return { ok: false, status: 404, error: 'agy CLI not found.' };
+  try {
+    const { stdout, stderr } = await execFileAsync(bin, ['server', clean], {
+      timeout: 15000,
+      windowsHide: true,
+    });
+    const st = await getAgyServerStatus();
+    const note = oneLine(`${stdout || ''} ${stderr || ''}`.trim(), 180);
+    return { ...st, ok: true, status: 200, action: clean, note };
+  } catch (err) {
+    return { ok: false, status: 500, error: oneLine(String(err?.stderr || err?.message || 'Server command failed'), 200) };
+  }
+}
