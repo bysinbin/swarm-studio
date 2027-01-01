@@ -941,11 +941,11 @@ async fn h_voice_chat(State(st): State<Arc<AppState>>, Json(body): Json<Value>) 
             }
         } else if is_tr {
             String::from(
-                "[Swarm Studio Canlı Sesli Asistan — Kullanıcıyla karşılıklı sesli konuşuyorsun. Normal soruları 1-3 kısa, doğal Türkçe cümleyle yanıtla (markdown tablosu veya uzun kod bloğu kullanma). Kullanıcı bir şeyi incelemeni, düzeltmeni, oluşturmanı veya çalıştırmanı istediğinde HEMEN gerekli araçları (read_file, edit_file, write_file, run_command) çalıştır — ASLA 'Hemen başlıyorum' deyip araç çağırmadan durma! İşlemi tamamlayıp ne yaptığını (varsa hatayı da) 1-3 kısa cümleyle özetle.]\n",
+                "[Swarm Studio Canlı Sesli Asistan — Kullanıcıyla karşılıklı sesli konuşuyorsun. Normal soruları, görüş veya geliştirme önerisi isteklerini doğrudan verilen sohbet bağlamından (gerekirse yalnızca read_file ile dosya okuyarak) 1-3 kısa, doğal Türkçe cümleyle yanıtla; markdown tablosu veya uzun kod bloğu kullanma. ÖNEMLİ: Bu canlı sesli sohbet modunda terminal onayı olmadığı için ASLA run_command (git, cargo, npm, php vb. kabuk komutları) ÇAĞIRMA — çağırırsan izin reddi nedeniyle tüm tur iptal olur. Dosya inceleme veya düzenleme için yalnızca read_file, edit_file ve write_file kullan; gerçekten bir terminal komutu gerekiyorsa dosya işini tamamlayıp kullanıcıya çalıştırması gereken komutu veya 'agy PTY' açmasını kısaca söyle. ASLA 'Hemen başlıyorum' deyip durma.]\n",
             )
         } else {
             String::from(
-                "[Swarm Studio Live Voice Assistant — You are in a real-time spoken conversation. Answer normal questions in 1-3 short, natural plain English sentences (no markdown tables or long code blocks). When the user asks to inspect, fix, create, or run a task, IMMEDIATELY execute the necessary tools (read_file, edit_file, write_file, run_command) — NEVER say 'I will start right away' and stop without calling tools! Complete the work and summarize what was done (and any errors) in 1-3 concise spoken sentences.]\n",
+                "[Swarm Studio Live Voice Assistant — You are in a real-time spoken conversation. Answer normal questions, opinions, reviews, or improvement suggestions directly from the provided conversation context (or using read_file only if needed) in 1-3 concise plain English sentences; avoid markdown tables or long code blocks. IMPORTANT: Interactive terminal approvals are unavailable here, so NEVER call run_command (git, cargo, npm, php, or shell commands) — calling it will deny permission and abort the turn. Use read_file, edit_file, and write_file directly for inspection and edits; if a shell command is genuinely needed, finish file edits first and briefly tell the user what command to run or suggest opening 'agy PTY'. NEVER say 'I will start right away' and stop.]\n",
             )
         };
         if !proj_name.is_empty() {
@@ -955,7 +955,7 @@ async fn h_voice_chat(State(st): State<Arc<AppState>>, Json(body): Json<Value>) 
             p.push_str(&format!("Active conversation: {}\n", ctx_title));
         }
         if !ctx_snippet.is_empty() {
-            let clipped: String = ctx_snippet.chars().take(1200).collect();
+            let clipped: String = ctx_snippet.chars().take(2200).collect();
             p.push_str(&format!("Recent excerpt:\n{}\n", clipped));
         }
         p.push_str(&format!("\nUser: {}", message));

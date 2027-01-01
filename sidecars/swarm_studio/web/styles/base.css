@@ -925,6 +925,7 @@ button, input, select, textarea {
 .state-dot.working { background: var(--ss-active); box-shadow: 0 0 0 2px var(--ss-active-soft); }
 .state-dot.waiting { background: transparent; border: 2px solid var(--ss-waiting); }
 .state-dot.killed { background: var(--ss-killed); }
+.state-dot.done { background: var(--ss-active); }
 
 .agent-name {
   font-weight: 600;
@@ -5316,10 +5317,11 @@ button.artifact-chip:hover { border-color: var(--ss-accent); background: var(--s
 .va-speed-select,
 .va-exec-mode-select {
   height: 24px;
-  font-size: 10.8px;
-  padding: 0 6px;
+  font-size: 11px;
+  padding: 0 22px 0 7px;
   width: auto;
-  max-width: 142px;
+  max-width: none;
+  white-space: nowrap;
 }
 .va-open-conv-btn {
   height: 22px;

@@ -723,7 +723,7 @@
 
     const dotCls = m.streaming
       ? 'working'
-      : (errors.length || m.error ? 'err' : 'done');
+      : (errors.length || m.error ? 'error' : 'done');
     const elapsed = m.streaming && m.startedAt
       ? Math.max(0, Math.floor((Date.now() - m.startedAt) / 1000))
       : (m.elapsedSec > 0 ? Math.round(m.elapsedSec) : 0);
@@ -731,7 +731,11 @@
       ? (dt?.focus || dt?.activeLabel || m.activeTool || (isTr() ? 'İşleniyor…' : 'Working…'))
       : (errors.length ? (isTr() ? 'Araç hatası oluştu' : 'Tool error') : (isTr() ? `${steps.length || 0} adım tamamlandı` : `${steps.length || 0} steps done`));
     const convId = m.conversationId || voiceState.liveConvId || '';
+    const hasPermError = errors.some((e) => /permission check failed|user denied permission/i.test(e));
 
+    const ptyBtn = hasPermError && convId
+      ? `<button type="button" class="va-watch-link" data-va-resume-pty="${esc(convId)}" title="${isTr() ? 'Komutları onaylayabilmek için agy PTY terminalinde aç' : 'Open in interactive agy PTY to approve commands'}">${isTr() ? "agy PTY'de Aç" : 'Open in agy PTY'}</button>`
+      : '';
     const watchBtn = convId
       ? `<button type="button" class="va-watch-link" data-va-watch-conv="${esc(convId)}" title="${isTr() ? 'Workspace\'te canlı izle' : 'Watch live in Workspace'}">${isTr() ? 'İzle ↗' : 'Watch ↗'}</button>`
       : '';
@@ -763,6 +767,7 @@
       `<span class="state-dot ${dotCls}"></span>` +
       `<span class="va-activity-lbl">${esc(headerLabel)}</span>` +
       (elapsed > 0 ? `<span class="va-activity-time mono">${elapsed}s</span>` : '') +
+      ptyBtn +
       watchBtn +
       `</div>` +
       clHtml +
@@ -1044,7 +1049,12 @@
 
     try {
       const active = SS.state?.sessionSnap;
-      const lastModel = [...(SS.state?.sessionAllSteps || [])].reverse().find((s) => s.category === 'model' && s.text);
+      const recentChat = (SS.state?.sessionAllSteps || [])
+        .filter((s) => (s.category === 'user' || s.category === 'model') && s.text)
+        .slice(-3)
+        .map((s) => `${s.category === 'user' ? 'User' : 'Assistant'}: ${String(s.text).slice(0, 620)}`)
+        .join('\n\n')
+        .slice(0, 2000);
       const startRes = await callbacks.onVoiceChatTurn({
         message: text,
         conversationId: voiceState.liveConvId || '',
@@ -1054,7 +1064,7 @@
         lang: voiceState.lang,
         projectName: active?.projectName || '',
         contextTitle: active?.title || '',
-        contextSnippet: lastModel ? String(lastModel.text).slice(0, 1000) : '',
+        contextSnippet: recentChat,
       });
       const runId = startRes?.run?.runId || '';
       if (!runId) {
@@ -1113,15 +1123,24 @@
               const firstErr = run.error || diskErrs[0] || '';
               const didTools = Boolean(botMsg.diskTrace?.steps?.length || botMsg.toolsUsed.length);
               if (firstErr) {
+                const isPermErr = /permission check failed|user denied permission/i.test(firstErr);
                 botMsg.error = true;
-                botMsg.text = isTr()
-                  ? `İşlem tamamlanamadı: ${firstErr}`
-                  : `Action failed: ${firstErr}`;
+                botMsg.text = isPermErr
+                  ? (isTr()
+                      ? "Terminal komutu canlı sesli sohbette güvenlik izni gerektiriyor; dosya okuma ve düzenleme doğrudan çalışır. Komut çalıştırmak için yukarıdan 'agy PTY'de Aç' ile devam edebilirsin."
+                      : "Terminal commands require interactive permission outside headless voice chat; file reads and edits work directly. Click 'Open in agy PTY' above to run commands.")
+                  : (isTr()
+                      ? 'İşlem araç hatası nedeniyle tamamlanamadı.'
+                      : 'Action could not complete due to a tool error.');
                 renderLiveChatLog();
                 enqueueTts(
-                  isTr()
-                    ? 'Bir araç hatası nedeniyle işlem tamamlanamadı. Detayı sohbet balonunda görebilirsin.'
-                    : 'A tool error prevented completion. Check the chat bubble for details.',
+                  isPermErr
+                    ? (isTr()
+                        ? 'Terminal komutu izin gerektiriyor. İstersen agy PTY içinde açıp onaylayabilirsin.'
+                        : 'That terminal command needs permission. You can open it in agy PTY to approve.')
+                    : (isTr()
+                        ? 'Bir araç hatası nedeniyle işlem tamamlanamadı. Detayı sohbet balonunda görebilirsin.'
+                        : 'A tool error prevented completion. Check the chat bubble for details.'),
                   myGen
                 );
                 if (!voiceState.tts || !window.speechSynthesis) {
@@ -1957,6 +1976,14 @@
         const ta = $('va-transcript');
         if (ta) ta.value = txt;
         parseAndRender({ fromFinalSpeech: false });
+        return;
+      }
+      const resumePtyBtn = e.target.closest('[data-va-resume-pty]');
+      if (resumePtyBtn) {
+        const cid = resumePtyBtn.dataset.vaResumePty || '';
+        if (cid) {
+          callbacks.onResumePty?.(cid, SS.state?.sessionSnap?.workspacePath || '');
+        }
         return;
       }
       const watchBtn = e.target.closest('[data-va-watch-conv]');

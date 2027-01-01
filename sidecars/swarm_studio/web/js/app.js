@@ -2419,6 +2419,11 @@
           fetchSession(true);
         }
       },
+      onResumePty: (convId, cwd) => {
+        startAgyForConversation({ cwd: cwd || state.sessionSnap?.workspacePath || '', conversationId: convId })
+          .then(() => showToast('Resumed in live agy PTY', 'ok'))
+          .catch((err) => showToast(err?.message || 'Failed to open PTY', 'error'));
+      },
       onGetStatusSummary: (lang) => {
         const tr = lang === 'tr-TR';
         const running = state.sessionsRunningCount || 0;

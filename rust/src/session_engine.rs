@@ -422,8 +422,15 @@ pub fn summarize_turn_disk_steps(conv_id: &str, since_ms: i64) -> Value {
     let mut thinking_title = String::new();
     let mut checklist: Value = Value::Null;
 
+    let clean_err = |msg: &str| -> String {
+        let trimmed_raw = match msg.find("Do not attempt to circumvent") {
+            Some(idx) => msg[..idx].trim(),
+            None => msg.trim(),
+        };
+        one_line(trimmed_raw, 200)
+    };
     let mut push_err = |msg: String| {
-        let trimmed = one_line(&msg, 220);
+        let trimmed = clean_err(&msg);
         if trimmed.is_empty() {
             return;
         }
@@ -441,7 +448,7 @@ pub fn summarize_turn_disk_steps(conv_id: &str, since_ms: i64) -> Value {
         let step_err = step
             .get("error")
             .and_then(|v| v.as_str())
-            .map(|s| one_line(s, 220))
+            .map(clean_err)
             .unwrap_or_default();
 
         match typ {
