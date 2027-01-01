@@ -20,6 +20,8 @@ import {
   controlAgyServer,
   createProject,
   createSession,
+  deleteSession,
+  emptyTrash,
   findAgentApiBinary,
   findAgyBinary,
   getAgyModels,
@@ -30,12 +32,14 @@ import {
   hasDesktopBridgeEnv,
   listSessions,
   listSlashCommands,
+  lsSessionAction,
   pickFolderNative,
   readSessionArtifact,
   readSessionMedia,
   readSessionTaskLog,
   readUploadPreview,
   readWorkspaceFile,
+  restoreSession,
   saveUpload,
   sendSessionMessage,
 } from './session_store.mjs';
@@ -480,6 +484,10 @@ function createHandlers(defaultConvFn, meta = {}) {
     filePreview: (data) => readWorkspaceFile(data.uri || data.path || ''),
     createSession: (data) => createSession(data || {}),
     sendMessage: (data) => sendSessionMessage(data || {}),
+    deleteSession: (data) => deleteSession(data || {}),
+    restoreSession: (data) => restoreSession(data || {}),
+    emptyTrash: () => emptyTrash(),
+    lsSessionAction: (data) => lsSessionAction(data || {}),
     slashCommands: () => listSlashCommands(),
     upload: (data) => saveUpload(data || {}),
     uploadPreview: (data) => readUploadPreview(data?.name || ''),
@@ -592,6 +600,34 @@ async function startSidecar() {
   }, 'POST');
   app.api('/api/sessions/send', async (data) => {
     const out = await h.sendMessage(data);
+    if (!out.ok && out.status) {
+      return new Response(JSON.stringify(out), { status: out.status, contentType: 'application/json; charset=utf-8' });
+    }
+    return out;
+  }, 'POST');
+  app.api('/api/sessions/delete', async (data) => {
+    const out = await h.deleteSession(data);
+    if (!out.ok && out.status) {
+      return new Response(JSON.stringify(out), { status: out.status, contentType: 'application/json; charset=utf-8' });
+    }
+    return out;
+  }, 'POST');
+  app.api('/api/sessions/restore', async (data) => {
+    const out = await h.restoreSession(data);
+    if (!out.ok && out.status) {
+      return new Response(JSON.stringify(out), { status: out.status, contentType: 'application/json; charset=utf-8' });
+    }
+    return out;
+  }, 'POST');
+  app.api('/api/sessions/trash/empty', async () => {
+    const out = await h.emptyTrash();
+    if (!out.ok && out.status && out.status >= 400) {
+      return new Response(JSON.stringify(out), { status: out.status, contentType: 'application/json; charset=utf-8' });
+    }
+    return out;
+  }, 'POST');
+  app.api('/api/sessions/ls-action', async (data) => {
+    const out = await h.lsSessionAction(data);
     if (!out.ok && out.status) {
       return new Response(JSON.stringify(out), { status: out.status, contentType: 'application/json; charset=utf-8' });
     }
@@ -1035,6 +1071,33 @@ function createStandaloneHttpServer(h, { port, host, token = '' }) {
       if (req.method === 'POST' && url.pathname === '/api/sessions/send') {
         const bodyObj = await readJsonBody(req);
         const out = await h.sendMessage(bodyObj);
+        res.writeHead(out.status || 200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' });
+        res.end(JSON.stringify(out));
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/api/sessions/delete') {
+        const bodyObj = await readJsonBody(req);
+        const out = await h.deleteSession(bodyObj);
+        res.writeHead(out.status || 200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' });
+        res.end(JSON.stringify(out));
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/api/sessions/restore') {
+        const bodyObj = await readJsonBody(req);
+        const out = await h.restoreSession(bodyObj);
+        res.writeHead(out.status || 200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' });
+        res.end(JSON.stringify(out));
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/api/sessions/trash/empty') {
+        const out = await h.emptyTrash();
+        res.writeHead(out.status || 200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' });
+        res.end(JSON.stringify(out));
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/api/sessions/ls-action') {
+        const bodyObj = await readJsonBody(req);
+        const out = await h.lsSessionAction(bodyObj);
         res.writeHead(out.status || 200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' });
         res.end(JSON.stringify(out));
         return;

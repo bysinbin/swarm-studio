@@ -30,6 +30,47 @@
   } = SS;
 
   const FOLDER_ICON = `<svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4.2a1.2 1.2 0 0 1 1.2-1.2h3.1l1.4 1.6h5.1A1.2 1.2 0 0 1 14 5.8v6A1.2 1.2 0 0 1 12.8 13H3.2A1.2 1.2 0 0 1 2 11.8Z"/></svg>`;
+  const TRASH_ICON = `<svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 4.5h10M6 4.5V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5M4.5 4.5l.6 8.5a1 1 0 0 0 1 .9h3.8a1 1 0 0 0 1-.9l.6-8.5"/></svg>`;
+  const RESTORE_ICON = `<svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 7.5A4.8 4.8 0 1 1 5 11.8M3.2 4v3.5h3.5"/></svg>`;
+
+  let pendingPermDeleteId = '';
+  let pendingPermDeleteTimer = null;
+  let pendingEmptyTrashArmed = false;
+  let pendingEmptyTrashTimer = null;
+
+  function armPermDelete(id, rerender) {
+    if (pendingPermDeleteTimer) clearTimeout(pendingPermDeleteTimer);
+    pendingPermDeleteId = id;
+    rerender();
+    pendingPermDeleteTimer = setTimeout(() => {
+      pendingPermDeleteId = '';
+      pendingPermDeleteTimer = null;
+      rerender();
+    }, 4000);
+  }
+
+  function clearPermDeleteArm() {
+    if (pendingPermDeleteTimer) clearTimeout(pendingPermDeleteTimer);
+    pendingPermDeleteTimer = null;
+    pendingPermDeleteId = '';
+  }
+
+  function armEmptyTrash(rerender) {
+    if (pendingEmptyTrashTimer) clearTimeout(pendingEmptyTrashTimer);
+    pendingEmptyTrashArmed = true;
+    rerender();
+    pendingEmptyTrashTimer = setTimeout(() => {
+      pendingEmptyTrashArmed = false;
+      pendingEmptyTrashTimer = null;
+      rerender();
+    }, 4000);
+  }
+
+  function clearEmptyTrashArm() {
+    if (pendingEmptyTrashTimer) clearTimeout(pendingEmptyTrashTimer);
+    pendingEmptyTrashTimer = null;
+    pendingEmptyTrashArmed = false;
+  }
 
   let listSearchTimer = null;
   let stepSearchTimer = null;
@@ -294,6 +335,9 @@
         `<span class="state-dot ${statusDotClass(s.status)}"></span>` +
         (s.isBtw ? `<span class="badge btw" style="padding:0 5px;font-size:9px">BTW</span>` : '') +
         `<span class="session-item-title" title="${esc(s.title)}">${esc(s.title)}</span>` +
+        (!s.isPty
+          ? `<button type="button" class="agent-act-btn sess-del-btn" data-delete-session="${esc(s.id)}" data-delete-title="${esc(s.title)}" title="Konuşmayı sil (Çöp kutusuna taşı)" style="width:19px;height:19px">${TRASH_ICON}</button>`
+          : '') +
         `</div>` +
         `<div class="session-item-meta">` +
         (s.checklist ? `<span class="badge checklist-pill mono ${s.checklist.done === s.checklist.total ? 'done' : s.checklist.inProgress > 0 ? 'live' : ''}" style="padding:0 5px;font-size:9.2px">${s.checklist.done}/${s.checklist.total}</span>` : '') +
@@ -318,6 +362,7 @@
       (canOpen && !s.isPty
         ? `<button type="button" class="agent-act-btn" data-open-conv="${esc(s.id)}" title="Open in Antigravity" style="width:19px;height:19px">${OPEN_ICON}</button>`
         : '') +
+      `<button type="button" class="agent-act-btn sess-del-btn" data-delete-session="${esc(s.id)}" data-delete-title="${esc(s.title)}" title="Konuşmayı sil (Çöp kutusuna taşı)" style="width:19px;height:19px">${TRASH_ICON}</button>` +
       `</div>` +
       (s.status === 'working' && (s.checklist?.currentTitle || s.focus || s.activity)
         ? `<div class="session-item-activity activity-shimmer">${esc(s.checklist?.currentTitle || s.focus || s.activity)}</div>`
@@ -384,6 +429,10 @@
     if (btwFilterBtn) {
       btwFilterBtn.textContent = state.sessionsBtwCount > 0 ? `BTW (${state.sessionsBtwCount})` : 'BTW';
     }
+    const trashFilterBtn = container.querySelector('[data-sfilter="trash"]');
+    if (trashFilterBtn) {
+      trashFilterBtn.textContent = state.sessionsTrashedCount > 0 ? `Çöp (${state.sessionsTrashedCount})` : 'Çöp';
+    }
 
     const searchEl = container.querySelector('#sess-list-search');
     if (searchEl && document.activeElement !== searchEl && searchEl.value !== state.sessionSearch) {
@@ -409,10 +458,15 @@
       if (isSimpleMode()) {
         simpleStrip.classList.remove('hidden');
         simpleStrip.innerHTML =
-          (state.sessionsRunningCount > 0
-            ? `<div class="segmented" role="group" aria-label="Filter running">` +
-              `<button type="button" class="seg-btn ${state.sessionStatusFilter !== 'working' ? 'active' : ''}" data-sfilter="all">All</button>` +
-              `<button type="button" class="seg-btn ${state.sessionStatusFilter === 'working' ? 'active' : ''}" data-sfilter="working">Running (${state.sessionsRunningCount})</button>` +
+          (state.sessionsRunningCount > 0 || state.sessionsTrashedCount > 0 || state.sessionStatusFilter === 'trash'
+            ? `<div class="segmented" role="group" aria-label="Filter">` +
+              `<button type="button" class="seg-btn ${state.sessionStatusFilter === 'all' ? 'active' : ''}" data-sfilter="all">All</button>` +
+              (state.sessionsRunningCount > 0
+                ? `<button type="button" class="seg-btn ${state.sessionStatusFilter === 'working' ? 'active' : ''}" data-sfilter="working">Run (${state.sessionsRunningCount})</button>`
+                : '') +
+              (state.sessionsTrashedCount > 0 || state.sessionStatusFilter === 'trash'
+                ? `<button type="button" class="seg-btn ${state.sessionStatusFilter === 'trash' ? 'active' : ''}" data-sfilter="trash">Çöp${state.sessionsTrashedCount > 0 ? ` (${state.sessionsTrashedCount})` : ''}</button>`
+                : '') +
               `</div>`
             : `<span class="muted" style="font-size:11px">Projects</span>`) +
           `<span class="spacer"></span>` +
@@ -430,6 +484,54 @@
         simpleStrip.classList.add('hidden');
         simpleStrip.innerHTML = '';
       }
+    }
+
+    if (state.sessionStatusFilter === 'trash') {
+      const q = state.sessionSearch.trim().toLowerCase();
+      const trashedList = (state.trashedSessions || []).filter((s) => {
+        if (state.sessionProjectFilter && (s.projectId || 'outside-of-project') !== state.sessionProjectFilter) return false;
+        if (q) {
+          const hay = `${s.title} ${s.projectName || ''} ${s.id} ${s.source || ''}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+      if (!trashedList.length) {
+        slot.innerHTML =
+          `<div style="text-align:center;padding:18px 8px;font-size:11.5px">` +
+          `<p class="muted" style="margin:0 0 8px">Çöp kutusu boş.</p>` +
+          `<button type="button" class="btn-ghost sm" id="sess-show-all-btn">Tüm sohbetler</button>` +
+          `</div>`;
+        return;
+      }
+      const emptyBtnLabel = pendingEmptyTrashArmed ? 'Emin misin? Sil' : 'Çöpü Boşalt';
+      slot.innerHTML =
+        `<div class="trash-toolbar">` +
+        `<button type="button" class="btn-ghost sm" id="sess-restore-all-btn" style="flex:1;justify-content:center">${RESTORE_ICON}<span>Tümünü Geri Al</span></button>` +
+        `<button type="button" class="btn-ghost sm trash-empty-btn ${pendingEmptyTrashArmed ? 'is-armed' : ''}" id="sess-empty-trash-btn" style="justify-content:center">${emptyBtnLabel}</button>` +
+        `</div>` +
+        trashedList.map((s) => {
+          const selected = s.id === state.selectedSessionId;
+          const armed = pendingPermDeleteId === s.id;
+          return (
+            `<div class="session-item is-trashed ${selected ? 'selected' : ''}" data-pick-session="${esc(s.id)}" role="button" tabindex="0">` +
+            `<div class="session-item-top">` +
+            (s.source === 'cli' ? `<span class="badge role" style="padding:0 4px;font-size:8.6px">CLI</span>` : '') +
+            `<span class="session-item-title" title="${esc(s.title)}">${esc(s.title)}</span>` +
+            `</div>` +
+            `<div class="session-item-meta">` +
+            (s.projectName ? `<span class="badge" style="padding:0 5px;font-size:9.5px">${esc(s.projectName)}</span>` : '') +
+            `<span class="muted">silindi: ${esc(fmtRel(s.deletedAt || s.updatedAt))}</span>` +
+            `<span class="spacer"></span>` +
+            `</div>` +
+            `<div class="trashed-actions">` +
+            `<button type="button" class="btn-ghost sm" data-restore-session="${esc(s.id)}" style="flex:1;justify-content:center;height:22px;font-size:10.5px">${RESTORE_ICON}<span>Geri Al</span></button>` +
+            `<button type="button" class="btn-ghost sm trashed-perm-btn ${armed ? 'is-armed' : ''}" data-perm-delete-session="${esc(s.id)}" data-delete-title="${esc(s.title)}" style="justify-content:center;height:22px;font-size:10.5px">${armed ? 'Onayla?' : 'Kalıcı Sil'}</button>` +
+            `</div>` +
+            `</div>`
+          );
+        }).join('');
+      return;
     }
 
     const filtered = state.sessions.filter(matchesSessionListFilter);
@@ -922,8 +1024,23 @@
           `</button>`
         : '';
 
+      const trashedBannerHtml = snap.trashed
+        ? (() => {
+            const armed = pendingPermDeleteId === snap.sessionId;
+            return (
+              `<div class="trashed-banner">` +
+              `<span>Bu konuşma çöp kutusunda.</span>` +
+              `<span class="spacer"></span>` +
+              `<button type="button" class="btn-ghost sm" data-restore-session="${esc(snap.sessionId)}" style="height:24px;font-size:11px">${RESTORE_ICON}<span>Geri Al</span></button>` +
+              `<button type="button" class="btn-ghost sm trashed-perm-btn ${armed ? 'is-armed' : ''}" data-perm-delete-session="${esc(snap.sessionId)}" data-delete-title="${esc(snap.title)}" style="height:24px;font-size:11px">${armed ? 'Onayla?' : 'Kalıcı Sil'}</button>` +
+              `</div>`
+            );
+          })()
+        : '';
+
       slot.innerHTML =
         `<div class="card session-header-card simple-header-card">` +
+        trashedBannerHtml +
         breadcrumbHtml +
         `<div class="session-head-top">` +
         `<div style="min-width:0;flex:1">` +
@@ -941,6 +1058,9 @@
         (canOpen && !snap.isPty
           ? `<button type="button" class="btn-ghost sm" data-open-conv="${esc(snap.sessionId)}">${OPEN_ICON}<span>Open</span></button>`
           : '') +
+        (!snap.isPty && !snap.trashed
+          ? `<button type="button" class="btn-ghost sm sess-hdr-del-btn" data-delete-session="${esc(snap.sessionId)}" data-delete-title="${esc(snap.title)}" title="Konuşmayı çöp kutusuna taşı">${TRASH_ICON}<span>Sil</span></button>`
+          : '') +
         `<button type="button" class="btn-ghost sm" data-switch-detailed="1" title="Switch to Detailed view (V)">Detailed</button>` +
         `</div>` +
         `</div>` +
@@ -952,8 +1072,23 @@
       return;
     }
 
+    const trashedBannerDet = snap.trashed
+      ? (() => {
+          const armed = pendingPermDeleteId === snap.sessionId;
+          return (
+            `<div class="trashed-banner">` +
+            `<span>Bu konuşma çöp kutusunda.</span>` +
+            `<span class="spacer"></span>` +
+            `<button type="button" class="btn-ghost sm" data-restore-session="${esc(snap.sessionId)}" style="height:24px;font-size:11px">${RESTORE_ICON}<span>Geri Al</span></button>` +
+            `<button type="button" class="btn-ghost sm trashed-perm-btn ${armed ? 'is-armed' : ''}" data-perm-delete-session="${esc(snap.sessionId)}" data-delete-title="${esc(snap.title)}" style="height:24px;font-size:11px">${armed ? 'Onayla?' : 'Kalıcı Sil'}</button>` +
+            `</div>`
+          );
+        })()
+      : '';
+
     slot.innerHTML =
       `<div class="card session-header-card">` +
+      trashedBannerDet +
       breadcrumbHtml +
       `<div class="session-head-top">` +
       `<div style="min-width:0;flex:1">` +
@@ -989,6 +1124,9 @@
         : '') +
       (canOpen && !snap.isPty
         ? `<button type="button" class="btn-ghost sm" data-open-conv="${esc(snap.sessionId)}" style="flex-shrink:0">${OPEN_ICON}<span>Open</span></button>`
+        : '') +
+      (!snap.isPty && !snap.trashed
+        ? `<button type="button" class="btn-ghost sm sess-hdr-del-btn" data-delete-session="${esc(snap.sessionId)}" data-delete-title="${esc(snap.title)}" title="Konuşmayı çöp kutusuna taşı">${TRASH_ICON}<span>Sil</span></button>`
         : '') +
       `</div>` +
       `</div>` +
@@ -1498,6 +1636,7 @@
         `<button type="button" class="seg-btn ${state.sessionStatusFilter === 'all' ? 'active' : ''}" data-sfilter="all">All</button>` +
         `<button type="button" class="seg-btn ${state.sessionStatusFilter === 'working' ? 'active' : ''}" data-sfilter="working">Running</button>` +
         `<button type="button" class="seg-btn ${state.sessionStatusFilter === 'btw' ? 'active' : ''}" data-sfilter="btw">BTW</button>` +
+        `<button type="button" class="seg-btn ${state.sessionStatusFilter === 'trash' ? 'active' : ''}" data-sfilter="trash">Çöp</button>` +
         `</div>` +
         `<div style="display:flex;align-items:center;gap:7px">` +
         `<label class="sess-mini-tick" for="sess-include-btw" title="Show /btw side-question threads">` +
@@ -1659,6 +1798,64 @@
           container.__ssSessAction?.({ type: 'openAgyPty', cwd: openAgyBtn.dataset.openAgy || '' });
           return;
         }
+        const delBtn = e.target.closest('[data-delete-session]');
+        if (delBtn) {
+          e.stopPropagation();
+          container.__ssSessAction?.({
+            type: 'deleteSession',
+            id: delBtn.dataset.deleteSession,
+            title: delBtn.dataset.deleteTitle || '',
+          });
+          return;
+        }
+        const restoreBtn = e.target.closest('[data-restore-session]');
+        if (restoreBtn) {
+          e.stopPropagation();
+          clearPermDeleteArm();
+          container.__ssSessAction?.({
+            type: 'restoreSession',
+            id: restoreBtn.dataset.restoreSession,
+          });
+          return;
+        }
+        const permDelBtn = e.target.closest('[data-perm-delete-session]');
+        if (permDelBtn) {
+          e.stopPropagation();
+          const id = permDelBtn.dataset.permDeleteSession;
+          if (pendingPermDeleteId === id) {
+            clearPermDeleteArm();
+            container.__ssSessAction?.({
+              type: 'permDeleteSession',
+              id,
+              title: permDelBtn.dataset.deleteTitle || '',
+            });
+          } else {
+            armPermDelete(id, () => {
+              renderSessionListSlot(container);
+              renderSessionHeaderSlot(container);
+            });
+          }
+          return;
+        }
+        const restoreAllBtn = e.target.closest('#sess-restore-all-btn');
+        if (restoreAllBtn) {
+          e.stopPropagation();
+          clearEmptyTrashArm();
+          clearPermDeleteArm();
+          container.__ssSessAction?.({ type: 'restoreAllTrash' });
+          return;
+        }
+        const emptyTrashBtn = e.target.closest('#sess-empty-trash-btn');
+        if (emptyTrashBtn) {
+          e.stopPropagation();
+          if (pendingEmptyTrashArmed) {
+            clearEmptyTrashArm();
+            container.__ssSessAction?.({ type: 'emptyTrash' });
+          } else {
+            armEmptyTrash(() => renderSessionListSlot(container));
+          }
+          return;
+        }
         const openBtn = e.target.closest('[data-open-conv]');
         if (openBtn) {
           e.stopPropagation();
@@ -1723,6 +1920,42 @@
         const openAgyBtn = e.target.closest('[data-open-agy]');
         if (openAgyBtn) {
           container.__ssSessAction?.({ type: 'openAgyPty', cwd: openAgyBtn.dataset.openAgy || '' });
+          return;
+        }
+        const hdrDelBtn = e.target.closest('[data-delete-session]');
+        if (hdrDelBtn) {
+          container.__ssSessAction?.({
+            type: 'deleteSession',
+            id: hdrDelBtn.dataset.deleteSession,
+            title: hdrDelBtn.dataset.deleteTitle || '',
+          });
+          return;
+        }
+        const hdrRestoreBtn = e.target.closest('[data-restore-session]');
+        if (hdrRestoreBtn) {
+          clearPermDeleteArm();
+          container.__ssSessAction?.({
+            type: 'restoreSession',
+            id: hdrRestoreBtn.dataset.restoreSession,
+          });
+          return;
+        }
+        const hdrPermDelBtn = e.target.closest('[data-perm-delete-session]');
+        if (hdrPermDelBtn) {
+          const id = hdrPermDelBtn.dataset.permDeleteSession;
+          if (pendingPermDeleteId === id) {
+            clearPermDeleteArm();
+            container.__ssSessAction?.({
+              type: 'permDeleteSession',
+              id,
+              title: hdrPermDelBtn.dataset.deleteTitle || '',
+            });
+          } else {
+            armPermDelete(id, () => {
+              renderSessionListSlot(container);
+              renderSessionHeaderSlot(container);
+            });
+          }
           return;
         }
         const openBtn = e.target.closest('[data-open-conv]');

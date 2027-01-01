@@ -5600,3 +5600,92 @@ button.artifact-chip:hover { border-color: var(--ss-accent); background: var(--s
   height: 34px;
   padding: 0 10px;
 }
+
+/* ==========================================================================
+   Conversation Delete, Trash View (`Çöp`) & Undo Toast Action
+   ========================================================================== */
+.toast {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.toast-action-btn {
+  flex-shrink: 0;
+  padding: 3px 9px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  background: var(--ss-accent);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.toast-action-btn:hover {
+  filter: brightness(1.08);
+}
+
+.sess-del-btn {
+  opacity: 0;
+  transition: opacity 120ms ease, color 120ms ease, background 120ms ease;
+}
+.session-item:hover .sess-del-btn,
+.session-item:focus-within .sess-del-btn,
+.session-item.selected .sess-del-btn {
+  opacity: 0.72;
+}
+.sess-del-btn:hover {
+  opacity: 1 !important;
+  color: var(--ss-danger);
+  background: rgba(239, 68, 68, 0.14);
+}
+.sess-hdr-del-btn:hover {
+  color: var(--ss-danger);
+  border-color: rgba(239, 68, 68, 0.45);
+  background: rgba(239, 68, 68, 0.1);
+}
+
+.trash-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.session-item.is-trashed {
+  opacity: 0.9;
+  border-style: dashed;
+}
+.trashed-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+.trashed-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border-radius: var(--ss-radius-sm);
+  background: var(--ss-waiting-soft);
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  font-size: 11.8px;
+  font-weight: 500;
+  color: var(--ss-text);
+}
+.trashed-perm-btn,
+.trash-empty-btn {
+  color: var(--ss-danger);
+}
+.trashed-perm-btn:hover,
+.trash-empty-btn:hover {
+  border-color: rgba(239, 68, 68, 0.5);
+  background: rgba(239, 68, 68, 0.1);
+}
+.trashed-perm-btn.is-armed,
+.trash-empty-btn.is-armed {
+  background: var(--ss-danger);
+  border-color: var(--ss-danger);
+  color: #fff;
+  font-weight: 600;
+}

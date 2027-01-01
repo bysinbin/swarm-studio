@@ -104,14 +104,29 @@
     if (state.loading && !state.snap) showFatal(e.error || e.message);
   });
 
-  function showToast(msg, kind = '') {
+  function showToast(msg, kind = '', opts = {}) {
     const wrap = $('toast-container');
     if (!wrap) return;
     const el = document.createElement('div');
     el.className = `toast ${kind}`;
-    el.textContent = msg;
+    const txt = document.createElement('span');
+    txt.textContent = msg;
+    el.appendChild(txt);
+    const hasAction = Boolean(opts && opts.actionLabel && typeof opts.onAction === 'function');
+    if (hasAction) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'toast-action-btn';
+      btn.textContent = opts.actionLabel;
+      btn.addEventListener('click', () => {
+        el.remove();
+        opts.onAction();
+      });
+      el.appendChild(btn);
+    }
     wrap.appendChild(el);
-    setTimeout(() => el.remove(), 3200);
+    const duration = Number(opts?.durationMs) || (hasAction ? 8000 : 3200);
+    setTimeout(() => el.remove(), duration);
   }
   SS.showToast = showToast;
 
@@ -916,6 +931,118 @@
       openVoicePanel({ autoListen: false });
     } else if (evt.type === 'setViewMode') {
       setViewMode(evt.mode);
+    } else if (evt.type === 'deleteSession') {
+      deleteSessionAction(evt.id, { permanent: false, title: evt.title || '' });
+    } else if (evt.type === 'permDeleteSession') {
+      deleteSessionAction(evt.id, { permanent: true, title: evt.title || '' });
+    } else if (evt.type === 'restoreSession') {
+      restoreSessionAction(evt.id, { restoreAll: false, selectAfter: Boolean(evt.selectAfter) });
+    } else if (evt.type === 'restoreAllTrash') {
+      restoreSessionAction('', { restoreAll: true, selectAfter: false });
+    } else if (evt.type === 'emptyTrash') {
+      emptyTrashAction();
+    }
+  }
+
+  async function deleteSessionAction(id, { permanent = false, title = '' } = {}) {
+    if (!id) return;
+    try {
+      const res = await apiPost('/api/sessions/delete', { conversationId: id, permanent });
+      if (!res?.ok) {
+        showToast(res?.error || 'Konuşma silinemedi.', 'error');
+        return;
+      }
+      if (permanent) {
+        if (state.lastDeletedSession?.id === id) state.lastDeletedSession = null;
+        await fetchSessionsList();
+        if (state.selectedSessionId === id) {
+          state.sessionSnap = null;
+          state.sessionAllSteps = [];
+          state.selectedSessionId = state.sessions[0]?.id || '';
+          if (state.selectedSessionId) fetchSession(true);
+        }
+        lastTabSig = { tab: '', sig: '' };
+        renderAll({ force: true });
+        showToast('Konuşma kalıcı olarak silindi.', 'ok');
+        return;
+      }
+      const labelTitle = title || res.item?.title || '';
+      state.lastDeletedSession = { id, title: labelTitle, at: Date.now() };
+      await fetchSessionsList();
+      if (state.selectedSessionId === id && state.sessionStatusFilter !== 'trash') {
+        state.sessionSnap = null;
+        state.sessionAllSteps = [];
+        state.selectedSessionId = state.sessions[0]?.id || '';
+        if (state.selectedSessionId) fetchSession(true);
+      } else if (state.selectedSessionId === id) {
+        await fetchSession(true);
+      }
+      lastTabSig = { tab: '', sig: '' };
+      renderAll({ force: true });
+      showToast('Konuşma çöp kutusuna taşındı.', 'ok', {
+        actionLabel: 'Geri Al',
+        durationMs: 8000,
+        onAction: () => restoreSessionAction(id, { selectAfter: true }),
+      });
+    } catch (err) {
+      showToast(err?.message || 'Konuşma silinemedi.', 'error');
+      if (err?.needsBridge && state.runtimeInfo?.bridgeClientSupported && typeof openBridgePopover === 'function') {
+        openBridgePopover();
+      }
+    }
+  }
+
+  async function restoreSessionAction(id, { restoreAll = false, selectAfter = false } = {}) {
+    try {
+      const res = await apiPost('/api/sessions/restore', restoreAll ? { restoreAll: true } : { conversationId: id });
+      if (!res?.ok) {
+        showToast(res?.error || 'Konuşma geri alınamadı.', 'error');
+        return;
+      }
+      if (restoreAll || (id && state.lastDeletedSession?.id === id)) {
+        state.lastDeletedSession = null;
+      }
+      await fetchSessionsList();
+      if (selectAfter && id) {
+        if (state.sessionStatusFilter === 'trash') state.sessionStatusFilter = 'all';
+        state.activeKind = 'session';
+        state.selectedSessionId = id;
+        await fetchSession(true);
+      } else if (restoreAll && state.sessionStatusFilter === 'trash') {
+        state.sessionStatusFilter = 'all';
+      } else if (id && state.selectedSessionId === id) {
+        await fetchSession(true);
+      }
+      lastTabSig = { tab: '', sig: '' };
+      renderAll({ force: true });
+      showToast(restoreAll ? 'Tüm konuşmalar geri alındı.' : 'Konuşma geri alındı.', 'ok');
+    } catch (err) {
+      showToast(err?.message || 'Konuşma geri alınamadı.', 'error');
+    }
+  }
+
+  async function emptyTrashAction() {
+    try {
+      const res = await apiPost('/api/sessions/trash/empty', {});
+      const deletedCount = Array.isArray(res?.deleted) ? res.deleted.length : 0;
+      const failedCount = Array.isArray(res?.failed) ? res.failed.length : 0;
+      await fetchSessionsList();
+      if (state.selectedSessionId && !state.trashedSessions.some((t) => t.id === state.selectedSessionId) && state.sessionSnap?.trashed) {
+        state.sessionSnap = null;
+        state.sessionAllSteps = [];
+        state.selectedSessionId = state.sessions[0]?.id || '';
+        if (state.selectedSessionId) fetchSession(true);
+      }
+      lastTabSig = { tab: '', sig: '' };
+      renderAll({ force: true });
+      if (failedCount > 0) {
+        const firstErr = res.failed[0]?.error || '';
+        showToast(`${deletedCount} silindi, ${failedCount} başarısız${firstErr ? `: ${firstErr}` : ''}`, 'error');
+      } else {
+        showToast(deletedCount > 0 ? `${deletedCount} konuşma kalıcı olarak silindi.` : 'Çöp kutusu zaten boş.', 'ok');
+      }
+    } catch (err) {
+      showToast(err?.message || 'Çöp kutusu boşaltılamadı.', 'error');
     }
   }
 
@@ -1122,7 +1249,7 @@
         .slice(0, 15)
         .map((s) => `${s.id.slice(0, 6)}:${s.status}:${s.steps}:${s.checklist ? `${s.checklist.done}/${s.checklist.total}` : ''}`)
         .join(',');
-      const sig = `${state.viewMode}:${sess?.sessionId || ''}:${sess?.etag || ''}:${state.sessionAllSteps.length}:${state.sessions.length}:${state.projects.length}:${state.sessionsRunningCount}:${state.sessionsApiUnavailable ? 1 : 0}:${state.theme}:${listFp}`;
+      const sig = `${state.viewMode}:${sess?.sessionId || ''}:${sess?.etag || ''}:${sess?.trashed ? 1 : 0}:${state.sessionAllSteps.length}:${state.sessions.length}:${state.sessionsTrashedCount}:${state.sessionStatusFilter}:${state.projects.length}:${state.sessionsRunningCount}:${state.sessionsApiUnavailable ? 1 : 0}:${state.theme}:${listFp}`;
       if (!force && lastTabSig.tab === 'sessions' && lastTabSig.sig === sig) return;
       renderSessionsTab(panels.sessions, handleAction);
       lastTabSig = { tab: 'sessions', sig };
@@ -1285,6 +1412,8 @@
       const data = await apiGet(`/api/sessions?${qs.toString()}`);
       state.sessionsApiUnavailable = false;
       state.sessions = data.sessions || [];
+      state.trashedSessions = data.trashed || [];
+      state.sessionsTrashedCount = data.counts?.trashed ?? state.trashedSessions.length;
       state.projects = data.projects || [];
       state.sessionsRunningCount = data.counts?.running || 0;
       state.sessionsBtwCount = data.counts?.btw || 0;
@@ -2484,6 +2613,11 @@
         closeVoicePanel();
         closeAuthModal();
         closePreviewModal();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
+        if (state.lastDeletedSession && Date.now() - state.lastDeletedSession.at < 30000) {
+          e.preventDefault();
+          restoreSessionAction(state.lastDeletedSession.id, { selectAfter: true });
+        }
       } else if (e.key.toLowerCase() === 'v') {
         setViewMode(state.viewMode === 'simple' ? 'detailed' : 'simple');
       } else if (e.key.toLowerCase() === 'n') {

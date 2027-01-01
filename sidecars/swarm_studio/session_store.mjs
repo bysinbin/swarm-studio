@@ -10,7 +10,7 @@
  */
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve as resolvePath, sep } from 'node:path';
 import { promisify } from 'node:util';
@@ -994,14 +994,46 @@ export async function listSessions({
   const projectSamples = new Map();
   const btwToResolve = [];
   const sessions = [];
+  const trashed = [];
+  const trashMap = loadTrashMap();
   let running = 0;
   let idle = 0;
   let error = 0;
   let btwCount = 0;
 
   for (const item of prelim) {
-    if (sessions.length >= safeLimit) break;
     const { id, lsMeta, disk, head, isSwarm, isSwarmWorker, isSubagent, isBtw, parentId, updatedAt } = item;
+    if (trashMap[id]) {
+      const te = trashMap[id];
+      const tr = disk ? summarizeTranscript(disk.appData, id, false) : null;
+      const persisted = persistedConvMeta.get(id);
+      const projId = te.projectId || lsMeta?.metadata?.projectId || persisted?.projectId || 'outside-of-project';
+      const info = getCachedProjectInfo(projId);
+      const title =
+        te.title ||
+        lsMeta?.annotations?.title ||
+        persisted?.title ||
+        head.title ||
+        `Conversation ${id.slice(0, 8)}`;
+      trashed.push({
+        id,
+        projectId: projId,
+        projectName: te.projectName || info.name,
+        workspacePath: info.workspacePath,
+        title,
+        source: disk?.appData && String(disk.appData).toLowerCase().includes('cli') ? 'cli' : (te.source || 'desktop'),
+        steps: tr?.steps || 0,
+        modelLabel: humanizeModel(head.firstModel || ''),
+        isSwarm,
+        isBtw,
+        updatedAt,
+        deletedAt: te.deletedAt || 0,
+        archivedOnLs: Boolean(te.archivedOnLs),
+        trashed: true,
+      });
+      continue;
+    }
+    if (sessions.length >= safeLimit) continue;
 
     const tr = disk ? summarizeTranscript(disk.appData, id, false) : null;
     const lsRunState = lsMeta?.state?.runState || '';
@@ -1185,12 +1217,15 @@ export async function listSessions({
     return b.updatedAt - a.updatedAt;
   });
 
+  trashed.sort((a, b) => (b.deletedAt || 0) - (a.deletedAt || 0));
+
   return {
     currentConvId,
     lsConnected: lsRes.connected,
-    counts: { running, idle, error, btw: btwCount, total: sessions.length },
+    counts: { running, idle, error, btw: btwCount, trashed: trashed.length, total: sessions.length },
     projects,
     sessions,
+    trashed,
   };
 }
 
@@ -1924,6 +1959,7 @@ export async function getSessionSnapshot(convId, {
     workspacePath: projectInfo.workspacePath,
     title,
     summary: oneLine(lsConv?.state?.summary || '', 160),
+    trashed: Boolean(loadTrashMap()[safeId]),
     isCurrent: safeId === currentConvId,
     isSwarm: swarmIds.has(safeId),
     isBtw,
@@ -2834,4 +2870,159 @@ export async function controlAgyServer(action = 'status') {
   } catch (err) {
     return { ok: false, status: 500, error: oneLine(String(err?.stderr || err?.message || 'Server command failed'), 200) };
   }
+}
+
+// ---------------------------------------------------------------------------
+// Reversible Trash Store (soft delete / restore / permanent delete)
+// ---------------------------------------------------------------------------
+
+function getTrashFilePath() {
+  const dirs = findAppDataDirs();
+  if (!dirs.length) return '';
+  return join(dirs[0], 'sidecar_data', 'swarm-studio', 'trash.json');
+}
+
+function loadTrashMap() {
+  const file = getTrashFilePath();
+  if (!file) return {};
+  try {
+    const raw = readFileSync(file, 'utf-8').replace(/^\uFEFF/, '');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed.items === 'object' && parsed.items ? parsed.items : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveTrashMap(map) {
+  const file = getTrashFilePath();
+  if (!file) throw new Error('Swarm Studio app data directory not found.');
+  mkdirSync(dirname(file), { recursive: true });
+  const tmp = `${file}.tmp.${process.pid}`;
+  try {
+    writeFileSync(tmp, JSON.stringify({ items: map }, null, 2), 'utf-8');
+    renameSync(tmp, file);
+  } catch (err) {
+    try { unlinkSync(tmp); } catch { /* ignore */ }
+    throw err;
+  }
+}
+
+export async function lsSessionAction({ action = '', conversationId = '' } = {}) {
+  const cleanAction = String(action || '').trim().toLowerCase();
+  const convId = String(conversationId || '').trim();
+  if (!isValidId(convId)) return { ok: false, status: 400, error: 'Invalid conversationId.' };
+  if (!process.env.ANTIGRAVITY_LS_ADDRESS || !process.env.ANTIGRAVITY_CSRF_TOKEN) {
+    return { ok: false, status: 503, error: 'Antigravity LS environment not available.' };
+  }
+  let res = null;
+  if (cleanAction === 'archive') {
+    res = await lsPost('UpdateConversation', { conversationId: convId, annotations: { archived: true } }, 5000);
+  } else if (cleanAction === 'unarchive') {
+    res = await lsPost('UpdateConversation', { conversationId: convId, annotations: { archived: false } }, 5000);
+  } else if (cleanAction === 'delete') {
+    res = await lsPost('DeleteConversation', { conversationId: convId }, 5000);
+  } else {
+    return { ok: false, status: 400, error: 'Unsupported LS action.' };
+  }
+  if (!res) return { ok: false, status: 502, error: `LS ${cleanAction} failed.` };
+  lsListCache.at = 0;
+  diskScanCache.at = 0;
+  return { ok: true, status: 200 };
+}
+
+export async function deleteSession({ conversationId = '', permanent = false } = {}) {
+  const convId = String(conversationId || '').trim();
+  if (!isValidId(convId)) return { ok: false, status: 400, error: 'Invalid conversationId.' };
+  const trashMap = loadTrashMap();
+  const existing = trashMap[convId] || null;
+  const loc = locateConversationAppData(convId);
+  const source = loc?.appData
+    ? (String(loc.appData).toLowerCase().includes('cli') ? 'cli' : 'desktop')
+    : (existing?.source || 'desktop');
+
+  if (!permanent) {
+    const persisted = persistedConvMeta.get(convId);
+    const head = loc?.transcriptPath ? readSessionHead(loc.appData, convId, statOf(loc.transcriptPath)) : { title: '' };
+    const projectId = persisted?.projectId || existing?.projectId || 'outside-of-project';
+    const info = getCachedProjectInfo(projectId);
+    const title = persisted?.title || existing?.title || head.title || `Conversation ${convId.slice(0, 8)}`;
+    let archivedOnLs = Boolean(existing?.archivedOnLs);
+    if (source !== 'cli' && !archivedOnLs && process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN) {
+      const lsRes = await lsSessionAction({ action: 'archive', conversationId: convId });
+      archivedOnLs = Boolean(lsRes.ok);
+    }
+    const entry = {
+      id: convId,
+      title,
+      projectId,
+      projectName: info.name,
+      source,
+      deletedAt: Date.now(),
+      archivedOnLs,
+    };
+    trashMap[convId] = entry;
+    saveTrashMap(trashMap);
+    diskScanCache.at = 0;
+    return { ok: true, status: 200, trashed: true, archivedOnLs, item: entry };
+  }
+
+  if (source === 'cli') {
+    const bin = findAgyBinary();
+    if (!bin) return { ok: false, status: 404, error: 'agy executable not found.' };
+    try {
+      await execFileAsync(bin, ['conversations', 'clean', '--yes', convId], { timeout: 20000, windowsHide: true });
+    } catch (err) {
+      const errTxt = String(err?.stderr || err?.stdout || err?.message || '');
+      if (!errTxt.toLowerCase().includes('not found')) {
+        return { ok: false, status: 502, error: oneLine(errTxt || 'agy conversations clean failed', 240) };
+      }
+    }
+    // `agy conversations clean` removes the CLI index entry but may leave the brain/<id> folder on disk.
+    if (loc?.appData && String(loc.appData).toLowerCase().includes('cli') && isValidId(convId)) {
+      const brainRoot = join(loc.appData, 'brain');
+      const convDir = join(brainRoot, convId);
+      if (existsSync(convDir) && isWithinDir(brainRoot, convDir)) {
+        try { rmSync(convDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
+    }
+  } else {
+    const lsRes = await lsSessionAction({ action: 'delete', conversationId: convId });
+    if (!lsRes.ok) return lsRes;
+  }
+  delete trashMap[convId];
+  saveTrashMap(trashMap);
+  diskScanCache.at = 0;
+  return { ok: true, status: 200, permanent: true, conversationId: convId };
+}
+
+export async function restoreSession({ conversationId = '', restoreAll = false } = {}) {
+  const trashMap = loadTrashMap();
+  const ids = restoreAll ? Object.keys(trashMap) : (isValidId(conversationId) ? [String(conversationId).trim()] : []);
+  if (!restoreAll && !ids.length) return { ok: false, status: 400, error: 'Invalid conversationId.' };
+  const restored = [];
+  for (const id of ids) {
+    const entry = trashMap[id];
+    if (!entry) continue;
+    if ((entry.archivedOnLs || entry.source !== 'cli') && process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN) {
+      await lsSessionAction({ action: 'unarchive', conversationId: id });
+    }
+    delete trashMap[id];
+    restored.push(id);
+  }
+  saveTrashMap(trashMap);
+  diskScanCache.at = 0;
+  return { ok: true, status: 200, restored };
+}
+
+export async function emptyTrash() {
+  const ids = Object.keys(loadTrashMap());
+  const deleted = [];
+  const failed = [];
+  for (const id of ids) {
+    const out = await deleteSession({ conversationId: id, permanent: true });
+    if (out.ok) deleted.push(id);
+    else failed.push({ id, error: out.error || 'Delete failed' });
+  }
+  return { ok: failed.length === 0, status: 200, deleted, failed };
 }

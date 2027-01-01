@@ -808,6 +808,8 @@ pub fn list_sessions(
     disk_entries.sort_by(|a, b| b.3.mtime.cmp(&a.3.mtime));
 
     let mut sessions = Vec::new();
+    let mut trashed = Vec::new();
+    let trash_map = load_trash_map();
     let mut projects_map: HashMap<String, (String, String, usize, usize, usize, i64)> = HashMap::new();
     let mut btw_index = Vec::new();
     let mut running = 0usize;
@@ -816,8 +818,52 @@ pub fn list_sessions(
     let mut btw_count = 0usize;
 
     for (app_data, id, tp, st) in disk_entries {
+        if let Some(tentry) = trash_map.get(&id) {
+            let head = read_session_head(&tp);
+            let tr = summarize_transcript(&app_data, &id, false);
+            let is_swarm = swarm_ids.contains(&id);
+            let is_btw = !is_swarm && head.has_user_input && head.first_step_index > 0;
+            let persisted = get_cached_conv_meta(&id);
+            let proj_id = if !tentry.project_id.is_empty() {
+                tentry.project_id.clone()
+            } else {
+                persisted
+                    .as_ref()
+                    .map(|c| c.project_id.clone())
+                    .filter(|s| !s.is_empty() && s != "default-cli-project")
+                    .unwrap_or_else(|| "outside-of-project".into())
+            };
+            let proj_info = get_cached_project(&proj_id);
+            let title = if !tentry.title.is_empty() {
+                tentry.title.clone()
+            } else {
+                persisted
+                    .as_ref()
+                    .map(|c| c.title.clone())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| if !head.title.is_empty() { Some(head.title.clone()) } else { None })
+                    .unwrap_or_else(|| format!("Conversation {}", &id[..id.len().min(8)]))
+            };
+            trashed.push(json!({
+                "id": id,
+                "projectId": proj_id,
+                "projectName": if !tentry.project_name.is_empty() { tentry.project_name.clone() } else { proj_info.name },
+                "workspacePath": proj_info.workspace_path,
+                "title": title,
+                "source": source_of_app_data(&app_data),
+                "steps": tr.steps,
+                "modelLabel": humanize_model(&head.first_model),
+                "isSwarm": is_swarm,
+                "isBtw": is_btw,
+                "updatedAt": st.mtime,
+                "deletedAt": tentry.deleted_at,
+                "archivedOnLs": tentry.archived_on_ls,
+                "trashed": true,
+            }));
+            continue;
+        }
         if sessions.len() >= safe_limit {
-            break;
+            continue;
         }
         let is_swarm = swarm_ids.contains(&id);
         let is_swarm_worker = !is_swarm && worker_ids.contains(&id);
@@ -1115,12 +1161,18 @@ pub fn list_sessions(
             .cmp(&a.get("updatedAt").and_then(|v| v.as_i64()).unwrap_or(0))
     });
 
+    trashed.sort_by(|a, b| {
+        b.get("deletedAt").and_then(|v| v.as_i64()).unwrap_or(0)
+            .cmp(&a.get("deletedAt").and_then(|v| v.as_i64()).unwrap_or(0))
+    });
+
     json!({
         "currentConvId": current_conv_id,
         "lsConnected": false,
-        "counts": { "running": running, "idle": idle, "error": error, "btw": btw_count, "pty": pty_count, "total": sessions.len() },
+        "counts": { "running": running, "idle": idle, "error": error, "btw": btw_count, "pty": pty_count, "trashed": trashed.len(), "total": sessions.len() },
         "projects": projects,
         "sessions": sessions,
+        "trashed": trashed,
     })
 }
 
@@ -2079,6 +2131,9 @@ pub fn get_session_snapshot(
             .unwrap_or_default()
     };
 
+    let trash_map = load_trash_map();
+    let is_trashed = trash_map.contains_key(conv_id);
+
     Some(json!({
         "sessionId": conv_id,
         "projectId": project_id,
@@ -2086,6 +2141,7 @@ pub fn get_session_snapshot(
         "workspacePath": project_info.workspace_path,
         "title": title,
         "summary": "",
+        "trashed": is_trashed,
         "isCurrent": !current_conv_id.is_empty() && conv_id == current_conv_id,
         "isSwarm": swarm_ids.contains(conv_id),
         "isBtw": is_btw,
@@ -2479,6 +2535,343 @@ async fn ls_post_raw(addr: &str, token: &str, method: &str, json_body: &str) -> 
     serde_json::from_str::<Value>(body).map_err(|e| format!("Invalid LS JSON: {}", e))
 }
 
+// ---------------------------------------------------------------------------
+// Reversible Trash Store (soft delete / restore / permanent delete)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TrashEntry {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub project_name: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub deleted_at: i64,
+    #[serde(default)]
+    pub archived_on_ls: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
+struct TrashDisk {
+    #[serde(default)]
+    items: HashMap<String, TrashEntry>,
+}
+
+fn trash_file_path() -> Option<PathBuf> {
+    let dirs = find_app_data_dirs();
+    dirs.first()
+        .map(|d| d.join("sidecar_data").join("swarm-studio").join("trash.json"))
+}
+
+fn load_trash_map_from_path(path: &Path) -> HashMap<String, TrashEntry> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    serde_json::from_str::<TrashDisk>(clean)
+        .map(|d| d.items)
+        .unwrap_or_default()
+}
+
+fn save_trash_map_to_path(path: &Path, map: &HashMap<String, TrashEntry>) -> Result<(), String> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let disk = TrashDisk { items: map.clone() };
+    let data = serde_json::to_string_pretty(&disk).map_err(|e| e.to_string())?;
+    let tmp = path.with_file_name(format!(
+        "{}.tmp.{}",
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("trash.json"),
+        std::process::id()
+    ));
+    let res = (|| -> std::io::Result<()> {
+        let mut f = File::create(&tmp)?;
+        f.write_all(data.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    if fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(path);
+        fs::rename(&tmp, path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            e.to_string()
+        })?;
+    }
+    Ok(())
+}
+
+fn load_trash_map() -> HashMap<String, TrashEntry> {
+    trash_file_path()
+        .map(|p| load_trash_map_from_path(&p))
+        .unwrap_or_default()
+}
+
+fn save_trash_map(map: &HashMap<String, TrashEntry>) -> Result<(), String> {
+    let Some(p) = trash_file_path() else {
+        return Err("Swarm Studio app data directory not found.".into());
+    };
+    save_trash_map_to_path(&p, map)
+}
+
+async fn try_ls_archive_or_delete(action: &str, conv_id: &str, bridge: &BridgeClient) -> Result<(), (u16, String)> {
+    if has_sidecar_direct_env() {
+        let addr = std::env::var("ANTIGRAVITY_LS_ADDRESS").unwrap_or_default();
+        let token = std::env::var("ANTIGRAVITY_CSRF_TOKEN").unwrap_or_default();
+        let (method, body) = match action {
+            "archive" => (
+                "UpdateConversation",
+                json!({ "conversationId": conv_id, "annotations": { "archived": true } }),
+            ),
+            "unarchive" => (
+                "UpdateConversation",
+                json!({ "conversationId": conv_id, "annotations": { "archived": false } }),
+            ),
+            "delete" => ("DeleteConversation", json!({ "conversationId": conv_id })),
+            _ => return Err((400, "Unsupported LS action".into())),
+        };
+        return ls_post_raw(&addr, &token, method, &body.to_string())
+            .await
+            .map(|_| ())
+            .map_err(|e| (502, e));
+    }
+
+    if !bridge.is_connected() && !bridge.is_user_disconnected() {
+        let _ = bridge.auto_connect_local().await;
+    }
+    let payload = json!({ "action": action, "conversationId": conv_id });
+    if let Some((code, val)) = bridge.forward_post("/api/sessions/ls-action", &payload).await {
+        if (200..300).contains(&code) && val.get("ok").and_then(|v| v.as_bool()).unwrap_or(true) {
+            return Ok(());
+        }
+        let err = val
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Antigravity bridge rejected action")
+            .to_string();
+        return Err((code, err));
+    }
+    Err((503, "Desktop konuşmasını yönetmek için Antigravity Desktop Bridge bağlantısı gerekli.".into()))
+}
+
+pub async fn delete_session(payload: &Value, bridge: &BridgeClient, agy: &AgyManager) -> (u16, Value) {
+    let conv_id = payload
+        .get("conversationId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let permanent = payload
+        .get("permanent")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    if is_valid_pty_id(conv_id) {
+        let _ = agy.stop_session(conv_id);
+        return (
+            200,
+            json!({ "ok": true, "mode": "pty-stopped", "conversationId": conv_id }),
+        );
+    }
+    if !is_valid_id(conv_id) {
+        return (400, json!({ "ok": false, "error": "Invalid conversationId." }));
+    }
+
+    let mut trash_map = load_trash_map();
+    let existing_trash = trash_map.get(conv_id).cloned();
+    let loc = locate_conv_app_data(conv_id);
+    let source = loc
+        .as_ref()
+        .map(|(ad, _)| source_of_app_data(ad).to_string())
+        .or_else(|| existing_trash.as_ref().map(|e| e.source.clone()))
+        .unwrap_or_else(|| "desktop".into());
+
+    if !permanent {
+        if let Some(pty_id) = agy.find_running_by_conv_id(conv_id) {
+            let _ = agy.stop_session(&pty_id);
+        }
+        let persisted = get_cached_conv_meta(conv_id);
+        let head = loc
+            .as_ref()
+            .map(|(_, tp)| read_session_head(tp))
+            .unwrap_or_default();
+        let proj_id = persisted
+            .as_ref()
+            .map(|c| c.project_id.clone())
+            .filter(|s| !s.is_empty() && s != "default-cli-project")
+            .unwrap_or_else(|| "outside-of-project".into());
+        let proj_info = get_cached_project(&proj_id);
+        let title = persisted
+            .as_ref()
+            .map(|c| c.title.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| if !head.title.is_empty() { Some(head.title) } else { None })
+            .unwrap_or_else(|| format!("Conversation {}", &conv_id[..conv_id.len().min(8)]));
+
+        let mut archived_on_ls = existing_trash.as_ref().map(|e| e.archived_on_ls).unwrap_or(false);
+        if source != "cli" && !archived_on_ls {
+            archived_on_ls = try_ls_archive_or_delete("archive", conv_id, bridge).await.is_ok();
+        }
+
+        let entry = TrashEntry {
+            id: conv_id.to_string(),
+            title,
+            project_id: proj_id,
+            project_name: proj_info.name,
+            source,
+            deleted_at: now_ms(),
+            archived_on_ls,
+        };
+        trash_map.insert(conv_id.to_string(), entry.clone());
+        if let Err(e) = save_trash_map(&trash_map) {
+            return (500, json!({ "ok": false, "error": e }));
+        }
+        return (
+            200,
+            json!({
+                "ok": true,
+                "trashed": true,
+                "archivedOnLs": archived_on_ls,
+                "item": entry,
+            }),
+        );
+    }
+
+    // Permanent deletion
+    if source == "cli" {
+        let Some(agy_bin) = crate::brain::find_agy_binary() else {
+            return (404, json!({ "ok": false, "error": "agy executable not found." }));
+        };
+        let mut cmd = tokio::process::Command::new(&agy_bin);
+        cmd.args(["conversations", "clean", "--yes", conv_id]);
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let out = match tokio::time::timeout(std::time::Duration::from_secs(20), cmd.output()).await {
+            Ok(Ok(o)) => o,
+            Ok(Err(e)) => return (502, json!({ "ok": false, "error": e.to_string() })),
+            Err(_) => return (504, json!({ "ok": false, "error": "agy conversations clean timed out." })),
+        };
+        if !out.status.success() {
+            let err_txt = format!(
+                "{} {}",
+                String::from_utf8_lossy(&out.stderr),
+                String::from_utf8_lossy(&out.stdout)
+            );
+            let already_gone = err_txt.to_ascii_lowercase().contains("not found");
+            if !already_gone {
+                return (
+                    502,
+                    json!({
+                        "ok": false,
+                        "error": one_line(if err_txt.trim().is_empty() { "agy conversations clean failed" } else { err_txt.trim() }, 240)
+                    }),
+                );
+            }
+        }
+        // `agy conversations clean` removes the CLI index entry but may leave the brain/<id> folder on disk.
+        if let Some((app_data, _)) = loc.as_ref() {
+            let brain_root = app_data.join("brain");
+            let conv_dir = brain_root.join(conv_id);
+            if source_of_app_data(app_data) == "cli"
+                && is_valid_id(conv_id)
+                && conv_dir.is_dir()
+                && within_dir(&brain_root, &conv_dir)
+            {
+                let _ = fs::remove_dir_all(&conv_dir);
+            }
+        }
+    } else if let Err((code, msg)) = try_ls_archive_or_delete("delete", conv_id, bridge).await {
+        return (
+            code,
+            json!({
+                "ok": false,
+                "needsBridge": code == 503,
+                "error": msg,
+            }),
+        );
+    }
+
+    trash_map.remove(conv_id);
+    let _ = save_trash_map(&trash_map);
+    (
+        200,
+        json!({ "ok": true, "permanent": true, "conversationId": conv_id }),
+    )
+}
+
+pub async fn restore_session(payload: &Value, bridge: &BridgeClient) -> (u16, Value) {
+    let restore_all = payload
+        .get("restoreAll")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let single_id = payload
+        .get("conversationId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+
+    let mut trash_map = load_trash_map();
+    let target_ids: Vec<String> = if restore_all {
+        trash_map.keys().cloned().collect()
+    } else if is_valid_id(single_id) {
+        vec![single_id.to_string()]
+    } else {
+        return (400, json!({ "ok": false, "error": "Invalid conversationId." }));
+    };
+
+    let mut restored = Vec::new();
+    for id in target_ids {
+        if let Some(entry) = trash_map.remove(&id) {
+            if entry.archived_on_ls || entry.source != "cli" {
+                let _ = try_ls_archive_or_delete("unarchive", &id, bridge).await;
+            }
+            restored.push(id);
+        }
+    }
+    if let Err(e) = save_trash_map(&trash_map) {
+        return (500, json!({ "ok": false, "error": e }));
+    }
+    (200, json!({ "ok": true, "restored": restored }))
+}
+
+pub async fn empty_trash(bridge: &BridgeClient, agy: &AgyManager) -> (u16, Value) {
+    let ids: Vec<String> = load_trash_map().keys().cloned().collect();
+    let mut deleted = Vec::new();
+    let mut failed = Vec::new();
+    for id in ids {
+        let p = json!({ "conversationId": id, "permanent": true });
+        let (code, val) = delete_session(&p, bridge, agy).await;
+        if (200..300).contains(&code) && val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+            deleted.push(id);
+        } else {
+            failed.push(json!({
+                "id": id,
+                "error": val.get("error").and_then(|v| v.as_str()).unwrap_or("Delete failed"),
+            }));
+        }
+    }
+    (
+        200,
+        json!({
+            "ok": failed.is_empty(),
+            "deleted": deleted,
+            "failed": failed,
+        }),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2493,5 +2886,35 @@ mod tests {
 
         let btw = "[Parallel /btw side question — answer concisely]\nContext conversation: Main\n\nQuestion: what port is used?";
         assert_eq!(strip_user_request_wrapper(btw), "/btw what port is used?");
+    }
+
+    #[test]
+    fn trash_store_roundtrip_on_temp_file() {
+        let tmp_path = std::env::temp_dir().join(format!("swarm-studio-trash-test-{}.json", std::process::id()));
+        let _ = fs::remove_file(&tmp_path);
+        let mut map = HashMap::new();
+        map.insert(
+            "11111111-2222-3333-4444-555555555555".into(),
+            TrashEntry {
+                id: "11111111-2222-3333-4444-555555555555".into(),
+                title: "Test Chat".into(),
+                project_id: "proj-1".into(),
+                project_name: "ERP".into(),
+                source: "cli".into(),
+                deleted_at: 1234567890,
+                archived_on_ls: false,
+            },
+        );
+        save_trash_map_to_path(&tmp_path, &map).expect("save trash map");
+        let loaded = load_trash_map_from_path(&tmp_path);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded["11111111-2222-3333-4444-555555555555"].title, "Test Chat");
+        assert_eq!(loaded["11111111-2222-3333-4444-555555555555"].source, "cli");
+
+        map.remove("11111111-2222-3333-4444-555555555555");
+        save_trash_map_to_path(&tmp_path, &map).expect("save empty trash map");
+        let loaded2 = load_trash_map_from_path(&tmp_path);
+        assert!(loaded2.is_empty());
+        let _ = fs::remove_file(&tmp_path);
     }
 }

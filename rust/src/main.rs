@@ -35,8 +35,9 @@ use brain::{
 use rand::RngCore;
 use serde_json::{json, Value};
 use session_engine::{
-    create_session, get_session_raw, get_session_snapshot, list_sessions, read_session_artifact,
-    read_session_media, read_session_task_log, send_session_message,
+    create_session, delete_session, empty_trash, get_session_raw, get_session_snapshot,
+    list_sessions, read_session_artifact, read_session_media, read_session_task_log,
+    restore_session, send_session_message,
 };
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -820,6 +821,21 @@ async fn h_send_message(State(st): State<Arc<AppState>>, Json(body): Json<Value>
     json_status(code, val)
 }
 
+async fn h_delete_session(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
+    let (code, val) = delete_session(&body, &st.bridge, &st.agy).await;
+    json_status(code, val)
+}
+
+async fn h_restore_session(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
+    let (code, val) = restore_session(&body, &st.bridge).await;
+    json_status(code, val)
+}
+
+async fn h_empty_trash(State(st): State<Arc<AppState>>) -> Response {
+    let (code, val) = empty_trash(&st.bridge, &st.agy).await;
+    json_status(code, val)
+}
+
 async fn h_btw_ask(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
     let question = body.get("question").and_then(|v| v.as_str()).unwrap_or("").trim();
     if question.is_empty() {
@@ -1194,6 +1210,9 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/session/task", get(h_session_task))
         .route("/api/sessions/create", post(h_create_session))
         .route("/api/sessions/send", post(h_send_message))
+        .route("/api/sessions/delete", post(h_delete_session))
+        .route("/api/sessions/restore", post(h_restore_session))
+        .route("/api/sessions/trash/empty", post(h_empty_trash))
         .route("/api/bridge/status", get(h_bridge_status))
         .route("/api/bridge/connect", post(h_bridge_connect))
         .route("/api/bridge/disconnect", post(h_bridge_disconnect))
