@@ -64,6 +64,7 @@ const STATIC_FILES = {
   '/js/sessions.js': ['js/sessions.js', 'application/javascript; charset=utf-8'],
   '/js/session_views.js': ['js/session_views.js', 'application/javascript; charset=utf-8'],
   '/js/agy.js': ['js/agy.js', 'application/javascript; charset=utf-8'],
+  '/js/voice.js': ['js/voice.js', 'application/javascript; charset=utf-8'],
   '/js/app.js': ['js/app.js', 'application/javascript; charset=utf-8'],
 };
 

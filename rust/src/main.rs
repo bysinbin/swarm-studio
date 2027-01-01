@@ -56,6 +56,7 @@ const ASSET_TIMELINE_JS: &str = include_str!("../../sidecars/swarm_studio/web/js
 const ASSET_SESSIONS_JS: &str = include_str!("../../sidecars/swarm_studio/web/js/sessions.js");
 const ASSET_SESSION_VIEWS_JS: &str = include_str!("../../sidecars/swarm_studio/web/js/session_views.js");
 const ASSET_AGY_JS: &str = include_str!("../../sidecars/swarm_studio/web/js/agy.js");
+const ASSET_VOICE_JS: &str = include_str!("../../sidecars/swarm_studio/web/js/voice.js");
 const ASSET_APP_JS: &str = include_str!("../../sidecars/swarm_studio/web/js/app.js");
 const ASSET_LOGO_SVG: &str = include_str!("../../assets/logo.svg");
 
@@ -669,6 +670,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/js/sessions.js", get({ let s = state.clone(); move || { let s = s.clone(); async move { text_resp("application/javascript; charset=utf-8", s.read_asset("js/sessions.js", ASSET_SESSIONS_JS)) } } }))
         .route("/js/session_views.js", get({ let s = state.clone(); move || { let s = s.clone(); async move { text_resp("application/javascript; charset=utf-8", s.read_asset("js/session_views.js", ASSET_SESSION_VIEWS_JS)) } } }))
         .route("/js/agy.js", get({ let s = state.clone(); move || { let s = s.clone(); async move { text_resp("application/javascript; charset=utf-8", s.read_asset("js/agy.js", ASSET_AGY_JS)) } } }))
+        .route("/js/voice.js", get({ let s = state.clone(); move || { let s = s.clone(); async move { text_resp("application/javascript; charset=utf-8", s.read_asset("js/voice.js", ASSET_VOICE_JS)) } } }))
         .route("/js/app.js", get({ let s = state.clone(); move || { let s = s.clone(); async move { text_resp("application/javascript; charset=utf-8", s.read_asset("js/app.js", ASSET_APP_JS)) } } }))
         .route("/api/health", get(h_health))
         .route("/api/swarms", get(h_swarms))

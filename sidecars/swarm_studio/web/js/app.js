@@ -8,6 +8,7 @@
     apiGet,
     apiPost,
     applyTheme,
+    applyViewMode,
     askBtwInWorkspace,
     attachSlashPalette,
     clearMarkdownCache,
@@ -17,6 +18,7 @@
     closeNewProjectModal,
     closeSlashPalette,
     closeUsagePopover,
+    closeVoicePanel,
     esc,
     fetchModelUsage,
     fmtNum,
@@ -25,6 +27,7 @@
     getCurrentConvId,
     getLastSwarmId,
     initAgyExtras,
+    initVoiceAssistant,
     isGraphInteracting,
     isTimelineScrubbing,
     loadEarlier,
@@ -35,8 +38,10 @@
     openBridgePopover,
     openNewProjectModal,
     openUsagePopover,
+    openVoicePanel,
     rebuildAllMessages,
     rebuildAllSessionSteps,
+    refreshVoiceProjects,
     renderAttachmentChips,
     renderBoardTab,
     renderCompactBoard,
@@ -62,7 +67,10 @@
     startNativeAgyTurn,
     state,
     stopReplayTimer,
+    toggleComposerDictation,
     toggleReplayPlay,
+    toggleVoiceListening,
+    toggleVoicePanel,
     uploadFilesToServer,
     watchStreamRun,
     wireDropAndPaste,
@@ -903,7 +911,38 @@
       }
     } else if (evt.type === 'openUsage') {
       openUsagePopover();
+    } else if (evt.type === 'openVoice') {
+      openVoicePanel({ autoListen: false });
+    } else if (evt.type === 'setViewMode') {
+      setViewMode(evt.mode);
     }
+  }
+
+  function setViewMode(mode) {
+    const next = mode === 'simple' ? 'simple' : 'detailed';
+    if (next === 'simple') {
+      if (state.tab !== 'sessions') state.lastDetailedTab = state.tab;
+      applyViewMode('simple');
+      state.activeKind = 'session';
+      state.tab = 'sessions';
+      if (!state.selectedSessionId && state.sessions.length) {
+        const cur = getCurrentConvId();
+        const found = cur && state.sessions.find((s) => s.id === cur);
+        state.selectedSessionId = found ? found.id : state.sessions[0].id;
+      }
+      lastTabSig = { tab: '', sig: '' };
+      if (state.selectedSessionId && !state.sessionSnap) {
+        fetchSession(true);
+      }
+      renderAll({ force: true });
+      return;
+    }
+    applyViewMode('detailed');
+    if (state.lastDetailedTab && state.lastDetailedTab !== 'sessions' && state.activeKind === 'swarm') {
+      state.tab = state.lastDetailedTab;
+    }
+    lastTabSig = { tab: '', sig: '' };
+    renderAll({ force: true });
   }
 
   function renderPrismCenterTabs() {
@@ -1082,7 +1121,7 @@
         .slice(0, 15)
         .map((s) => `${s.id.slice(0, 6)}:${s.status}:${s.steps}:${s.checklist ? `${s.checklist.done}/${s.checklist.total}` : ''}`)
         .join(',');
-      const sig = `${sess?.sessionId || ''}:${sess?.etag || ''}:${state.sessionAllSteps.length}:${state.sessions.length}:${state.projects.length}:${state.sessionsRunningCount}:${state.sessionsApiUnavailable ? 1 : 0}:${state.theme}:${listFp}`;
+      const sig = `${state.viewMode}:${sess?.sessionId || ''}:${sess?.etag || ''}:${state.sessionAllSteps.length}:${state.sessions.length}:${state.projects.length}:${state.sessionsRunningCount}:${state.sessionsApiUnavailable ? 1 : 0}:${state.theme}:${listFp}`;
       if (!force && lastTabSig.tab === 'sessions' && lastTabSig.sig === sig) return;
       renderSessionsTab(panels.sessions, handleAction);
       lastTabSig = { tab: 'sessions', sig };
@@ -1108,7 +1147,7 @@
         }
         return;
       }
-      const sig = `sess:${state.tab}:${sess.sessionId}:${sess.etag || ''}:${state.sessionAllSteps.length}:${state.theme}:${state.runtimeInfo?.bridgeConnected ? 1 : 0}`;
+      const sig = `sess:${state.viewMode}:${state.tab}:${sess.sessionId}:${sess.etag || ''}:${state.sessionAllSteps.length}:${state.theme}:${state.runtimeInfo?.bridgeConnected ? 1 : 0}`;
       if (!force && lastTabSig.tab === `sess:${state.tab}` && lastTabSig.sig === sig) return;
       if (state.tab === 'overview') renderSessionOverview(activePanel, handleAction);
       else if (state.tab === 'hierarchy') renderSessionHierarchy(activePanel, handleAction);
@@ -1253,6 +1292,7 @@
         state.selectedSessionId = cur ? cur.id : state.sessions[0].id;
       }
       renderSwarmMenu($('swarm-search')?.value || '');
+      refreshVoiceProjects?.();
       renderChrome();
     } catch (err) {
       if (String(err?.message || '').includes('HTTP 404')) {
@@ -1851,6 +1891,144 @@
       }
     });
 
+    $('voice-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      toggleVoicePanel();
+    });
+    $('composer-mic-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      toggleComposerDictation();
+    });
+    document.querySelectorAll('[data-view-mode-opt]').forEach((btn) => {
+      btn.addEventListener('click', () => setViewMode(btn.dataset.viewModeOpt));
+    });
+
+    initVoiceAssistant({
+      onCreateTask: async ({ projectId, title, prompt, model, isSwarm }) => {
+        const cleanPrompt = isSwarm && !/^\/swarm\b/i.test(prompt) ? `/swarm ${prompt}` : prompt;
+        const canLs = Boolean(state.runtimeInfo?.lsConnected || state.runtimeInfo?.bridgeConnected);
+        if (canLs) {
+          const res = await apiPost('/api/sessions/create', {
+            projectId,
+            model,
+            title,
+            prompt: cleanPrompt,
+          });
+          const convId = res?.conversation?.id || '';
+          await fetchSessionsList();
+          if (convId) {
+            state.activeKind = 'session';
+            state.tab = 'sessions';
+            await selectSession(convId);
+          }
+          return { ok: true, conversationId: convId, title };
+        }
+        if (state.runtimeInfo?.agyInstalled) {
+          const proj = (state.projects || []).find((p) => p.id === projectId);
+          let switchedTo = '';
+          const run = await startNativeAgyTurn({
+            cwd: proj?.workspacePath || '',
+            model,
+            prompt: cleanPrompt || title || 'Hello',
+            onUpdate: (r) => {
+              if (r?.conversationId && r.conversationId !== switchedTo) {
+                switchedTo = r.conversationId;
+                fetchSessionsList().then(() => {
+                  state.activeKind = 'session';
+                  state.tab = 'sessions';
+                  selectSession(r.conversationId);
+                });
+              } else {
+                renderAll({ force: true });
+              }
+            },
+            onDone: async (r) => {
+              await fetchSessionsList();
+              if (r?.conversationId) await fetchSession(true);
+              renderAll({ force: true });
+            },
+          });
+          state.activeKind = 'session';
+          state.tab = 'sessions';
+          renderAll({ force: true });
+          return { ok: true, conversationId: run?.conversationId || switchedTo, title };
+        }
+        return { ok: false, error: 'Neither Antigravity Desktop Bridge nor agy CLI is available.' };
+      },
+      onSendCurrent: async ({ prompt, model }) => {
+        const targetId = state.sessionSnap?.sessionId || state.selectedSessionId || '';
+        if (!targetId) {
+          showToast('No active conversation selected.', 'error');
+          return { ok: false };
+        }
+        if (!window.sidecar?.agent?.sendMessage) {
+          showToast('Direct messaging requires Antigravity bridge or agy.', 'error');
+          return { ok: false };
+        }
+        const res = await window.sidecar.agent.sendMessage(prompt, targetId, model ? { model } : undefined);
+        if (res?.mode === 'agy-stream' && res.runId) {
+          watchStreamRun(res.runId, {
+            onUpdate: () => renderAll({ force: true }),
+            onDone: async () => {
+              await fetchSessionsList();
+              await fetchSession(true);
+              renderAll({ force: true });
+            },
+          });
+        } else {
+          setTimeout(() => fetchSession(true), 600);
+        }
+        return { ok: true, conversationId: targetId };
+      },
+      onAskBtw: async ({ question, model }) => {
+        const lastModel = [...(state.sessionAllSteps || [])].reverse().find((s) => s.category === 'model' && s.text);
+        await askBtwInWorkspace({
+          question,
+          cwd: state.sessionSnap?.workspacePath || '',
+          model,
+          contextTitle: state.sessionSnap?.title || '',
+          contextSnippet: lastModel ? String(lastModel.text).slice(0, 1600) : '',
+        });
+      },
+      onSetViewMode: (mode) => setViewMode(mode),
+      onSetTheme: ({ theme, scheme }) => {
+        applyTheme(theme || state.theme, scheme || state.scheme);
+        renderThemeMenu();
+        renderAll({ force: true });
+      },
+      onPutInComposer: (text) => {
+        const inp = $('composer-input');
+        if (inp) {
+          inp.value = text;
+          inp.focus();
+        }
+      },
+      onSelectSession: (id) => {
+        if (!id) return;
+        state.activeKind = 'session';
+        state.tab = 'sessions';
+        selectSession(id);
+      },
+      onGetStatusSummary: (lang) => {
+        const tr = lang === 'tr-TR';
+        const running = state.sessionsRunningCount || 0;
+        const active = state.sessionSnap;
+        const cl = active?.checklist;
+        if (tr) {
+          const parts = [running > 0 ? `Şu an ${running} sohbet çalışıyor.` : 'Şu an aktif çalışan iş yok.'];
+          if (active?.title) {
+            parts.push(`Açık sohbet: ${active.title}${cl?.total ? ` (${cl.done}/${cl.total} adım tamamlandı)` : ''}.`);
+          }
+          return parts.join(' ');
+        }
+        const parts = [running > 0 ? `${running} conversation${running === 1 ? '' : 's'} currently running.` : 'No conversations are currently running.'];
+        if (active?.title) {
+          parts.push(`Active: ${active.title}${cl?.total ? ` (${cl.done}/${cl.total} steps done)` : ''}.`);
+        }
+        return parts.join(' ');
+      },
+    });
+
     $('agy-pty-btn')?.addEventListener('click', () => openAgyModal());
     $('runtime-pill')?.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -1957,6 +2135,11 @@
     });
 
     document.addEventListener('keydown', (e) => {
+      if (e.altKey && (e.code === 'Space' || e.key === ' ')) {
+        e.preventDefault();
+        openVoicePanel({ autoListen: true });
+        return;
+      }
       if (e.target.matches('input, textarea, select')) {
         if (e.key === 'Escape') {
           e.target.blur();
@@ -1968,6 +2151,7 @@
           closeNewProjectModal();
           closeAgyModal();
           closeBtwDrawer();
+          closeVoicePanel();
           closePreviewModal();
           $('raw-modal')?.classList.add('hidden');
         }
@@ -1983,7 +2167,10 @@
         closeNewProjectModal();
         closeAgyModal();
         closeBtwDrawer();
+        closeVoicePanel();
         closePreviewModal();
+      } else if (e.key.toLowerCase() === 'v') {
+        setViewMode(state.viewMode === 'simple' ? 'detailed' : 'simple');
       } else if (e.key.toLowerCase() === 'n') {
         openNewChatModal();
       } else if (e.key.toLowerCase() === 't') {
@@ -2012,6 +2199,11 @@
         // Ignore if host doesn't implement setTabTitle.
       }
       applyTheme(state.theme, state.scheme);
+      applyViewMode(state.viewMode);
+      if (state.viewMode === 'simple') {
+        state.tab = 'sessions';
+        state.activeKind = 'session';
+      }
       renderThemeMenu();
       wireEvents();
       switchTab(state.tab);

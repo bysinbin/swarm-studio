@@ -37,6 +37,12 @@
   let headerDisclosureConvId = '';
   let headerThinkingOpen = false;
   let headerHistoryOpen = false;
+  let lastSimpleScrollConvId = '';
+  let lastSimpleEntryCount = 0;
+
+  function isSimpleMode() {
+    return state.viewMode === 'simple';
+  }
 
   // Embedded inline live agy PTY output streaming state
   let inlinePtyId = '';
@@ -281,6 +287,23 @@
     const selected = s.id === state.selectedSessionId;
     const ptyId = s.ptyId || (s.isPty ? s.id : '');
     const isPtyLive = Boolean(ptyId && (s.ptyRunning !== false));
+    if (isSimpleMode()) {
+      return (
+        `<div class="session-item is-simple ${selected ? 'selected' : ''} ${esc(s.status)}" data-pick-session="${esc(s.id)}" role="button" tabindex="0">` +
+        `<div class="session-item-top">` +
+        `<span class="state-dot ${statusDotClass(s.status)}"></span>` +
+        (s.isBtw ? `<span class="badge btw" style="padding:0 5px;font-size:9px">BTW</span>` : '') +
+        `<span class="session-item-title" title="${esc(s.title)}">${esc(s.title)}</span>` +
+        `</div>` +
+        `<div class="session-item-meta">` +
+        (s.checklist ? `<span class="badge checklist-pill mono ${s.checklist.done === s.checklist.total ? 'done' : s.checklist.inProgress > 0 ? 'live' : ''}" style="padding:0 5px;font-size:9.2px">${s.checklist.done}/${s.checklist.total}</span>` : '') +
+        (showProjectChip && s.projectName ? `<span class="badge" style="padding:0 5px;font-size:9.5px">${esc(s.projectName)}</span>` : '') +
+        `<span class="spacer"></span>` +
+        `<span>${esc(fmtRel(s.updatedAt))}</span>` +
+        `</div>` +
+        `</div>`
+      );
+    }
     return (
       `<div class="session-item ${selected ? 'selected' : ''} ${esc(s.status)} ${s.isBtw ? 'is-btw' : ''} ${isPtyLive ? 'is-pty' : ''}" data-pick-session="${esc(s.id)}" role="button" tabindex="0">` +
       `<div class="session-item-top">` +
@@ -380,6 +403,34 @@
 
     const groupBtn = container.querySelector('#sess-group-btn');
     if (groupBtn) groupBtn.classList.toggle('active', Boolean(state.sessionsGroupByProject));
+
+    const simpleStrip = container.querySelector('#sess-simple-bar');
+    if (simpleStrip) {
+      if (isSimpleMode()) {
+        simpleStrip.classList.remove('hidden');
+        simpleStrip.innerHTML =
+          (state.sessionsRunningCount > 0
+            ? `<div class="segmented" role="group" aria-label="Filter running">` +
+              `<button type="button" class="seg-btn ${state.sessionStatusFilter !== 'working' ? 'active' : ''}" data-sfilter="all">All</button>` +
+              `<button type="button" class="seg-btn ${state.sessionStatusFilter === 'working' ? 'active' : ''}" data-sfilter="working">Running (${state.sessionsRunningCount})</button>` +
+              `</div>`
+            : `<span class="muted" style="font-size:11px">Projects</span>`) +
+          `<span class="spacer"></span>` +
+          `<button type="button" class="btn-ghost sm" data-simple-new-proj="1" style="height:22px;padding:0 7px;font-size:10.5px">+ Project</button>`;
+        simpleStrip.querySelectorAll('[data-sfilter]').forEach((b) => {
+          b.addEventListener('click', () => {
+            state.sessionStatusFilter = b.dataset.sfilter;
+            renderSessionListSlot(container);
+          });
+        });
+        simpleStrip.querySelector('[data-simple-new-proj]')?.addEventListener('click', () => {
+          container.__ssSessAction?.({ type: 'openNewProject' });
+        });
+      } else {
+        simpleStrip.classList.add('hidden');
+        simpleStrip.innerHTML = '';
+      }
+    }
 
     const filtered = state.sessions.filter(matchesSessionListFilter);
     if (!filtered.length) {
@@ -847,6 +898,60 @@
           })
       : '';
 
+    if (isSimpleMode()) {
+      const simpleArtsHtml = (snap.artifacts || []).length
+        ? `<div class="session-chips-row">` +
+          `<span class="session-row-label">Artifacts</span>` +
+          snap.artifacts.slice(0, 8).map((art) => (
+            `<button type="button" class="artifact-chip mono" data-open-artifact="${esc(art.name)}" title="Preview ${esc(art.name)} · ${esc(fmtBytes(art.size))}">${esc(art.name)}</button>`
+          )).join('') +
+          `</div>`
+        : '';
+
+      const simpleActiveEl = document.activeElement;
+      if (simpleActiveEl && slot.contains(simpleActiveEl) && simpleActiveEl.matches?.('[data-aq-other]')) {
+        return;
+      }
+
+      const simplePendingQHtml = snap.pendingQuestion
+        ? `<button type="button" class="ask-q-jump-bar" data-aq-jump="${esc(`${snap.sessionId}:${snap.pendingQuestion.stepIndex}`)}">` +
+          `<span class="state-dot working"></span>` +
+          `<span>Waiting for your answer — click to jump to question card</span>` +
+          `<span class="spacer"></span>` +
+          `<span class="badge live">Jump ↓</span>` +
+          `</button>`
+        : '';
+
+      slot.innerHTML =
+        `<div class="card session-header-card simple-header-card">` +
+        breadcrumbHtml +
+        `<div class="session-head-top">` +
+        `<div style="min-width:0;flex:1">` +
+        `<div class="session-title-row">` +
+        `<span class="status-pill ${snap.status === 'working' ? 'live' : snap.status === 'error' ? 'err' : 'archived'}" style="height:20px;font-size:10px;padding:0 7px">` +
+        `<span class="status-dot"></span>${esc(statusLabel(snap.status))}` +
+        `</span>` +
+        (snap.isBtw ? `<span class="badge btw">BTW</span>` : '') +
+        (snap.projectName ? `<span class="badge" title="${esc(snap.workspacePath || snap.projectName)}">${esc(snap.projectName)}</span>` : '') +
+        `<h3 class="session-title" title="${esc(snap.title)}">${esc(snap.title)}</h3>` +
+        `</div>` +
+        `</div>` +
+        `<div style="display:flex;align-items:center;gap:5px;flex-shrink:0">` +
+        `<button type="button" class="btn-ghost sm" data-open-voice="1" title="Voice Assistant (Alt+Space)">🎙️ Voice Task</button>` +
+        (canOpen && !snap.isPty
+          ? `<button type="button" class="btn-ghost sm" data-open-conv="${esc(snap.sessionId)}">${OPEN_ICON}<span>Open</span></button>`
+          : '') +
+        `<button type="button" class="btn-ghost sm" data-switch-detailed="1" title="Switch to Detailed view (V)">Detailed</button>` +
+        `</div>` +
+        `</div>` +
+        activeWorkersBannerHtml +
+        renderLiveChecklistCard(snap) +
+        simplePendingQHtml +
+        simpleArtsHtml +
+        `</div>`;
+      return;
+    }
+
     slot.innerHTML =
       `<div class="card session-header-card">` +
       breadcrumbHtml +
@@ -1071,6 +1176,99 @@
     );
   }
 
+  function buildSimpleChatEntries(steps) {
+    const entries = [];
+    let toolBuf = null;
+    const flushTools = () => {
+      if (toolBuf && toolBuf.count > 0) {
+        entries.push(toolBuf);
+        toolBuf = null;
+      }
+    };
+    for (const st of steps || []) {
+      if (!st) continue;
+      if (st.category === 'checkpoint' || st.category === 'system' || st.isMetaTool) continue;
+      const hasMedia = Array.isArray(st.media) && st.media.length > 0;
+      const toolCalls = Array.isArray(st.toolCalls) ? st.toolCalls : [];
+      const hasAsk = toolCalls.some((tc) => Array.isArray(tc.questions) && tc.questions.length);
+      const hasText = Boolean(st.text && st.text.trim());
+
+      if (st.category === 'tool' && !hasMedia) continue;
+
+      if (st.category === 'model' && !hasText && !hasAsk && !hasMedia) {
+        if (toolCalls.length) {
+          if (!toolBuf) toolBuf = { kind: 'work', tools: [], toolSet: new Set(), count: 0, ts: st.ts || 0 };
+          for (const tc of toolCalls) {
+            if (!tc?.name) continue;
+            if (tc.name === 'update_focus' || tc.name === 'update_steps') continue;
+            toolBuf.count++;
+            toolBuf.ts = st.ts || toolBuf.ts;
+            if (!toolBuf.toolSet.has(tc.name)) {
+              toolBuf.toolSet.add(tc.name);
+              toolBuf.tools.push(tc.name);
+            }
+          }
+        }
+        continue;
+      }
+      flushTools();
+      entries.push({ kind: 'step', st });
+    }
+    flushTools();
+    return entries;
+  }
+
+  function renderSimpleChatItem(entry, sessionId) {
+    if (entry.kind === 'work') {
+      const preview = entry.tools.slice(0, 4).join(', ') + (entry.tools.length > 4 ? ` +${entry.tools.length - 4}` : '');
+      return (
+        `<details class="simple-work-pill">` +
+        `<summary>` +
+        `<span class="simple-work-icon">⚙</span>` +
+        `<span>Used ${entry.count} tool${entry.count === 1 ? '' : 's'}${preview ? ` · ${esc(preview)}` : ''}</span>` +
+        (entry.ts ? `<span class="spacer"></span><span class="muted mono" style="font-size:10px">${esc(fmtClockOnly(entry.ts))}</span>` : '') +
+        `</summary>` +
+        `<div class="simple-work-tools">${entry.tools.map((t) => `<span class="badge mono" style="font-size:10px">${esc(t)}</span>`).join('')}</div>` +
+        `</details>`
+      );
+    }
+    const st = entry.st;
+    const isUser = st.category === 'user';
+    const isErr = st.category === 'error';
+    const askCards = (st.toolCalls || []).filter((tc) => Array.isArray(tc.questions) && tc.questions.length);
+    const askCardsHtml = askCards.map((tc) => {
+      const isStepPending = Boolean(
+        !tc.answered &&
+        !tc.canceled &&
+        state.sessionSnap?.pendingQuestion?.stepIndex === st.index
+      );
+      return renderAskQuestionCard(tc, {
+        sessionId,
+        stepIndex: st.index,
+        isPending: isStepPending,
+        isPty: Boolean(state.sessionSnap?.isPty || state.sessionSnap?.ptyId),
+        scope: 'simple',
+      });
+    }).join('');
+    const mediaHtml = renderStepMediaHtml(st.media);
+    const bodyHtml = st.text
+      ? (isErr
+          ? `<div class="step-error-box mono">${esc(st.text)}</div>`
+          : renderMarkdown(st.text, { cacheKey: `simple:${sessionId}:${st.index}:${st.text.length}` }))
+      : '';
+    const timeStr = st.ts ? `<span class="simple-msg-time">${esc(fmtClockOnly(st.ts))}</span>` : '';
+
+    return (
+      `<article class="simple-msg ${isUser ? 'is-user' : isErr ? 'is-err' : 'is-assistant'}" data-step-key="${esc(`${st.index}:${st.type}`)}">` +
+      (!isUser ? `<div class="simple-msg-head"><span class="simple-msg-who">${isErr ? 'Error' : 'Assistant'}</span><span class="spacer"></span>${timeStr}</div>` : '') +
+      (bodyHtml ? `<div class="simple-msg-body">${bodyHtml}</div>` : '') +
+      mediaHtml +
+      askCardsHtml +
+      (isUser ? `<div class="simple-msg-foot">${timeStr}</div>` : '') +
+      `</article>`
+    );
+  }
+
   function renderSessionStepsSlot(container) {
     const slot = container.querySelector('#sess-steps-slot');
     if (!slot) return;
@@ -1135,6 +1333,68 @@
       if (cnt) cnt.textContent = 'live PTY';
       slot.innerHTML = inlinePtyHtml;
       ensureInlinePtyPoll(activePty);
+      return;
+    }
+
+    if (isSimpleMode()) {
+      const entries = buildSimpleChatEntries(state.sessionAllSteps);
+      const limit = Math.max(60, state.sessionRenderLimit || 60);
+      const startIdx = Math.max(0, entries.length - limit);
+      const visibleEntries = entries.slice(startIdx);
+      const hiddenEarlier = startIdx;
+
+      const earlierTranscriptBtn = state.sessionOffset > 0
+        ? `<button type="button" class="btn-ghost load-earlier-btn" id="sess-load-earlier">${loadingEarlierSteps ? 'Loading…' : `Load earlier messages (${state.sessionOffset} older steps)`}</button>`
+        : '';
+      const showMoreWinBtn = hiddenEarlier > 0
+        ? `<button type="button" class="btn-ghost load-earlier-btn" id="sess-show-more-window">Show ${Math.min(60, hiddenEarlier)} earlier messages (${hiddenEarlier} hidden)</button>`
+        : '';
+
+      const activeRun = state.activeStreamRun;
+      let streamCardHtml = '';
+      if (
+        activeRun &&
+        activeRun.kind === 'chat' &&
+        (!activeRun.conversationId || activeRun.conversationId === snap.sessionId)
+      ) {
+        const sMd = activeRun.text
+          ? renderMarkdown(activeRun.text)
+          : `<div class="btw-thinking-line"><span class="state-dot working"></span><span class="activity-shimmer">${esc(activeRun.activeTool ? `Running ${activeRun.activeTool}…` : 'Working…')}</span></div>`;
+        const sErr = activeRun.error ? `<div class="step-error-box mono">${esc(activeRun.error)}</div>` : '';
+        streamCardHtml =
+          `<article id="live-stream-card" class="simple-msg is-assistant live-stream-card">` +
+          `<div class="simple-msg-head"><span class="badge ${activeRun.running ? 'live' : 'done'}">${activeRun.running ? 'Streaming' : 'Done'}</span><span class="spacer"></span>${activeRun.running ? `<button type="button" class="btn-ghost sm" data-stop-stream="${esc(activeRun.runId)}">Stop</button>` : ''}</div>` +
+          `<div class="simple-msg-body">${sMd}${sErr}</div>` +
+          `</article>`;
+      }
+
+      const workingBar = snap.status === 'working' && (snap.liveFocus?.text || snap.activity)
+        ? `<div class="simple-working-bar"><span class="state-dot working"></span><span class="activity-shimmer">${esc(snap.liveFocus?.text || snap.activity)}</span></div>`
+        : '';
+
+      const mainEl = document.querySelector('.main-content');
+      const wasConvChanged = lastSimpleScrollConvId !== snap.sessionId;
+      const hadNewEntry = entries.length > lastSimpleEntryCount;
+      const nearBottom = !mainEl || (mainEl.scrollHeight - mainEl.scrollTop - mainEl.clientHeight < 180);
+
+      slot.innerHTML =
+        inlinePtyHtml +
+        `<div class="simple-chat-list">` +
+        (hiddenEarlier > 0 ? showMoreWinBtn : earlierTranscriptBtn) +
+        (visibleEntries.map((en) => renderSimpleChatItem(en, snap.sessionId)).join('') ||
+          (!streamCardHtml ? `<div class="card muted" style="text-align:center;padding:28px">No messages yet. Type or speak a command below.</div>` : '')) +
+        streamCardHtml +
+        workingBar +
+        `</div>`;
+      ensureInlinePtyPoll(activePty);
+
+      if (mainEl && (wasConvChanged || (hadNewEntry && nearBottom))) {
+        requestAnimationFrame(() => {
+          mainEl.scrollTop = mainEl.scrollHeight;
+        });
+      }
+      lastSimpleScrollConvId = snap.sessionId;
+      lastSimpleEntryCount = entries.length;
       return;
     }
 
@@ -1250,6 +1510,7 @@
         `</label>` +
         `</div>` +
         `</div>` +
+        `<div id="sess-simple-bar" class="simple-sidebar-strip hidden"></div>` +
         `<div id="sess-list-slot" class="sessions-list"></div>` +
         `</aside>` +
         `<div class="sessions-detail">` +
@@ -1356,6 +1617,18 @@
           container.__ssSessAction?.({ type: 'openUsage' });
           return;
         }
+        const openVoiceBtn = e.target.closest('[data-open-voice]');
+        if (openVoiceBtn) {
+          e.stopPropagation();
+          container.__ssSessAction?.({ type: 'openVoice' });
+          return;
+        }
+        const switchDetBtn = e.target.closest('[data-switch-detailed]');
+        if (switchDetBtn) {
+          e.stopPropagation();
+          container.__ssSessAction?.({ type: 'setViewMode', mode: 'detailed' });
+          return;
+        }
         const focusPtyBtn = e.target.closest('[data-focus-pty]');
         if (focusPtyBtn) {
           e.stopPropagation();
@@ -1408,6 +1681,18 @@
         if (openUsageBtn) {
           e.stopPropagation();
           container.__ssSessAction?.({ type: 'openUsage' });
+          return;
+        }
+        const openVoiceBtn = e.target.closest('[data-open-voice]');
+        if (openVoiceBtn) {
+          e.stopPropagation();
+          container.__ssSessAction?.({ type: 'openVoice' });
+          return;
+        }
+        const switchDetBtn = e.target.closest('[data-switch-detailed]');
+        if (switchDetBtn) {
+          e.stopPropagation();
+          container.__ssSessAction?.({ type: 'setViewMode', mode: 'detailed' });
           return;
         }
         const focusPtyBtn = e.target.closest('[data-focus-pty]');

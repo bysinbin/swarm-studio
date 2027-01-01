@@ -1735,6 +1735,7 @@
     fetchModelUsage,
     fmtCtxTok,
     focusAgyPty,
+    getLoadedModels: () => agyModelsList.slice(),
     initAgyExtras,
     isAgyModalOpen,
     loadAgyModels,

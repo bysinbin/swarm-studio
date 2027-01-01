@@ -71,12 +71,14 @@
 
   const LS_THEME = 'swarm-studio.theme';
   const LS_SCHEME = 'swarm-studio.scheme';
+  const LS_VIEW_MODE = 'swarm-studio.viewMode';
   const LS_SWARM = 'swarm-studio.lastSwarm';
   const LS_INCLUDE_CHATS = 'swarm-studio.includeChats';
   const LS_GROUP_PROJECTS = 'swarm-studio.groupProjects';
 
   const VALID_THEMES = new Set(THEMES.map((t) => t.id));
   const VALID_SCHEMES = new Set(['dark', 'light', 'auto']);
+  const VALID_VIEW_MODES = new Set(['simple', 'detailed']);
 
   const rawSearch =
     (typeof window.__ANTIGRAVITY_SIDECAR_SEARCH__ === 'string' &&
@@ -86,13 +88,17 @@
   const urlParams = new URLSearchParams(rawSearch);
   const savedTheme = urlParams.get('theme') || safeGet(LS_THEME) || 'obsidian';
   const savedScheme = urlParams.get('scheme') || safeGet(LS_SCHEME) || 'dark';
+  const savedViewMode = urlParams.get('view') || safeGet(LS_VIEW_MODE) || 'detailed';
+  const initialTab = ['overview', 'hierarchy', 'board', 'graph', 'timeline', 'sessions'].includes(urlParams.get('tab'))
+    ? urlParams.get('tab')
+    : 'overview';
 
   const state = {
     theme: VALID_THEMES.has(savedTheme) ? savedTheme : 'obsidian',
     scheme: VALID_SCHEMES.has(savedScheme) ? savedScheme : 'dark',
-    tab: ['overview', 'hierarchy', 'board', 'graph', 'timeline', 'sessions'].includes(urlParams.get('tab'))
-      ? urlParams.get('tab')
-      : 'overview',
+    viewMode: VALID_VIEW_MODES.has(savedViewMode) ? savedViewMode : 'detailed',
+    lastDetailedTab: initialTab,
+    tab: initialTab,
     activeKind: urlParams.get('sessionId') ? 'session' : (urlParams.get('swarmId') ? 'swarm' : 'auto'),
     swarmId: urlParams.get('swarmId') || '',
     swarms: [],
@@ -208,6 +214,18 @@
     const meta = THEMES.find((t) => t.id === state.theme);
     if (dot && meta) dot.style.background = meta.dot;
     emit('theme');
+  }
+
+  function applyViewMode(mode = state.viewMode) {
+    if (VALID_VIEW_MODES.has(mode)) state.viewMode = mode;
+    safeSet(LS_VIEW_MODE, state.viewMode);
+    document.documentElement.dataset.viewMode = state.viewMode;
+    document.querySelectorAll('[data-view-mode-opt]').forEach((btn) => {
+      const active = btn.dataset.viewModeOpt === state.viewMode;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
+    emit('viewMode');
   }
 
   function getLastSwarmId() {
@@ -378,6 +396,7 @@
     subscribe,
     emit,
     applyTheme,
+    applyViewMode,
     getLastSwarmId,
     setLastSwarmId,
     setIncludeConversations,

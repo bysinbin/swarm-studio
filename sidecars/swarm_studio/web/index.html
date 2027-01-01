@@ -77,6 +77,11 @@
             <span class="kpi-chip head mono" title="Latest board sequence"><strong id="kpi-head">#0</strong></span>
           </div>
 
+          <div id="view-mode-toggle" class="view-mode-pill" role="group" aria-label="View density mode" title="Switch Simple / Detailed view (V)">
+            <button type="button" class="seg-btn" data-view-mode-opt="simple" aria-pressed="false" title="Simple view (V)">Simple</button>
+            <button type="button" class="seg-btn active" data-view-mode-opt="detailed" aria-pressed="true" title="Detailed view (V)">Detailed</button>
+          </div>
+
           <div id="prism-scheme-toggle" class="prism-scheme-pill hidden" role="group" aria-label="Quick color mode">
             <button type="button" class="seg-btn" data-scheme-opt="dark" title="Dark mode">
               <svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M13 10.1A5.5 5.5 0 0 1 5.9 3a5.5 5.5 0 1 0 7.1 7.1Z"/></svg>
@@ -155,6 +160,12 @@
           <button id="agy-pty-btn" type="button" class="btn-ghost sm agy-top-btn hidden" title="Interactive agy PTY Terminal (/btw & all slash commands)">
             <svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="m3 4.5 3.5 3.5L3 11.5M8 11.5h5"/></svg>
             <span>agy PTY</span>
+          </button>
+
+          <button id="voice-btn" type="button" class="btn-ghost sm voice-top-btn" title="Voice Assistant (Alt+Space)" aria-label="Voice Assistant">
+            <svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="1.8" width="5" height="8" rx="2.5"/><path d="M3.2 7.8a4.8 4.8 0 0 0 9.6 0M8 12.6v2M5.8 14.6h4.4"/></svg>
+            <span class="voice-btn-lbl">Voice</span>
+            <span id="voice-btn-dot" class="voice-live-dot hidden" aria-hidden="true"></span>
           </button>
 
           <button id="new-chat-btn" type="button" class="icon-btn" title="New conversation (N)" aria-label="New conversation">
@@ -290,6 +301,77 @@
       </div>
     </aside>
 
+    <!-- Voice Assistant Floating Panel (Alt+Space) -->
+    <aside id="voice-assistant-panel" class="voice-panel hidden" role="dialog" aria-label="Voice Assistant">
+      <div class="va-head">
+        <div class="va-head-left">
+          <svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="1.8" width="5" height="8" rx="2.5"/><path d="M3.2 7.8a4.8 4.8 0 0 0 9.6 0M8 12.6v2M5.8 14.6h4.4"/></svg>
+          <span class="va-title">Voice Assistant</span>
+        </div>
+        <div class="va-head-actions">
+          <button id="va-lang-btn" type="button" class="btn-ghost sm mono" style="height:22px;padding:0 7px;font-size:10px" title="Switch language TR / EN">TR</button>
+          <button id="va-tts-btn" type="button" class="icon-btn active" style="width:24px;height:24px" title="Toggle spoken replies" aria-label="Toggle spoken replies">
+            <svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 6.2h2.6L8.5 3v10L5.1 9.8H2.5Z"/><path d="M11 5.6a3.4 3.4 0 0 1 0 4.8M12.8 3.9a5.8 5.8 0 0 1 0 8.2"/></svg>
+          </button>
+          <button id="va-auto-btn" type="button" class="btn-ghost sm" style="height:22px;padding:0 7px;font-size:10px" title="Auto-run after 3s countdown">Oto 3s</button>
+          <button id="va-close-btn" type="button" class="icon-btn" style="width:24px;height:24px" aria-label="Close Voice Assistant">
+            <svg class="icon-xs" viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="va-body">
+        <div id="va-compat-note" class="va-compat-note hidden"></div>
+
+        <div id="va-orb-wrap" class="va-orb-wrap">
+          <button id="va-orb-btn" type="button" class="va-orb-btn" aria-label="Start or stop voice listening" title="Click to speak (Alt+Space)">
+            <span class="va-bars" aria-hidden="true">
+              <span class="va-bar"></span>
+              <span class="va-bar"></span>
+              <span class="va-bar"></span>
+              <span class="va-bar"></span>
+              <span class="va-bar"></span>
+            </span>
+          </button>
+          <div id="va-status-text" class="va-status-text">Konuşmaya hazır</div>
+        </div>
+
+        <textarea id="va-transcript" class="va-transcript" rows="2" placeholder="Konuş veya komut yaz…"></textarea>
+
+        <div id="va-status-reply" class="va-status-reply hidden"></div>
+
+        <div id="va-plan-card" class="va-plan-card hidden">
+          <div class="va-action-pills" role="group" aria-label="Action type">
+            <button type="button" class="seg-btn" data-va-mode="new_task">New Task</button>
+            <button type="button" class="seg-btn" data-va-mode="send_current">Active Chat</button>
+            <button type="button" class="seg-btn" data-va-mode="btw">/btw</button>
+            <button type="button" class="seg-btn" data-va-mode="swarm">/swarm</button>
+          </div>
+          <div id="va-route-row" class="va-route-row">
+            <select id="va-project-select" class="sess-project-select" aria-label="Target project"></select>
+            <span id="va-matched-badge" class="badge done hidden" style="font-size:9.5px">Eşleşti</span>
+            <span id="va-model-badge" class="badge model mono" style="font-size:9.5px">Auto</span>
+          </div>
+          <div id="va-parsed-prompt" class="va-parsed-prompt"></div>
+          <div id="va-countdown" class="va-countdown hidden">
+            <div class="va-countdown-head">
+              <span id="va-countdown-label">3s içinde başlatılıyor…</span>
+              <button id="va-countdown-cancel" type="button" class="link-btn">Cancel</button>
+            </div>
+            <div class="va-countdown-track"><div id="va-countdown-fill" class="va-countdown-fill"></div></div>
+          </div>
+          <div class="va-plan-actions">
+            <button id="va-run-btn" type="button" class="send-btn" style="flex:1;height:28px;font-size:11.5px">Görevi Başlat</button>
+            <button id="va-to-composer-btn" type="button" class="btn-ghost sm" style="height:28px">To Composer</button>
+            <button id="va-clear-btn" type="button" class="btn-ghost sm" style="height:28px">Clear</button>
+          </div>
+        </div>
+
+        <div id="va-examples" class="va-examples"></div>
+        <div id="va-history" class="va-history hidden"></div>
+      </div>
+    </aside>
+
     <!-- Pinned Direct Message Composer -->
     <footer class="composer" id="composer">
       <div id="slash-popover" class="slash-palette hidden" role="listbox" aria-label="Slash commands and skills"></div>
@@ -304,6 +386,9 @@
           <svg class="icon-sm" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.2 7.4 7.7 12.9a3.1 3.1 0 0 1-4.4-4.4l6.2-6.2a2.1 2.1 0 0 1 3 3l-6 6a1.1 1.1 0 0 1-1.5-1.5l5.4-5.4"/></svg>
         </button>
         <input id="composer-file-input" type="file" multiple class="hidden" aria-hidden="true">
+        <button id="composer-mic-btn" type="button" class="icon-btn composer-mic-btn" title="Voice dictation into composer" aria-label="Voice dictation">
+          <svg class="icon-sm" viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="1.8" width="5" height="8" rx="2.5"/><path d="M3.2 7.8a4.8 4.8 0 0 0 9.6 0M8 12.6v2M5.8 14.6h4.4"/></svg>
+        </button>
         <textarea id="composer-input" class="composer-input" rows="1" placeholder="Message @coordinator… (type / for commands & skills)" aria-label="Direct message text"></textarea>
         <div class="composer-model-wrap" id="composer-model-wrap">
           <input type="hidden" id="composer-model" value="">
@@ -581,6 +666,7 @@
   <script src="/js/sessions.js"></script>
   <script src="/js/session_views.js"></script>
   <script src="/js/agy.js"></script>
+  <script src="/js/voice.js"></script>
   <script src="/js/app.js"></script>
 </body>
 </html>
