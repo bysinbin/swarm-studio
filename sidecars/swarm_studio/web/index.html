@@ -675,28 +675,8 @@
       </div>
 
       <div class="nc-form" style="gap:14px">
-        <div class="auth-section">
-          <div class="auth-section-title">Network Access</div>
-          <label class="nc-check">
-            <input id="auth-lan-toggle" type="checkbox">
-            <span>Enable External / LAN Access (<code>0.0.0.0</code>)</span>
-          </label>
-          <label class="nc-check">
-            <input id="auth-local-toggle" type="checkbox">
-            <span>Require Login on Localhost (<code>127.0.0.1</code>)</span>
-          </label>
-          <div style="display:flex;align-items:center;gap:8px;margin-top:4px">
-            <button id="auth-save-net-btn" type="button" class="btn-ghost sm">Save Network Settings</button>
-            <span id="auth-net-note" class="muted" style="font-size:11px"></span>
-          </div>
-          <div id="auth-urls-box" class="auth-url-list hidden"></div>
-          <div class="auth-tip-box">
-            <strong>Tip:</strong> For access outside your home network, use <strong>Tailscale</strong> or a <strong>Cloudflare Tunnel</strong> with HTTPS in front of port <code>4789</code>. Any request via proxy/tunnel or LAN always requires login.
-          </div>
-        </div>
-
         <form id="auth-creds-form" class="auth-section">
-          <div class="auth-section-title">Login Credentials</div>
+          <div class="auth-section-title">1. Login Credentials</div>
           <div class="nc-row-2">
             <label class="nc-field">
               <span>Username</span>
@@ -718,10 +698,31 @@
             </label>
           </div>
           <div style="display:flex;align-items:center;gap:8px">
-            <button id="auth-save-creds-btn" type="submit" class="send-btn" style="height:30px;font-size:11.5px">Save Password</button>
+            <button id="auth-save-creds-btn" type="submit" class="send-btn" style="height:30px;font-size:11.5px">Save Password &amp; Enable Login</button>
             <span id="auth-creds-note" class="muted" style="font-size:11px"></span>
           </div>
         </form>
+
+        <div class="auth-section">
+          <div class="auth-section-title">2. Network Access (LAN / VPN)</div>
+          <label class="nc-check">
+            <input id="auth-lan-toggle" type="checkbox">
+            <span>Enable External / LAN / VPN Access (<code>0.0.0.0</code>)</span>
+          </label>
+          <label class="nc-check">
+            <input id="auth-local-toggle" type="checkbox">
+            <span>Require Login on Localhost (<code>127.0.0.1</code>)</span>
+          </label>
+          <div style="display:flex;align-items:center;gap:8px;margin-top:4px">
+            <button id="auth-save-net-btn" type="button" class="btn-ghost sm">Save Network Settings</button>
+            <span id="auth-net-note" class="muted" style="font-size:11px"></span>
+          </div>
+          <div id="auth-urls-note" class="muted hidden" style="font-size:11px"></div>
+          <div id="auth-urls-box" class="auth-url-list hidden"></div>
+          <div class="auth-tip-box">
+            <strong>Tip:</strong> For access outside your home network, use <strong>Tailscale</strong> or a <strong>Cloudflare Tunnel</strong> with HTTPS in front of port <code>4789</code>. Any request via VPN, LAN, or proxy/tunnel always requires login.
+          </div>
+        </div>
 
         <div id="auth-session-actions" class="auth-footer-bar">
           <a id="auth-test-login-btn" href="/login" class="btn-ghost sm" style="text-decoration:none">Open /login</a>

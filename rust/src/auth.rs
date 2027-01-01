@@ -143,7 +143,7 @@ pub struct AuthConfig {
     pub session_secret_hex: String,
     #[serde(default = "default_token_version")]
     pub token_version: u64,
-    #[serde(default)]
+    #[serde(default = "default_listen_lan")]
     pub listen_lan: bool,
     #[serde(default)]
     pub require_local_auth: bool,
@@ -159,6 +159,10 @@ fn default_token_version() -> u64 {
     1
 }
 
+fn default_listen_lan() -> bool {
+    true
+}
+
 impl Default for AuthConfig {
     fn default() -> Self {
         Self {
@@ -168,7 +172,7 @@ impl Default for AuthConfig {
             pbkdf2_iters: DEFAULT_PBKDF2_ITERS,
             session_secret_hex: random_hex(32),
             token_version: 1,
-            listen_lan: false,
+            listen_lan: true,
             require_local_auth: false,
             updated_at: String::new(),
         }
@@ -489,11 +493,6 @@ impl AuthManager {
     ) -> Result<AuthConfigSnapshot, String> {
         let mut g = self.inner.lock().unwrap();
         if let Some(want_lan) = listen_lan {
-            if want_lan && !g.config.is_configured() && g.cli_token.is_empty() {
-                return Err(
-                    "Set a username and password before enabling external LAN access.".into(),
-                );
-            }
             g.config.listen_lan = want_lan;
         }
         if let Some(req_local) = require_local_auth {
@@ -1024,5 +1023,25 @@ mod tests {
         let mut h_host = HeaderMap::new();
         h_host.insert(header::HOST, HeaderValue::from_static("swarm.example.com"));
         assert!(!is_strict_local_request(local_peer, &h_host));
+    }
+
+    #[test]
+    fn default_unconfigured_is_fail_closed_for_lan_and_open_for_local() {
+        let tmp = std::env::temp_dir().join(format!("ss_default_test_{}.json", random_hex(6)));
+        let mgr = AuthManager::load_from_path_for_test(tmp.clone(), String::new());
+        assert!(mgr.snapshot().listen_lan);
+        assert!(!mgr.is_configured());
+
+        let local_peer: SocketAddr = "127.0.0.1:54321".parse().unwrap();
+        let lan_peer: SocketAddr = "192.168.50.10:54321".parse().unwrap();
+        let mut h_local = HeaderMap::new();
+        h_local.insert(header::HOST, HeaderValue::from_static("127.0.0.1:4789"));
+        assert!(!mgr.must_authenticate(local_peer, &h_local));
+        assert!(mgr.must_authenticate(lan_peer, &h_local));
+
+        let mut h_xff = h_local.clone();
+        h_xff.insert("x-forwarded-for", HeaderValue::from_static("10.8.0.5"));
+        assert!(mgr.must_authenticate(local_peer, &h_xff));
+        let _ = fs::remove_file(tmp);
     }
 }

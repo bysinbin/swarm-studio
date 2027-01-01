@@ -444,17 +444,52 @@ async fn h_auth_setup(
         .or_else(|| body.get("newPassword"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
+    let enable_lan_opt = body.get("enableLan").and_then(|v| v.as_bool());
     match st.auth.set_credentials(username, new_pw) {
         Ok(saved_user) => {
+            if let Some(enable_lan) = enable_lan_opt {
+                let _ = st.auth.update_network_settings(Some(enable_lan), None);
+            }
+            let updated_snap = st.auth.snapshot();
+            let cur_host = st.bound_host.lock().unwrap().clone();
+            let desired_host = if updated_snap.listen_lan {
+                "0.0.0.0"
+            } else {
+                "127.0.0.1"
+            }
+            .to_string();
+            let rebinding = desired_host != cur_host && (enable_lan_opt.is_some() || updated_snap.listen_lan);
+            if rebinding {
+                let tx = st.host_tx.clone();
+                let next_host = desired_host.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+                    let _ = tx.send(next_host);
+                });
+            }
+            let lan_urls = compute_lan_urls(st.port);
             let (cookie_hdr, exp) =
                 st.auth.issue_session_cookie(&saved_user, true, is_https_request(&headers));
-            Response::builder()
+            let mut builder = Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
                 .header(header::CACHE_CONTROL, "no-store")
-                .header(header::SET_COOKIE, cookie_hdr)
+                .header(header::SET_COOKIE, cookie_hdr);
+            if rebinding {
+                builder = builder.header(header::CONNECTION, "close");
+            }
+            builder
                 .body(Body::from(
-                    json!({ "ok": true, "username": saved_user, "expiresAt": exp }).to_string(),
+                    json!({
+                        "ok": true,
+                        "username": saved_user,
+                        "expiresAt": exp,
+                        "listenLan": updated_snap.listen_lan,
+                        "boundHost": desired_host,
+                        "rebinding": rebinding,
+                        "lanUrls": lan_urls,
+                    })
+                    .to_string(),
                 ))
                 .unwrap()
         }
@@ -1138,14 +1173,14 @@ fn main() {
     let snap = auth.snapshot();
     let initial_host = if args.host_explicit {
         args.host.clone()
-    } else if snap.listen_lan && (snap.auth_configured || snap.has_token) {
+    } else if snap.listen_lan {
         "0.0.0.0".into()
     } else {
         "127.0.0.1".into()
     };
 
     let exposed = !is_loopback(&initial_host);
-    if exposed && !auth.is_configured() && !auth.has_token() {
+    if args.lan && !auth.is_configured() && !auth.has_token() {
         let mut rnd = [0u8; 16];
         rand::thread_rng().fill_bytes(&mut rnd);
         let bootstrap: String = rnd.iter().map(|b| format!("{:02x}", b)).collect();

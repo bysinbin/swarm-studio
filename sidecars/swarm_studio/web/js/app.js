@@ -1667,6 +1667,7 @@
     const lanChk = $('auth-lan-toggle');
     const locChk = $('auth-local-toggle');
     const urlsBox = $('auth-urls-box');
+    const urlsNote = $('auth-urls-note');
     const userInp = $('auth-username');
     const curWrap = $('auth-cur-pw-wrap');
     const curInp = $('auth-cur-pw');
@@ -1694,6 +1695,12 @@
     if (urlsBox) {
       const urls = Array.isArray(status.lanUrls) ? status.lanUrls : [];
       if (lanOn && urls.length) {
+        if (urlsNote) {
+          urlsNote.classList.remove('hidden');
+          urlsNote.textContent = status.authConfigured
+            ? 'VPN / LAN URLs (login active):'
+            : 'Listening on 0.0.0.0 — locked externally until you save a password above.';
+        }
         urlsBox.classList.remove('hidden');
         urlsBox.innerHTML = urls.map((u) => (
           `<div class="auth-url-row">` +
@@ -1707,6 +1714,10 @@
           });
         });
       } else {
+        if (urlsNote) {
+          urlsNote.classList.add('hidden');
+          urlsNote.textContent = '';
+        }
         urlsBox.classList.add('hidden');
         urlsBox.innerHTML = '';
       }
@@ -1786,14 +1797,26 @@
     }
     if (btn) btn.disabled = true;
     if (note) note.textContent = 'Hashing & saving…';
+    const enableLan = Boolean($('auth-lan-toggle')?.checked);
     try {
-      await apiPost('/api/auth/setup', { username, currentPassword, password: newPassword });
+      const res = await apiPost('/api/auth/setup', { username, currentPassword, password: newPassword, enableLan });
       if ($('auth-cur-pw')) $('auth-cur-pw').value = '';
       if ($('auth-new-pw')) $('auth-new-pw').value = '';
       if ($('auth-confirm-pw')) $('auth-confirm-pw').value = '';
-      await refreshAuthStatus();
-      await fetchRuntimeInfo();
-      if (note) note.textContent = 'Password saved.';
+      if (res?.rebinding) {
+        if (note) note.textContent = `Applying & re-binding to ${res.boundHost}…`;
+        await new Promise((r) => setTimeout(r, 650));
+      }
+      for (let i = 0; i < 4; i++) {
+        try {
+          await refreshAuthStatus();
+          await fetchRuntimeInfo();
+          break;
+        } catch {
+          await new Promise((r) => setTimeout(r, 350));
+        }
+      }
+      if (note) note.textContent = enableLan ? 'Password saved & LAN/VPN login enabled.' : 'Password saved.';
       showToast('Login credentials updated', 'ok');
     } catch (err) {
       if (note) note.textContent = err?.message || 'Failed to save password';
