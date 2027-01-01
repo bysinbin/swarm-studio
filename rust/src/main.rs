@@ -3,6 +3,7 @@
 
 mod agy_pty;
 mod agy_stream;
+mod auth;
 mod brain;
 mod bridge_client;
 mod session_engine;
@@ -11,9 +12,13 @@ mod tray;
 
 use agy_pty::{open_login_console, AgyManager};
 use agy_stream::AgyStreamManager;
+use auth::{
+    client_key_from_req, extract_cookie, is_https_request, is_strict_local_request,
+    render_login_html, AuthManager, SESSION_COOKIE_NAME,
+};
 use bridge_client::BridgeClient;
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Query, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -104,14 +109,25 @@ const STANDALONE_PRELOAD: &str = r#"(() => {
 
 #[derive(Clone)]
 struct AppState {
-    host: String,
     port: u16,
-    token: String,
-    lan_urls: Vec<String>,
+    auth: AuthManager,
+    bound_host: Arc<std::sync::Mutex<String>>,
+    host_tx: tokio::sync::watch::Sender<String>,
     web_dir: Option<PathBuf>,
     agy: AgyManager,
     streams: AgyStreamManager,
     bridge: BridgeClient,
+}
+
+fn compute_lan_urls(port: u16) -> Vec<String> {
+    local_ip_address::list_afinet_netifas()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(_, ip)| match ip {
+            std::net::IpAddr::V4(v4) if !v4.is_loopback() => Some(format!("http://{}:{}", v4, port)),
+            _ => None,
+        })
+        .collect()
 }
 
 impl AppState {
@@ -129,19 +145,30 @@ impl AppState {
 struct CliArgs {
     port: u16,
     host: String,
+    host_explicit: bool,
     lan: bool,
     token: String,
+    user: String,
+    password: String,
+    set_password: bool,
+    require_local_auth: bool,
     no_tray: bool,
     no_open: bool,
     web_dir: Option<PathBuf>,
 }
 
 fn parse_args() -> CliArgs {
+    let env_host = std::env::var("HOST").unwrap_or_default();
     let mut out = CliArgs {
         port: std::env::var("PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(4789),
-        host: std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".into()),
+        host: if env_host.is_empty() { "127.0.0.1".into() } else { env_host.clone() },
+        host_explicit: !env_host.is_empty(),
         lan: false,
         token: std::env::var("SWARM_STUDIO_TOKEN").unwrap_or_default(),
+        user: std::env::var("SWARM_STUDIO_USER").unwrap_or_default(),
+        password: std::env::var("SWARM_STUDIO_PASSWORD").unwrap_or_default(),
+        set_password: false,
+        require_local_auth: false,
         no_tray: false,
         no_open: false,
         web_dir: None,
@@ -152,13 +179,16 @@ fn parse_args() -> CliArgs {
         match args[i].as_str() {
             "--help" | "-h" => {
                 println!("Swarm Studio (Native Rust Edition)");
-                println!("Usage: swarm-studio.exe [--port 4789] [--host 127.0.0.1] [--lan] [--token X] [--no-tray] [--no-open] [--web-dir PATH]");
+                println!("Usage: swarm-studio.exe [--port 4789] [--host 127.0.0.1] [--lan] [--token X] [--user U] [--password P] [--set-password] [--require-local-auth] [--no-tray] [--no-open] [--web-dir PATH]");
                 std::process::exit(0);
             }
             "--lan" => {
                 out.lan = true;
                 out.host = "0.0.0.0".into();
+                out.host_explicit = true;
             }
+            "--set-password" => out.set_password = true,
+            "--require-local-auth" => out.require_local_auth = true,
             "--no-tray" => out.no_tray = true,
             "--no-open" => out.no_open = true,
             "--port" if i + 1 < args.len() => {
@@ -170,10 +200,19 @@ fn parse_args() -> CliArgs {
             "--host" if i + 1 < args.len() => {
                 i += 1;
                 out.host = args[i].clone();
+                out.host_explicit = true;
             }
             "--token" if i + 1 < args.len() => {
                 i += 1;
                 out.token = args[i].clone();
+            }
+            "--user" if i + 1 < args.len() => {
+                i += 1;
+                out.user = args[i].clone();
+            }
+            "--password" if i + 1 < args.len() => {
+                i += 1;
+                out.password = args[i].clone();
             }
             "--web-dir" if i + 1 < args.len() => {
                 i += 1;
@@ -190,72 +229,311 @@ fn is_loopback(host: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
-fn ct_eq(a: &str, b: &str) -> bool {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    if ab.is_empty() || ab.len() != bb.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in ab.iter().zip(bb.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-fn extract_cookie_token(headers: &HeaderMap) -> Option<String> {
-    let cookie = headers.get(header::COOKIE)?.to_str().ok()?;
-    for part in cookie.split(';') {
-        if let Some((k, v)) = part.split_once('=') {
-            if k.trim() == "ss_auth" {
-                return Some(v.trim().to_string());
-            }
-        }
-    }
-    None
-}
-
-async fn auth_middleware(State(st): State<Arc<AppState>>, req: Request, next: Next) -> Response {
-    if st.token.is_empty() {
-        return next.run(req).await;
-    }
+async fn auth_middleware(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    req: Request,
+    next: Next,
+) -> Response {
     let path = req.uri().path().to_string();
-    if path == "/favicon.svg" || path == "/manifest.webmanifest" {
+    if matches!(
+        path.as_str(),
+        "/login"
+            | "/api/auth/login"
+            | "/api/auth/logout"
+            | "/api/auth/status"
+            | "/favicon.svg"
+            | "/manifest.webmanifest"
+    ) {
         return next.run(req).await;
     }
-    if let Some(q) = req.uri().query() {
-        for pair in q.split('&') {
-            if let Some((k, v)) = pair.split_once('=') {
-                if k == "access" && ct_eq(v, &st.token) {
-                    let cookie = format!("ss_auth={}; HttpOnly; SameSite=Lax; Path=/", st.token);
-                    let mut resp = Redirect::to(if path.is_empty() { "/" } else { &path }).into_response();
-                    if let Ok(hv) = cookie.parse() {
-                        resp.headers_mut().insert(header::SET_COOKIE, hv);
-                    }
-                    return resp;
-                }
-            }
+
+    if !st.auth.must_authenticate(peer, req.headers()) {
+        return next.run(req).await;
+    }
+
+    if st.auth.authenticate_request(req.headers()).is_some() {
+        return next.run(req).await;
+    }
+
+    if path.starts_with("/api/") {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Unauthorized", "loginRequired": true })),
+        )
+            .into_response()
+    } else {
+        let target = if path == "/" && req.uri().query().is_none() {
+            "/login".to_string()
+        } else {
+            let full = match req.uri().query() {
+                Some(q) if !q.is_empty() => format!("{}?{}", path, q),
+                _ => path,
+            };
+            format!("/login?next={}", urlencoding_simple(&full))
+        };
+        Redirect::temporary(&target).into_response()
+    }
+}
+
+async fn h_login_page(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if st.auth.authenticate_request(&headers).is_some() {
+        return Redirect::temporary("/").into_response();
+    }
+    let snap = st.auth.snapshot();
+    let token_only = !snap.auth_configured && snap.has_token;
+    let html = render_login_html(snap.auth_configured, token_only);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("X-Frame-Options", "DENY")
+        .header("X-Content-Type-Options", "nosniff")
+        .body(Body::from(html))
+        .unwrap()
+}
+
+async fn h_auth_status(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let is_local = is_strict_local_request(peer, &headers);
+    let must_auth = st.auth.must_authenticate(peer, &headers);
+    let authed_user = st.auth.authenticate_request(&headers);
+    let authenticated = authed_user.is_some();
+    let snap = st.auth.snapshot();
+    let bound_host = st.bound_host.lock().unwrap().clone();
+    let lan_urls = compute_lan_urls(st.port);
+    let mut payload = json!({
+        "authSupported": true,
+        "authConfigured": snap.auth_configured,
+        "authRequired": must_auth,
+        "authenticated": authenticated,
+        "isLocal": is_local,
+    });
+    if authenticated || (is_local && !must_auth) {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("username".into(), json!(authed_user.unwrap_or(snap.username)));
+            obj.insert("requireLocalAuth".into(), json!(snap.require_local_auth));
+            obj.insert("listenLan".into(), json!(snap.listen_lan));
+            obj.insert("boundHost".into(), json!(bound_host));
+            obj.insert("port".into(), json!(st.port));
+            obj.insert("lanUrls".into(), json!(lan_urls));
+            obj.insert("hasToken".into(), json!(snap.has_token));
         }
     }
-    let bearer = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
-        .map(|s| s.trim());
-    let x_tok = req.headers().get("x-swarm-token").and_then(|v| v.to_str().ok()).map(|s| s.trim());
-    let c_tok = extract_cookie_token(req.headers());
-    let ok = bearer.map(|t| ct_eq(t, &st.token)).unwrap_or(false)
-        || x_tok.map(|t| ct_eq(t, &st.token)).unwrap_or(false)
-        || c_tok.as_deref().map(|t| ct_eq(t, &st.token)).unwrap_or(false);
-    if ok {
-        return next.run(req).await;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(payload.to_string()))
+        .unwrap()
+}
+
+async fn h_auth_login(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let key = client_key_from_req(peer, &headers);
+    if let Err(wait_secs) = st.auth.check_rate_limit(&key) {
+        return Response::builder()
+            .status(StatusCode::TOO_MANY_REQUESTS)
+            .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+            .header(header::CACHE_CONTROL, "no-store")
+            .header("Retry-After", wait_secs.to_string())
+            .body(Body::from(
+                json!({
+                    "ok": false,
+                    "error": format!("Too many failed attempts. Try again in {}s.", wait_secs)
+                })
+                .to_string(),
+            ))
+            .unwrap();
     }
-    if path.starts_with("/api/") {
-        (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Unauthorized: access token required" }))).into_response()
-    } else {
-        let html = r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Swarm Studio — Access</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0b0c0f;color:#e2e8f0;font-family:Inter,system-ui,sans-serif;padding:20px}.box{width:min(380px,100%);background:#141926;border:1px solid rgba(255,255,255,.12);border-radius:16px;padding:24px;box-shadow:0 20px 50px rgba(0,0,0,.45)}h1{margin:0 0 8px;font-size:18px}p{margin:0 0 16px;font-size:13px;color:#94a3b8}input{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:10px;border:1px solid rgba(255,255,255,.16);background:#0b0c0f;color:#fff;font-size:13px;margin-bottom:10px}button{width:100%;padding:10px;border:0;border-radius:10px;background:linear-gradient(135deg,#8b5cf6,#38bdf8);color:#fff;font-weight:600;cursor:pointer;font-size:13px}</style></head><body><form class="box" method="GET" action="/"><h1>Swarm Studio</h1><p>Enter the access token printed in your terminal to unlock this session.</p><input type="password" name="access" placeholder="Access token" autocomplete="off" autofocus required><button type="submit">Unlock</button></form></body></html>"#;
-        (StatusCode::UNAUTHORIZED, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response()
+
+    let remember = body.get("remember").and_then(|v| v.as_bool()).unwrap_or(false);
+    let is_https = is_https_request(&headers);
+    let snap = st.auth.snapshot();
+
+    if let Some(tok) = body.get("token").and_then(|v| v.as_str()) {
+        if !tok.trim().is_empty() && st.auth.verify_api_token(tok) {
+            st.auth.clear_login_failures(&key);
+            let (cookie_hdr, exp) = st.auth.issue_session_cookie("token", remember, is_https);
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+                .header(header::CACHE_CONTROL, "no-store")
+                .header(header::SET_COOKIE, cookie_hdr)
+                .body(Body::from(json!({ "ok": true, "username": "token", "expiresAt": exp }).to_string()))
+                .unwrap();
+        }
+    }
+
+    if !snap.auth_configured {
+        return json_status(
+            403,
+            json!({ "ok": false, "error": "No username/password configured yet. Set one locally on http://127.0.0.1:4789." }),
+        );
+    }
+
+    let username = body.get("username").and_then(|v| v.as_str()).unwrap_or("");
+    let password = body.get("password").and_then(|v| v.as_str()).unwrap_or("");
+    if !st.auth.verify_credentials(username, password) {
+        st.auth.record_login_failure(&key);
+        return json_status(401, json!({ "ok": false, "error": "Invalid username or password." }));
+    }
+
+    st.auth.clear_login_failures(&key);
+    let (cookie_hdr, exp) = st.auth.issue_session_cookie(&snap.username, remember, is_https);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::SET_COOKIE, cookie_hdr)
+        .body(Body::from(
+            json!({ "ok": true, "username": snap.username, "expiresAt": exp }).to_string(),
+        ))
+        .unwrap()
+}
+
+async fn h_auth_logout(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(cookie_val) = extract_cookie(&headers, SESSION_COOKIE_NAME) {
+        st.auth.revoke_cookie(&cookie_val);
+    }
+    let clear_hdr = AuthManager::clear_session_cookie(is_https_request(&headers));
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::SET_COOKIE, clear_hdr)
+        .body(Body::from(json!({ "ok": true }).to_string()))
+        .unwrap()
+}
+
+async fn h_auth_setup(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let is_local = is_strict_local_request(peer, &headers);
+    let must_auth = st.auth.must_authenticate(peer, &headers);
+    let authed = st.auth.authenticate_request(&headers).is_some();
+    if !((is_local && !must_auth) || authed) {
+        return json_status(401, json!({ "ok": false, "error": "Unauthorized" }));
+    }
+    let snap = st.auth.snapshot();
+    if snap.auth_configured && (!is_local || snap.require_local_auth) {
+        let cur_pw = body.get("currentPassword").and_then(|v| v.as_str()).unwrap_or("");
+        if !st.auth.verify_credentials(&snap.username, cur_pw) {
+            return json_status(403, json!({ "ok": false, "error": "Current password is incorrect." }));
+        }
+    }
+    let username = body.get("username").and_then(|v| v.as_str()).unwrap_or("");
+    let new_pw = body
+        .get("password")
+        .or_else(|| body.get("newPassword"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    match st.auth.set_credentials(username, new_pw) {
+        Ok(saved_user) => {
+            let (cookie_hdr, exp) =
+                st.auth.issue_session_cookie(&saved_user, true, is_https_request(&headers));
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+                .header(header::CACHE_CONTROL, "no-store")
+                .header(header::SET_COOKIE, cookie_hdr)
+                .body(Body::from(
+                    json!({ "ok": true, "username": saved_user, "expiresAt": exp }).to_string(),
+                ))
+                .unwrap()
+        }
+        Err(e) => json_status(400, json!({ "ok": false, "error": e })),
+    }
+}
+
+async fn h_auth_settings(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let is_local = is_strict_local_request(peer, &headers);
+    let must_auth = st.auth.must_authenticate(peer, &headers);
+    let authed = st.auth.authenticate_request(&headers).is_some();
+    if !((is_local && !must_auth) || authed) {
+        return json_status(401, json!({ "ok": false, "error": "Unauthorized" }));
+    }
+    let listen_lan = body.get("listenLan").and_then(|v| v.as_bool());
+    let require_local = body.get("requireLocalAuth").and_then(|v| v.as_bool());
+    match st.auth.update_network_settings(listen_lan, require_local) {
+        Ok(snap) => {
+            let cur_host = st.bound_host.lock().unwrap().clone();
+            let desired_host = if snap.listen_lan { "0.0.0.0" } else { "127.0.0.1" }.to_string();
+            let rebinding = listen_lan.is_some() && desired_host != cur_host;
+            if rebinding {
+                let tx = st.host_tx.clone();
+                let next_host = desired_host.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+                    let _ = tx.send(next_host);
+                });
+            }
+            let lan_urls = compute_lan_urls(st.port);
+            let payload = json!({
+                "ok": true,
+                "listenLan": snap.listen_lan,
+                "requireLocalAuth": snap.require_local_auth,
+                "boundHost": desired_host,
+                "rebinding": rebinding,
+                "lanUrls": lan_urls,
+            });
+            let mut builder = Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+                .header(header::CACHE_CONTROL, "no-store");
+            if rebinding {
+                builder = builder.header(header::CONNECTION, "close");
+            }
+            builder.body(Body::from(payload.to_string())).unwrap()
+        }
+        Err(e) => json_status(400, json!({ "ok": false, "error": e })),
+    }
+}
+
+async fn h_auth_revoke_all(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let is_local = is_strict_local_request(peer, &headers);
+    let must_auth = st.auth.must_authenticate(peer, &headers);
+    let authed = st.auth.authenticate_request(&headers).is_some();
+    if !((is_local && !must_auth) || authed) {
+        return json_status(401, json!({ "ok": false, "error": "Unauthorized" }));
+    }
+    match st.auth.revoke_all_sessions() {
+        Ok(()) => {
+            let clear_hdr = AuthManager::clear_session_cookie(is_https_request(&headers));
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+                .header(header::CACHE_CONTROL, "no-store")
+                .header(header::SET_COOKIE, clear_hdr)
+                .body(Body::from(json!({ "ok": true }).to_string()))
+                .unwrap()
+        }
+        Err(e) => json_status(500, json!({ "ok": false, "error": e })),
     }
 }
 
@@ -278,6 +556,9 @@ async fn h_health(State(st): State<Arc<AppState>>) -> Json<Value> {
         && !std::env::var("ANTIGRAVITY_EXECUTABLE_DATA_DIR").unwrap_or_default().is_empty();
     let bridge_connected = st.bridge.is_connected();
     let agy_bin = find_agy_binary();
+    let auth_snap = st.auth.snapshot();
+    let bound_host = st.bound_host.lock().unwrap().clone();
+    let lan_urls = compute_lan_urls(st.port);
     Json(json!({
         "ok": true,
         "engine": "rust",
@@ -293,10 +574,15 @@ async fn h_health(State(st): State<Arc<AppState>>) -> Json<Value> {
         "agyPty": true,
         "agyInstalled": agy_bin.is_some(),
         "agyBinary": agy_bin.map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
-        "host": st.host,
+        "host": bound_host,
+        "boundHost": bound_host,
         "port": st.port,
-        "lanUrls": st.lan_urls,
-        "authRequired": !st.token.is_empty(),
+        "lanUrls": lan_urls,
+        "authSupported": true,
+        "authConfigured": auth_snap.auth_configured,
+        "listenLan": auth_snap.listen_lan,
+        "requireLocalAuth": auth_snap.require_local_auth,
+        "authRequired": auth_snap.auth_configured || auth_snap.has_token,
         "appDataDirs": find_app_data_dirs().into_iter().map(|p| p.to_string_lossy().to_string()).collect::<Vec<_>>(),
         "time": chrono::Utc::now().to_rfc3339(),
     }))
@@ -672,6 +958,13 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/js/agy.js", get({ let s = state.clone(); move || { let s = s.clone(); async move { text_resp("application/javascript; charset=utf-8", s.read_asset("js/agy.js", ASSET_AGY_JS)) } } }))
         .route("/js/voice.js", get({ let s = state.clone(); move || { let s = s.clone(); async move { text_resp("application/javascript; charset=utf-8", s.read_asset("js/voice.js", ASSET_VOICE_JS)) } } }))
         .route("/js/app.js", get({ let s = state.clone(); move || { let s = s.clone(); async move { text_resp("application/javascript; charset=utf-8", s.read_asset("js/app.js", ASSET_APP_JS)) } } }))
+        .route("/login", get(h_login_page))
+        .route("/api/auth/status", get(h_auth_status))
+        .route("/api/auth/login", post(h_auth_login))
+        .route("/api/auth/logout", post(h_auth_logout))
+        .route("/api/auth/setup", post(h_auth_setup))
+        .route("/api/auth/settings", post(h_auth_settings))
+        .route("/api/auth/revoke-all", post(h_auth_revoke_all))
         .route("/api/health", get(h_health))
         .route("/api/swarms", get(h_swarms))
         .route("/api/swarm", get(h_swarm))
@@ -714,75 +1007,182 @@ fn build_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
+async fn run_dynamic_server(
+    state: Arc<AppState>,
+    mut host_rx: tokio::sync::watch::Receiver<String>,
+    agy_shutdown: AgyManager,
+    allow_ctrl_c: bool,
+) {
+    let mut current_host = host_rx.borrow().clone();
+    loop {
+        let bind_addr: SocketAddr = format!("{}:{}", current_host, state.port)
+            .parse()
+            .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], state.port)));
+
+        let mut listener_opt = None;
+        for attempt in 0..5 {
+            match tokio::net::TcpListener::bind(bind_addr).await {
+                Ok(l) => {
+                    listener_opt = Some(l);
+                    break;
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[swarm-studio-rs] Bind {} failed (attempt {}): {}",
+                        bind_addr,
+                        attempt + 1,
+                        e
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }
+        }
+        let listener = match listener_opt {
+            Some(l) => l,
+            None if current_host != "127.0.0.1" => {
+                eprintln!("[swarm-studio-rs] Falling back to 127.0.0.1:{}", state.port);
+                current_host = "127.0.0.1".into();
+                *state.bound_host.lock().unwrap() = current_host.clone();
+                match tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], state.port))).await {
+                    Ok(l) => l,
+                    Err(e) => panic!("Fallback bind failed: {}", e),
+                }
+            }
+            None => panic!("Failed to bind {}:{}", current_host, state.port),
+        };
+        *state.bound_host.lock().unwrap() = current_host.clone();
+        println!("[swarm-studio-rs] Listening on http://{}:{}", current_host, state.port);
+
+        let app = build_router(state.clone());
+        let (shut_tx, shut_rx) = tokio::sync::oneshot::channel::<()>();
+        let srv_handle = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = shut_rx.await;
+            })
+            .await;
+        });
+
+        let mut exit_now = false;
+        if allow_ctrl_c {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    exit_now = true;
+                }
+                changed = host_rx.changed() => {
+                    if changed.is_ok() {
+                        current_host = host_rx.borrow().clone();
+                    } else {
+                        exit_now = true;
+                    }
+                }
+            }
+        } else {
+            if host_rx.changed().await.is_ok() {
+                current_host = host_rx.borrow().clone();
+            } else {
+                exit_now = true;
+            }
+        }
+
+        let _ = shut_tx.send(());
+        let mut srv_handle = srv_handle;
+        tokio::select! {
+            _ = &mut srv_handle => {}
+            _ = tokio::time::sleep(std::time::Duration::from_millis(350)) => {
+                srv_handle.abort();
+            }
+        }
+        if exit_now {
+            agy_shutdown.stop_all();
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
 fn main() {
     let args = parse_args();
-    let exposed = !is_loopback(&args.host);
-    let token = if !args.token.is_empty() {
-        args.token
-    } else if exposed {
+    let auth = AuthManager::load_or_init(args.token.clone());
+
+    if !args.password.is_empty() {
+        let user = if !args.user.trim().is_empty() {
+            args.user.clone()
+        } else {
+            let existing = auth.snapshot().username;
+            if existing.is_empty() { "admin".into() } else { existing }
+        };
+        if let Err(e) = auth.set_credentials(&user, &args.password) {
+            eprintln!("[swarm-studio-rs] Failed to set credentials: {}", e);
+            std::process::exit(1);
+        }
+        println!("[swarm-studio-rs] Login credentials updated for user '{}'.", user.trim());
+    }
+    if args.require_local_auth {
+        if let Err(e) = auth.update_network_settings(None, Some(true)) {
+            eprintln!("[swarm-studio-rs] Failed to enable require-local-auth: {}", e);
+            std::process::exit(1);
+        }
+    }
+    if args.set_password {
+        if args.password.is_empty() {
+            eprintln!("[swarm-studio-rs] --set-password requires --password <PASS> (and optional --user <NAME>).");
+            std::process::exit(1);
+        }
+        std::process::exit(0);
+    }
+
+    let snap = auth.snapshot();
+    let initial_host = if args.host_explicit {
+        args.host.clone()
+    } else if snap.listen_lan && (snap.auth_configured || snap.has_token) {
+        "0.0.0.0".into()
+    } else {
+        "127.0.0.1".into()
+    };
+
+    let exposed = !is_loopback(&initial_host);
+    if exposed && !auth.is_configured() && !auth.has_token() {
         let mut rnd = [0u8; 16];
         rand::thread_rng().fill_bytes(&mut rnd);
-        rnd.iter().map(|b| format!("{:02x}", b)).collect()
-    } else {
-        String::new()
-    };
+        let bootstrap: String = rnd.iter().map(|b| format!("{:02x}", b)).collect();
+        auth.set_cli_token(bootstrap.clone());
+        println!("[swarm-studio-rs] External access bootstrap token (set a password in UI to replace): {}", bootstrap);
+    }
 
-    let lan_urls: Vec<String> = if exposed {
-        local_ip_address::list_afinet_netifas()
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|(_, ip)| match ip {
-                std::net::IpAddr::V4(v4) if !v4.is_loopback() => Some(format!(
-                    "http://{}:{}{}",
-                    v4,
-                    args.port,
-                    if token.is_empty() {
-                        String::new()
-                    } else {
-                        format!("/?access={}", urlencoding_simple(&token))
-                    }
-                )),
-                _ => None,
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    let local_url = format!(
-        "http://127.0.0.1:{}{}",
-        args.port,
-        if token.is_empty() {
-            String::new()
-        } else {
-            format!("/?access={}", urlencoding_simple(&token))
-        }
-    );
+    let lan_urls = compute_lan_urls(args.port);
+    let local_url = format!("http://127.0.0.1:{}", args.port);
+    let (host_tx, host_rx) = tokio::sync::watch::channel(initial_host.clone());
 
     let agy = AgyManager::new();
     let streams = AgyStreamManager::new();
     let bridge = BridgeClient::default();
     let state = Arc::new(AppState {
-        host: args.host.clone(),
         port: args.port,
-        token: token.clone(),
-        lan_urls: lan_urls.clone(),
+        auth,
+        bound_host: Arc::new(std::sync::Mutex::new(initial_host.clone())),
+        host_tx,
         web_dir: args.web_dir,
         agy: agy.clone(),
         streams,
         bridge,
     });
 
-    let bind_addr: SocketAddr = format!("{}:{}", args.host, args.port)
-        .parse()
-        .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], args.port)));
-
     println!("[swarm-studio-rs] Running at {}", local_url);
-    for u in &lan_urls {
-        println!("[swarm-studio-rs] LAN URL: {}", u);
+    if exposed || state.auth.snapshot().listen_lan {
+        for u in &lan_urls {
+            println!("[swarm-studio-rs] LAN URL: {}", u);
+        }
     }
-    if !token.is_empty() {
-        println!("[swarm-studio-rs] Access token protection ENABLED.");
+    let final_snap = state.auth.snapshot();
+    if final_snap.auth_configured {
+        println!(
+            "[swarm-studio-rs] Login auth enabled (user: '{}', localAuth: {}).",
+            final_snap.username, final_snap.require_local_auth
+        );
     }
     println!(
         "[swarm-studio-rs] appData dirs: {}",
@@ -822,27 +1222,17 @@ fn main() {
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
         rt.block_on(async move {
             spawn_bridge_watcher(bridge_watch_a);
-            let listener = tokio::net::TcpListener::bind(bind_addr).await.expect("bind port");
-            let app = build_router(state);
-            let agy_shutdown = agy.clone();
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    let _ = tokio::signal::ctrl_c().await;
-                    agy_shutdown.stop_all();
-                })
-                .await
-                .expect("server failed");
+            run_dynamic_server(state, host_rx, agy, true).await;
         });
     } else {
         // Spawn Tokio/Axum server on a worker thread; keep Win32 tray message loop on main thread.
         let srv_state = state.clone();
+        let srv_agy = agy.clone();
         std::thread::spawn(move || {
             let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
             rt.block_on(async move {
                 spawn_bridge_watcher(bridge_watch_a);
-                let listener = tokio::net::TcpListener::bind(bind_addr).await.expect("bind port");
-                let app = build_router(srv_state);
-                axum::serve(listener, app).await.expect("server failed");
+                run_dynamic_server(srv_state, host_rx, srv_agy, false).await;
             });
         });
         tray::run_tray_loop(local_url, lan_urls, agy);

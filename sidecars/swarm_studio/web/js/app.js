@@ -1506,6 +1506,14 @@
       }
       $('bridge-wrap')?.classList.toggle('hidden', !Boolean(info.bridgeSupported || info.bridgeClientSupported));
       $('bridge-btn')?.classList.toggle('active', Boolean(info.bridgeConnected));
+      const authBtn = $('auth-btn');
+      if (authBtn) {
+        authBtn.classList.toggle('hidden', !Boolean(info.authSupported));
+        authBtn.classList.toggle('active', Boolean(info.authConfigured && info.listenLan));
+        authBtn.title = info.authConfigured
+          ? (info.listenLan ? 'Remote Access & Login (LAN Enabled)' : 'Remote Access & Login (Password Set)')
+          : 'Remote Access & Login (Setup Password)';
+      }
       $('agy-pty-btn')?.classList.toggle('hidden', !(info.agyPty || info.agyInstalled));
     } catch {
       // Ignore health probe errors.
@@ -1646,6 +1654,171 @@
         submitBtn.disabled = false;
         submitBtn.textContent = 'Create & Open';
       }
+    }
+  }
+
+  let lastAuthStatus = null;
+
+  function renderAuthModal(status) {
+    if (!status) return;
+    lastAuthStatus = status;
+    const netBadge = $('auth-net-badge');
+    const lockBadge = $('auth-lock-badge');
+    const lanChk = $('auth-lan-toggle');
+    const locChk = $('auth-local-toggle');
+    const urlsBox = $('auth-urls-box');
+    const userInp = $('auth-username');
+    const curWrap = $('auth-cur-pw-wrap');
+    const curInp = $('auth-cur-pw');
+    const logoutBtn = $('auth-logout-btn');
+    const revokeBtn = $('auth-revoke-all-btn');
+
+    const lanOn = Boolean(status.listenLan || (status.boundHost && status.boundHost !== '127.0.0.1' && status.boundHost !== 'localhost'));
+    if (netBadge) {
+      netBadge.textContent = lanOn ? 'LAN / External ON' : 'Local only';
+      netBadge.className = `badge ${lanOn ? 'done' : ''}`;
+    }
+    if (lockBadge) {
+      lockBadge.textContent = status.authConfigured ? `User: ${status.username || 'admin'}` : 'No password';
+      lockBadge.className = `badge ${status.authConfigured ? 'live' : 'waiting'}`;
+    }
+    if (lanChk) lanChk.checked = Boolean(status.listenLan);
+    if (locChk) locChk.checked = Boolean(status.requireLocalAuth);
+    if (userInp && !userInp.value) userInp.value = status.username || 'admin';
+    const needCur = Boolean(status.authConfigured && (!status.isLocal || status.requireLocalAuth));
+    if (curWrap) curWrap.classList.toggle('hidden', !needCur);
+    if (curInp) curInp.required = needCur;
+    if (logoutBtn) logoutBtn.classList.toggle('hidden', !Boolean(status.authenticated));
+    if (revokeBtn) revokeBtn.classList.toggle('hidden', !Boolean(status.authConfigured));
+
+    if (urlsBox) {
+      const urls = Array.isArray(status.lanUrls) ? status.lanUrls : [];
+      if (lanOn && urls.length) {
+        urlsBox.classList.remove('hidden');
+        urlsBox.innerHTML = urls.map((u) => (
+          `<div class="auth-url-row">` +
+          `<code class="mono">${esc(u)}</code>` +
+          `<button type="button" class="btn-ghost sm" data-copy-auth-url="${esc(u)}">Copy</button>` +
+          `</div>`
+        )).join('');
+        urlsBox.querySelectorAll('[data-copy-auth-url]').forEach((b) => {
+          b.addEventListener('click', () => {
+            navigator.clipboard?.writeText(b.dataset.copyAuthUrl).then(() => showToast('URL copied', 'ok'));
+          });
+        });
+      } else {
+        urlsBox.classList.add('hidden');
+        urlsBox.innerHTML = '';
+      }
+    }
+  }
+
+  async function refreshAuthStatus() {
+    const data = await apiGet('/api/auth/status');
+    renderAuthModal(data);
+    return data;
+  }
+
+  async function openAuthModal() {
+    const modal = $('auth-modal');
+    if (!modal) return;
+    $('auth-net-note').textContent = '';
+    $('auth-creds-note').textContent = '';
+    modal.classList.remove('hidden');
+    try {
+      await refreshAuthStatus();
+    } catch (err) {
+      $('auth-net-note').textContent = err?.message || 'Could not load auth status';
+    }
+  }
+
+  function closeAuthModal() {
+    $('auth-modal')?.classList.add('hidden');
+    if ($('auth-cur-pw')) $('auth-cur-pw').value = '';
+    if ($('auth-new-pw')) $('auth-new-pw').value = '';
+    if ($('auth-confirm-pw')) $('auth-confirm-pw').value = '';
+  }
+
+  async function saveAuthSettings() {
+    const btn = $('auth-save-net-btn');
+    const note = $('auth-net-note');
+    const listenLan = Boolean($('auth-lan-toggle')?.checked);
+    const requireLocalAuth = Boolean($('auth-local-toggle')?.checked);
+    if (btn) btn.disabled = true;
+    if (note) note.textContent = 'Saving…';
+    try {
+      const res = await apiPost('/api/auth/settings', { listenLan, requireLocalAuth });
+      if (res?.rebinding) {
+        if (note) note.textContent = `Re-binding to ${res.boundHost}…`;
+        await new Promise((r) => setTimeout(r, 650));
+      }
+      for (let i = 0; i < 4; i++) {
+        try {
+          await refreshAuthStatus();
+          await fetchRuntimeInfo();
+          break;
+        } catch {
+          await new Promise((r) => setTimeout(r, 350));
+        }
+      }
+      if (note) note.textContent = listenLan ? 'External LAN access enabled.' : 'Localhost-only mode saved.';
+      showToast('Network settings updated', 'ok');
+    } catch (err) {
+      if (note) note.textContent = err?.message || 'Failed to save settings';
+      showToast(err?.message || 'Failed to save network settings', 'error');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function saveAuthCredentials(e) {
+    e.preventDefault();
+    const btn = $('auth-save-creds-btn');
+    const note = $('auth-creds-note');
+    const username = ($('auth-username')?.value || '').trim();
+    const currentPassword = $('auth-cur-pw')?.value || '';
+    const newPassword = $('auth-new-pw')?.value || '';
+    const confirmPw = $('auth-confirm-pw')?.value || '';
+    if (newPassword !== confirmPw) {
+      if (note) note.textContent = 'Passwords do not match.';
+      showToast('Passwords do not match.', 'error');
+      return;
+    }
+    if (btn) btn.disabled = true;
+    if (note) note.textContent = 'Hashing & saving…';
+    try {
+      await apiPost('/api/auth/setup', { username, currentPassword, password: newPassword });
+      if ($('auth-cur-pw')) $('auth-cur-pw').value = '';
+      if ($('auth-new-pw')) $('auth-new-pw').value = '';
+      if ($('auth-confirm-pw')) $('auth-confirm-pw').value = '';
+      await refreshAuthStatus();
+      await fetchRuntimeInfo();
+      if (note) note.textContent = 'Password saved.';
+      showToast('Login credentials updated', 'ok');
+    } catch (err) {
+      if (note) note.textContent = err?.message || 'Failed to save password';
+      showToast(err?.message || 'Failed to save credentials', 'error');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function doLogout() {
+    try {
+      await apiPost('/api/auth/logout', {});
+      location.href = '/login';
+    } catch (err) {
+      showToast(err?.message || 'Logout failed', 'error');
+    }
+  }
+
+  async function doRevokeAll() {
+    try {
+      await apiPost('/api/auth/revoke-all', {});
+      showToast('All sessions revoked', 'ok');
+      location.href = '/login';
+    } catch (err) {
+      showToast(err?.message || 'Revoke failed', 'error');
     }
   }
 
@@ -2029,6 +2202,19 @@
       },
     });
 
+    $('auth-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openAuthModal();
+    });
+    $('auth-close')?.addEventListener('click', closeAuthModal);
+    $('auth-modal')?.addEventListener('click', (e) => {
+      if (e.target.id === 'auth-modal') closeAuthModal();
+    });
+    $('auth-save-net-btn')?.addEventListener('click', saveAuthSettings);
+    $('auth-creds-form')?.addEventListener('submit', saveAuthCredentials);
+    $('auth-logout-btn')?.addEventListener('click', doLogout);
+    $('auth-revoke-all-btn')?.addEventListener('click', doRevokeAll);
+
     $('agy-pty-btn')?.addEventListener('click', () => openAgyModal());
     $('runtime-pill')?.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -2152,6 +2338,7 @@
           closeAgyModal();
           closeBtwDrawer();
           closeVoicePanel();
+          closeAuthModal();
           closePreviewModal();
           $('raw-modal')?.classList.add('hidden');
         }
@@ -2168,6 +2355,7 @@
         closeAgyModal();
         closeBtwDrawer();
         closeVoicePanel();
+        closeAuthModal();
         closePreviewModal();
       } else if (e.key.toLowerCase() === 'v') {
         setViewMode(state.viewMode === 'simple' ? 'detailed' : 'simple');

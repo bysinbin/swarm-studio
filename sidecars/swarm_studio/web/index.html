@@ -157,6 +157,10 @@
             </div>
           </div>
 
+          <button id="auth-btn" type="button" class="icon-btn auth-top-btn hidden" title="Remote Access &amp; Login" aria-label="Remote Access and Login">
+            <svg class="icon-sm" viewBox="0 0 16 16" aria-hidden="true"><rect x="3" y="7" width="10" height="7" rx="1.6"/><path d="M5.2 7V5a2.8 2.8 0 0 1 5.6 0v2"/></svg>
+          </button>
+
           <button id="agy-pty-btn" type="button" class="btn-ghost sm agy-top-btn hidden" title="Interactive agy PTY Terminal (/btw & all slash commands)">
             <svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="m3 4.5 3.5 3.5L3 11.5M8 11.5h5"/></svg>
             <span>agy PTY</span>
@@ -650,6 +654,81 @@
         <input id="agy-file-input" type="file" multiple class="hidden" aria-hidden="true">
         <textarea id="agy-input" class="composer-input" rows="1" placeholder="Type message or /btw <question>, /plan, /compact… (Enter to send)"></textarea>
         <button id="agy-send-btn" type="button" class="send-btn" style="height:30px">Send</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Remote Access & Login Settings Modal (Rust Edition) -->
+  <div id="auth-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title">
+    <div class="modal-card auth-modal-card">
+      <div class="modal-head">
+        <div style="display:flex;align-items:center;gap:8px;min-width:0">
+          <h3 id="auth-modal-title">Remote Access &amp; Login</h3>
+          <span id="auth-net-badge" class="badge">Local only</span>
+          <span id="auth-lock-badge" class="badge">No password</span>
+        </div>
+        <div class="modal-actions">
+          <button id="auth-close" type="button" class="icon-btn" aria-label="Close">
+            <svg class="icon-sm" viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="nc-form" style="gap:14px">
+        <div class="auth-section">
+          <div class="auth-section-title">Network Access</div>
+          <label class="nc-check">
+            <input id="auth-lan-toggle" type="checkbox">
+            <span>Enable External / LAN Access (<code>0.0.0.0</code>)</span>
+          </label>
+          <label class="nc-check">
+            <input id="auth-local-toggle" type="checkbox">
+            <span>Require Login on Localhost (<code>127.0.0.1</code>)</span>
+          </label>
+          <div style="display:flex;align-items:center;gap:8px;margin-top:4px">
+            <button id="auth-save-net-btn" type="button" class="btn-ghost sm">Save Network Settings</button>
+            <span id="auth-net-note" class="muted" style="font-size:11px"></span>
+          </div>
+          <div id="auth-urls-box" class="auth-url-list hidden"></div>
+          <div class="auth-tip-box">
+            <strong>Tip:</strong> For access outside your home network, use <strong>Tailscale</strong> or a <strong>Cloudflare Tunnel</strong> with HTTPS in front of port <code>4789</code>. Any request via proxy/tunnel or LAN always requires login.
+          </div>
+        </div>
+
+        <form id="auth-creds-form" class="auth-section">
+          <div class="auth-section-title">Login Credentials</div>
+          <div class="nc-row-2">
+            <label class="nc-field">
+              <span>Username</span>
+              <input id="auth-username" type="text" placeholder="admin" maxlength="64" required>
+            </label>
+            <label id="auth-cur-pw-wrap" class="nc-field hidden">
+              <span>Current Password</span>
+              <input id="auth-cur-pw" type="password" autocomplete="current-password" placeholder="Required to change">
+            </label>
+          </div>
+          <div class="nc-row-2">
+            <label class="nc-field">
+              <span>New Password (min 6 chars)</span>
+              <input id="auth-new-pw" type="password" autocomplete="new-password" minlength="6" maxlength="128" placeholder="••••••" required>
+            </label>
+            <label class="nc-field">
+              <span>Confirm Password</span>
+              <input id="auth-confirm-pw" type="password" autocomplete="new-password" minlength="6" maxlength="128" placeholder="••••••" required>
+            </label>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px">
+            <button id="auth-save-creds-btn" type="submit" class="send-btn" style="height:30px;font-size:11.5px">Save Password</button>
+            <span id="auth-creds-note" class="muted" style="font-size:11px"></span>
+          </div>
+        </form>
+
+        <div id="auth-session-actions" class="auth-footer-bar">
+          <a id="auth-test-login-btn" href="/login" class="btn-ghost sm" style="text-decoration:none">Open /login</a>
+          <span class="spacer"></span>
+          <button id="auth-logout-btn" type="button" class="btn-ghost sm hidden">Sign Out</button>
+          <button id="auth-revoke-all-btn" type="button" class="btn-ghost sm hidden" style="color:var(--ss-danger)">Sign Out All Devices</button>
+        </div>
       </div>
     </div>
   </div>

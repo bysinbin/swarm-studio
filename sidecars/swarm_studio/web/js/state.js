@@ -282,6 +282,10 @@
   async function apiGet(path) {
     const f = window.sidecar?.fetch ? window.sidecar.fetch.bind(window.sidecar) : fetch;
     const res = await f(path, { method: 'GET' });
+    if (res.status === 401 && location.pathname !== '/login') {
+      location.href = `/login?next=${encodeURIComponent(location.pathname + location.search)}`;
+      throw new Error('Unauthorized');
+    }
     if (!res.ok) throw new Error(`${path} -> HTTP ${res.status}`);
     return res.json();
   }
@@ -293,6 +297,10 @@
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body || {}),
     });
+    if (res.status === 401 && location.pathname !== '/login' && !String(path).startsWith('/api/auth/')) {
+      location.href = `/login?next=${encodeURIComponent(location.pathname + location.search)}`;
+      throw new Error('Unauthorized');
+    }
     const text = await res.text();
     let data = {};
     if (text) {
