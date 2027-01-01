@@ -5312,6 +5312,28 @@ button.artifact-chip:hover { border-color: var(--ss-accent); background: var(--s
   padding: 0 9px;
   font-size: 11px;
 }
+.va-mode-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+.va-audio-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 5px;
+  margin-right: 4px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.18);
+  font-size: 9.5px;
+  font-weight: 600;
+  vertical-align: middle;
+}
+.va-bubble.is-user.is-transcribing {
+  opacity: 0.85;
+  font-style: italic;
+}
 .va-live-pane {
   display: flex;
   flex-direction: column;

@@ -19,7 +19,7 @@ use auth::{
 };
 use tls::{load_or_generate_tls, IsTls, TlsState};
 use bridge_client::BridgeClient;
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
@@ -30,7 +30,8 @@ use axum::{Json, Router};
 use brain::{
     control_agy_server, create_project, find_agy_binary, find_app_data_dirs, get_agy_models,
     get_agy_server_status, get_model_usage, list_slash_commands, pick_folder_native,
-    read_upload_preview, read_workspace_file, save_upload, urlencoding_simple,
+    read_upload_preview, read_workspace_file, resolve_voice_audio_path, save_upload,
+    save_voice_audio, urlencoding_simple,
 };
 use rand::RngCore;
 use serde_json::{json, Value};
@@ -914,11 +915,35 @@ async fn h_file_preview(Query(q): Query<HashMap<String, String>>) -> Response {
     }
 }
 
+async fn h_voice_audio(body: Bytes) -> Response {
+    let (code, val) = save_voice_audio(&body);
+    json_status(code, val)
+}
+
 async fn h_voice_chat(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
     let message = body.get("message").and_then(|v| v.as_str()).unwrap_or("").trim();
-    if message.is_empty() {
-        return json_status(400, json!({ "ok": false, "error": "Message cannot be empty." }));
+    let audio_id = body.get("audioId").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if message.is_empty() && audio_id.is_empty() {
+        return json_status(400, json!({ "ok": false, "error": "Message or audioId is required." }));
     }
+    let resolved_audio = if !audio_id.is_empty() {
+        match resolve_voice_audio_path(audio_id) {
+            Some(pair) => Some(pair),
+            None => {
+                return json_status(400, json!({ "ok": false, "error": "Invalid or expired audioId." }));
+            }
+        }
+    } else {
+        None
+    };
+    let audio_dir_str = resolved_audio
+        .as_ref()
+        .map(|(dir, _)| dir.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let audio_path_str = resolved_audio
+        .as_ref()
+        .map(|(_, path)| path.to_string_lossy().to_string())
+        .unwrap_or_default();
     let raw_cwd = body.get("cwd").and_then(|v| v.as_str()).unwrap_or("").trim();
     let conv_id = body.get("conversationId").and_then(|v| v.as_str()).unwrap_or("").trim();
     let resolved_cwd = if raw_cwd.is_empty() && !conv_id.is_empty() {
@@ -1068,7 +1093,21 @@ async fn h_voice_chat(State(st): State<Arc<AppState>>, Json(body): Json<Value>) 
             let clipped: String = ctx_snippet.chars().take(2200).collect();
             p.push_str(&format!("Recent excerpt:\n{}\n", clipped));
         }
-        p.push_str(&format!("\nUser: {}", message));
+        if !audio_path_str.is_empty() {
+            if is_tr {
+                p.push_str(&format!(
+                    "\nAudio: Önce read_file ile {} dosyasını açıp kullanıcının gerçek sesini doğrudan dinle. Yanıtının İLK satırına tek başına [[SS_HEARD:<kullanıcının söylediği tam ve temiz Türkçe metin>]] yaz; sonraki satırlarda 1-3 kısa, doğal Türkçe cümleyle yanıtla (gerekirse en son satıra [[SS_ACTION:{{...}}]] ekle).",
+                    audio_path_str
+                ));
+            } else {
+                p.push_str(&format!(
+                    "\nAudio: First call read_file on {} to listen directly to the user's voice. Put [[SS_HEARD:<exact clean verbatim transcription>]] on the VERY FIRST LINE, then reply naturally in 1-3 concise sentences on the following lines (and append [[SS_ACTION:{{...}}]] on its own final line if needed).",
+                    audio_path_str
+                ));
+            }
+        } else {
+            p.push_str(&format!("\nUser: {}", message));
+        }
         p
     } else {
         let mut meta = format!(
@@ -1082,16 +1121,44 @@ async fn h_voice_chat(State(st): State<Arc<AppState>>, Json(body): Json<Value>) 
         if !tracked_compact.is_empty() {
             meta.push_str(&format!(" | tracked={}", tracked_compact));
         }
-        meta.push_str(&format!(
-            " | bridge={} | pty={} — User text may come from noisy STT without punctuation; infer intended technical terms/project names from context, and if genuinely ambiguous or cut off, ask 1 short clarifying question instead of guessing wrong. Swarm Studio auto-tracks dispatched tasks in the background and pushes completion/question/error notifications + TTS to this voice channel; NEVER say 'bildirim düşmez'/'otomatik takip edemem'/'notifications won't arrive here'. Answer progress questions directly from tracked data. Never call run_command and never refuse dispatch/shell/PTY requests ('yapamıyorum'/'açamıyorum'/'aktaramıyorum'). For multi-step, shell, dispatch, swarm, or PTY requests, reply with 1 short spoken confirmation sentence and append {} on its own final line.]\nUser: {}",
-            bridge_lbl, pty_lbl, action_spec, message
-        ));
+        if !audio_path_str.is_empty() {
+            meta.push_str(&format!(
+                " | bridge={} | pty={} — Swarm Studio auto-tracks dispatched tasks in the background and pushes completion/question/error notifications + TTS to this voice channel; NEVER say 'bildirim düşmez'/'otomatik takip edemem'/'notifications won't arrive here'. Answer progress questions directly from tracked data. Never call run_command and never refuse dispatch/shell/PTY requests. First call read_file on {} to listen directly to the user's voice. Put [[SS_HEARD:<exact clean transcription>]] on the VERY FIRST LINE, then reply concisely on the next lines (append {} on its own final line for multi-step/shell/dispatch/swarm/PTY requests).]\nAudio: {}",
+                bridge_lbl, pty_lbl, audio_path_str, action_spec, audio_path_str
+            ));
+        } else {
+            meta.push_str(&format!(
+                " | bridge={} | pty={} — User text may come from noisy STT without punctuation; infer intended technical terms/project names from context, and if genuinely ambiguous or cut off, ask 1 short clarifying question instead of guessing wrong. Swarm Studio auto-tracks dispatched tasks in the background and pushes completion/question/error notifications + TTS to this voice channel; NEVER say 'bildirim düşmez'/'otomatik takip edemem'/'notifications won't arrive here'. Answer progress questions directly from tracked data. Never call run_command and never refuse dispatch/shell/PTY requests ('yapamıyorum'/'açamıyorum'/'aktaramıyorum'). For multi-step, shell, dispatch, swarm, or PTY requests, reply with 1 short spoken confirmation sentence and append {} on its own final line.]\nUser: {}",
+                bridge_lbl, pty_lbl, action_spec, message
+            ));
+        }
         meta
     };
 
-    let (code, val) = st
-        .streams
-        .start_turn("voice", &prompt_for_agy, message, cwd, conv_id, model, mode, effort, true);
+    let display_prompt = if !message.is_empty() {
+        message
+    } else if is_tr {
+        "🎙️ Sesli mesaj"
+    } else {
+        "🎙️ Voice message"
+    };
+    let extra_dirs: Vec<&str> = if audio_dir_str.is_empty() {
+        Vec::new()
+    } else {
+        vec![audio_dir_str.as_str()]
+    };
+    let (code, val) = st.streams.start_turn_with_dirs(
+        "voice",
+        &prompt_for_agy,
+        display_prompt,
+        cwd,
+        conv_id,
+        model,
+        mode,
+        effort,
+        true,
+        &extra_dirs,
+    );
     json_status(code, val)
 }
 
@@ -1353,6 +1420,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/agy/models", get(h_agy_models))
         .route("/api/agy/server", get(h_agy_server_status).post(h_agy_server_control))
         .route("/api/btw/ask", post(h_btw_ask))
+        .route("/api/voice/audio", post(h_voice_audio))
         .route("/api/voice/chat", post(h_voice_chat))
         .route("/api/file/preview", get(h_file_preview))
         .route("/api/agy/turn", get(h_agy_turn_get).post(h_agy_turn_start))

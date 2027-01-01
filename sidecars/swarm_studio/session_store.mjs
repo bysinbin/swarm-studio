@@ -838,16 +838,22 @@ function stripUserRequestWrapper(raw) {
     cleaned.startsWith('[Swarm Studio Canlı Sesli Asistan') ||
     cleaned.startsWith('[Swarm Studio Live Voice Assistant')
   ) {
-    const idx = cleaned.toLowerCase().lastIndexOf('\nuser:');
+    const low = cleaned.toLowerCase();
+    const idx = low.lastIndexOf('\nuser:');
     if (idx >= 0) {
       const after = cleaned.slice(idx + 6).trim();
       if (after) cleaned = `🎙️ ${after}`;
+    } else if (low.includes('\naudio:')) {
+      cleaned = '🎙️ Sesli mesaj';
     }
   } else if (cleaned.startsWith('[Swarm Studio Voice Bridge')) {
-    const idx = cleaned.toLowerCase().lastIndexOf('\nuser:');
+    const low = cleaned.toLowerCase();
+    const idx = low.lastIndexOf('\nuser:');
     if (idx >= 0) {
       const after = cleaned.slice(idx + 6).trim();
       if (after) cleaned = after;
+    } else if (low.includes('\naudio:')) {
+      cleaned = 'Sesli mesaj';
     }
   } else if (cleaned.startsWith('[Parallel /btw side question')) {
     const idx = cleaned.toLowerCase().lastIndexOf('\nquestion:');

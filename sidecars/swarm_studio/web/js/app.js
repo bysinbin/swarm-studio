@@ -2437,6 +2437,16 @@
         state.tab = 'sessions';
         selectSession(id);
       },
+      onUploadVoiceAudio: async (wavBlob) => {
+        const r = await fetch('/api/voice/audio', {
+          method: 'POST',
+          headers: { 'Content-Type': 'audio/wav' },
+          body: wavBlob,
+        });
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok || !data?.ok) throw new Error(data?.error || `Audio upload failed (${r.status})`);
+        return data;
+      },
       onVoiceChatTurn: async (payload) => apiPost('/api/voice/chat', payload),
       onPollVoiceRun: async (runId) => apiGet(`/api/agy/turn?id=${encodeURIComponent(runId)}`),
       onStopVoiceRun: async (runId) => apiPost('/api/agy/turn/stop', { id: runId }),

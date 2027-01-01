@@ -124,6 +124,34 @@ impl AgyStreamManager {
         effort: &str,
         disable_slash: bool,
     ) -> (u16, Value) {
+        self.start_turn_with_dirs(
+            kind,
+            prompt_for_agy,
+            display_prompt,
+            cwd,
+            conv_id,
+            model,
+            mode,
+            effort,
+            disable_slash,
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_turn_with_dirs(
+        &self,
+        kind: &str,
+        prompt_for_agy: &str,
+        display_prompt: &str,
+        cwd: &str,
+        conv_id: &str,
+        model: &str,
+        mode: &str,
+        effort: &str,
+        disable_slash: bool,
+        extra_dirs: &[&str],
+    ) -> (u16, Value) {
         let Some(agy_bin) = find_agy_binary() else {
             return (404, json!({ "ok": false, "error": "agy executable not found on this system." }));
         };
@@ -148,6 +176,12 @@ impl AgyStreamManager {
         if !cwd_clean.is_empty() && Path::new(cwd_clean).is_dir() {
             cmd.current_dir(cwd_clean);
             cmd.arg("--add-dir").arg(cwd_clean);
+        }
+        for raw_dir in extra_dirs {
+            let d = raw_dir.trim();
+            if !d.is_empty() && d != cwd_clean && Path::new(d).is_dir() {
+                cmd.arg("--add-dir").arg(d);
+            }
         }
         if !norm_model.is_empty() {
             cmd.arg("--model").arg(&norm_model);

@@ -1418,6 +1418,86 @@ pub fn save_upload(name: &str, mime_type: &str, data_base64: &str) -> (u16, Valu
     )
 }
 
+const VOICE_AUDIO_MAX_BYTES: usize = 6 * 1024 * 1024;
+const VOICE_AUDIO_MAX_AGE_MS: i64 = 2 * 60 * 60 * 1000;
+
+pub fn voice_audio_dir() -> Option<PathBuf> {
+    find_app_data_dirs()
+        .first()
+        .map(|d| d.join("sidecar_data").join("swarm-studio").join("voice_audio"))
+}
+
+pub fn is_valid_voice_audio_id(id: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^\d{10,16}-[0-9a-f]{8}\.wav$").unwrap())
+        .is_match(id.trim())
+}
+
+pub fn save_voice_audio(bytes: &[u8]) -> (u16, Value) {
+    if bytes.len() < 44 {
+        return (400, json!({ "ok": false, "error": "Audio payload is too short." }));
+    }
+    if bytes.len() > VOICE_AUDIO_MAX_BYTES {
+        return (413, json!({ "ok": false, "error": "Audio exceeds 6 MB limit." }));
+    }
+    if &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return (400, json!({ "ok": false, "error": "Invalid WAV header." }));
+    }
+    let Some(dir) = voice_audio_dir() else {
+        return (500, json!({ "ok": false, "error": "AppData directory unavailable." }));
+    };
+    if fs::create_dir_all(&dir).is_err() {
+        return (500, json!({ "ok": false, "error": "Could not create voice_audio directory." }));
+    }
+    // Opportunistically prune old temporary recordings (> 2 hours)
+    let cutoff = now_ms() - VOICE_AUDIO_MAX_AGE_MS;
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("wav") {
+                if let Ok(meta) = ent.metadata() {
+                    if let Ok(mod_t) = meta.modified() {
+                        if let Ok(dur) = mod_t.duration_since(std::time::UNIX_EPOCH) {
+                            if (dur.as_millis() as i64) < cutoff {
+                                let _ = fs::remove_file(&p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut rnd = [0u8; 4];
+    rand::thread_rng().fill_bytes(&mut rnd);
+    let rnd_hex: String = rnd.iter().map(|b| format!("{:02x}", b)).collect();
+    let file_name = format!("{}-{}.wav", now_ms(), rnd_hex);
+    let full = dir.join(&file_name);
+    if let Err(e) = fs::write(&full, bytes) {
+        return (500, json!({ "ok": false, "error": e.to_string() }));
+    }
+    (
+        200,
+        json!({
+            "ok": true,
+            "audioId": file_name,
+            "bytes": bytes.len(),
+        }),
+    )
+}
+
+pub fn resolve_voice_audio_path(audio_id: &str) -> Option<(PathBuf, PathBuf)> {
+    let clean = audio_id.trim();
+    if !is_valid_voice_audio_id(clean) {
+        return None;
+    }
+    let dir = voice_audio_dir()?;
+    let full = dir.join(clean);
+    if !full.is_file() || !within_dir(&dir, &full) {
+        return None;
+    }
+    Some((dir, full))
+}
+
 pub fn urlencoding_simple(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
@@ -2219,5 +2299,24 @@ mod tests {
             let err_out = read_workspace_file("C:\\Windows\\System32\\drivers\\etc\\hosts");
             assert_eq!(err_out.unwrap_err().0, 403);
         }
+    }
+
+    #[test]
+    fn save_and_resolve_voice_audio_validates_wav_and_id() {
+        let (bad_code, _) = save_voice_audio(b"not a valid wav header at all and definitely over forty four bytes long!!");
+        assert_eq!(bad_code, 400);
+        assert!(resolve_voice_audio_path("../evil.wav").is_none());
+        assert!(resolve_voice_audio_path("bad.mp3").is_none());
+
+        let mut wav = vec![0u8; 64];
+        wav[0..4].copy_from_slice(b"RIFF");
+        wav[8..12].copy_from_slice(b"WAVE");
+        let (ok_code, val) = save_voice_audio(&wav);
+        assert_eq!(ok_code, 200);
+        let id = val.get("audioId").and_then(|v| v.as_str()).expect("audioId");
+        assert!(is_valid_voice_audio_id(id));
+        let resolved = resolve_voice_audio_path(id).expect("resolve saved wav");
+        assert!(resolved.1.is_file());
+        let _ = fs::remove_file(&resolved.1);
     }
 }

@@ -27,6 +27,7 @@
   const LS_LIVE_EXEC_MODE = 'swarm-studio.voiceExecMode';
   const LS_LIVE_CONV_ID = 'swarm-studio.voiceLiveConvId';
   const LS_TRACKED = 'swarm-studio.voiceTrackedTasks';
+  const LS_STT_MODE = 'swarm-studio.voiceSttMode';
 
   function loadTrackedTasks() {
     try {
@@ -394,6 +395,7 @@
   const voiceState = {
     open: false,
     vaMode: safeGet(LS_VA_MODE, 'live') === 'task' ? 'task' : 'live',
+    sttMode: safeGet(LS_STT_MODE, 'gemini') === 'browser' ? 'browser' : 'gemini',
     handsFree: safeGet(LS_HANDSFREE, '1') !== '0',
     liveModel: safeGet(LS_LIVE_MODEL, 'flash') || 'flash',
     liveExecMode: ['auto', 'accept-edits', 'plan'].includes(safeGet(LS_LIVE_EXEC_MODE, 'auto')) ? safeGet(LS_LIVE_EXEC_MODE, 'auto') : 'auto',
@@ -435,6 +437,7 @@
   let activeSpokenBuffer = '';
   let commitListeningNow = null;
   let dictSilenceTimer = null;
+  let hdRec = null;
   let taskWatchTimer = null;
   let taskWatchBusy = false;
   let relistenTimer = null;
@@ -455,33 +458,101 @@
     return voiceState.lang === 'tr-TR';
   }
 
-  function splitVoiceAction(rawText) {
-    const src = String(rawText || '');
-    const marker = '[[SS_ACTION:';
-    const start = src.indexOf(marker);
-    if (start < 0) {
-      // Guard partial streaming prefix like "[[SS_ACT..."
-      const partialIdx = src.lastIndexOf('[[SS_');
-      if (partialIdx >= 0 && src.indexOf(']]', partialIdx) < 0) {
-        return { visibleText: src.slice(0, partialIdx).trimEnd(), action: null, rawTag: '' };
-      }
-      if (src.endsWith('[[S') || src.endsWith('[[SS') || src.endsWith('[[')) {
-        const idx = src.lastIndexOf('[[');
-        return { visibleText: src.slice(0, idx).trimEnd(), action: null, rawTag: '' };
-      }
-      return { visibleText: src, action: null, rawTag: '' };
+  function encodeWav16k(chunks, inputSampleRate) {
+    const targetRate = 16000;
+    const srcRate = Math.max(8000, Number(inputSampleRate) || 48000);
+    let totalLen = 0;
+    for (const c of (chunks || [])) totalLen += c ? c.length : 0;
+    const merged = new Float32Array(totalLen);
+    let offset = 0;
+    for (const c of (chunks || [])) {
+      if (!c || !c.length) continue;
+      merged.set(c, offset);
+      offset += c.length;
     }
 
-    // Find balanced JSON closing brace, then optional whitespace and "]]"
-    const jsonStart = src.indexOf('{', start + marker.length);
+    let mono = merged;
+    if (srcRate !== targetRate && merged.length > 1) {
+      const ratio = srcRate / targetRate;
+      const outLen = Math.max(1, Math.floor(merged.length / ratio));
+      mono = new Float32Array(outLen);
+      for (let i = 0; i < outLen; i++) {
+        const srcIdx = i * ratio;
+        const i0 = Math.floor(srcIdx);
+        const i1 = Math.min(merged.length - 1, i0 + 1);
+        const frac = srcIdx - i0;
+        mono[i] = merged[i0] * (1 - frac) + merged[i1] * frac;
+      }
+    }
+
+    const pcmBytes = mono.length * 2;
+    const buf = new ArrayBuffer(44 + pcmBytes);
+    const view = new DataView(buf);
+    const writeStr = (pos, s) => {
+      for (let i = 0; i < s.length; i++) view.setUint8(pos + i, s.charCodeAt(i));
+    };
+    writeStr(0, 'RIFF');
+    view.setUint32(4, 36 + pcmBytes, true);
+    writeStr(8, 'WAVE');
+    writeStr(12, 'fmt ');
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true); // PCM
+    view.setUint16(22, 1, true); // mono
+    view.setUint32(24, targetRate, true);
+    view.setUint32(28, targetRate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    writeStr(36, 'data');
+    view.setUint32(40, pcmBytes, true);
+    let p = 44;
+    for (let i = 0; i < mono.length; i++) {
+      const s = Math.max(-1, Math.min(1, mono[i]));
+      view.setInt16(p, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+      p += 2;
+    }
+    return new Uint8Array(buf);
+  }
+
+  function splitVoiceTags(rawText) {
+    let working = String(rawText || '');
+    let heardText = '';
+
+    // 1. Parse/strip [[SS_HEARD:...]]
+    const heardMarker = '[[SS_HEARD:';
+    const hStart = working.indexOf(heardMarker);
+    if (hStart >= 0) {
+      const hEnd = working.indexOf(']]', hStart + heardMarker.length);
+      if (hEnd < 0) {
+        return { visibleText: working.slice(0, hStart).trim(), heardText: '', action: null, rawTag: '' };
+      }
+      heardText = working.slice(hStart + heardMarker.length, hEnd).replace(/\s+/g, ' ').trim();
+      working = `${working.slice(0, hStart)}${working.slice(hEnd + 2)}`.trim();
+    }
+
+    // 2. Parse/strip [[SS_ACTION:{...}]]
+    const marker = '[[SS_ACTION:';
+    const start = working.indexOf(marker);
+    if (start < 0) {
+      const partialIdx = working.lastIndexOf('[[SS_');
+      if (partialIdx >= 0 && working.indexOf(']]', partialIdx) < 0) {
+        return { visibleText: working.slice(0, partialIdx).trimEnd(), heardText, action: null, rawTag: '' };
+      }
+      if (working.endsWith('[[S') || working.endsWith('[[SS') || working.endsWith('[[')) {
+        const idx = working.lastIndexOf('[[');
+        return { visibleText: working.slice(0, idx).trimEnd(), heardText, action: null, rawTag: '' };
+      }
+      return { visibleText: working, heardText, action: null, rawTag: '' };
+    }
+
+    const jsonStart = working.indexOf('{', start + marker.length);
     let endIdx = -1;
     let jsonStr = '';
     if (jsonStart >= 0) {
       let depth = 0;
       let inStr = false;
       let escape = false;
-      for (let i = jsonStart; i < src.length; i++) {
-        const ch = src[i];
+      for (let i = jsonStart; i < working.length; i++) {
+        const ch = working[i];
         if (inStr) {
           if (escape) escape = false;
           else if (ch === '\\') escape = true;
@@ -493,9 +564,9 @@
         else if (ch === '}') {
           depth--;
           if (depth === 0) {
-            const closeIdx = src.indexOf(']]', i + 1);
+            const closeIdx = working.indexOf(']]', i + 1);
             if (closeIdx >= 0) {
-              jsonStr = src.slice(jsonStart, i + 1);
+              jsonStr = working.slice(jsonStart, i + 1);
               endIdx = closeIdx + 2;
             }
             break;
@@ -505,14 +576,13 @@
     }
 
     if (endIdx < 0) {
-      // Incomplete tag while streaming — hide tail so raw JSON never flickers or enters TTS
-      return { visibleText: src.slice(0, start).trimEnd(), action: null, rawTag: '' };
+      return { visibleText: working.slice(0, start).trimEnd(), heardText, action: null, rawTag: '' };
     }
 
-    const before = src.slice(0, start);
-    const after = src.slice(endIdx);
+    const before = working.slice(0, start);
+    const after = working.slice(endIdx);
     const visibleText = `${before}${after}`.replace(/\n{3,}/g, '\n\n').trim();
-    const rawTag = src.slice(start, endIdx);
+    const rawTag = working.slice(start, endIdx);
     let action = null;
     try {
       const obj = JSON.parse(jsonStr);
@@ -529,7 +599,11 @@
     } catch {
       action = null;
     }
-    return { visibleText, action, rawTag };
+    return { visibleText, heardText, action, rawTag };
+  }
+
+  function splitVoiceAction(rawText) {
+    return splitVoiceTags(rawText);
   }
 
   function resolveProjectByName(name) {
@@ -558,6 +632,7 @@
   function speechToPlainText(md) {
     const tr = isTr();
     return String(md || '')
+      .replace(/\[\[SS_HEARD:[\s\S]*?\]\]/g, '')
       .replace(/\[\[SS_ACTION:[\s\S]*$/g, '')
       .replace(/\[\[SS_[\s\S]*$/g, '')
       .replace(/```[\s\S]*?```/g, tr ? ' kod bloğu eklendi. ' : ' code block omitted. ')
@@ -586,6 +661,7 @@
       .replace(/\b(?:agy|agi|ege)\s*(?:ptt|pty|pt)\b/gi, 'agy PTY')
       .replace(/\b(?:sivorm|suvorm|svorm|suarm|sivarm)\b/gi, 'swarm')
       .replace(/\bbt\s+w\b/gi, 'btw')
+      .replace(/\bver\s+taban(i|ı|in|ın|ini|ını|ina|ına|inda|ında|indan|ından)?\b/gi, 'veri taban$1')
       .replace(/\s+/g, ' ')
       .trim();
   }
@@ -651,6 +727,13 @@
     }
   }
 
+  function canListenInCurrentMode() {
+    if (voiceState.vaMode === 'live' && voiceState.sttMode === 'gemini' && callbacks.onUploadVoiceAudio) {
+      return Boolean(navigator.mediaDevices?.getUserMedia);
+    }
+    return Boolean(getSpeechCtor());
+  }
+
   function scheduleHandsFreeRelisten(delayMs = 900) {
     clearRelistenTimer();
     if (
@@ -659,7 +742,7 @@
       voiceState.vaMode !== 'live' ||
       voiceState.userStopped ||
       voiceState.listening ||
-      !getSpeechCtor() ||
+      !canListenInCurrentMode() ||
       isInsecureRemoteHttp()
     ) {
       return;
@@ -931,8 +1014,12 @@
           const isRun = s === 'RUNNING';
           const cls = isErr ? 'is-err' : (isRun ? 'is-running' : 'is-done');
           const ico = isErr ? '✕' : (isRun ? '⏳' : '✓');
-          const title = st.error ? `${st.label}: ${st.error}` : st.label;
-          return `<span class="va-tool-chip ${cls}" title="${esc(title)}"><span class="va-chip-ico">${ico}</span><span class="va-chip-lbl">${esc(st.label || st.name)}</span></span>`;
+          const rawLbl = String(st.label || st.name || '');
+          const dispLbl = /voice_audio[\\/]/i.test(rawLbl)
+            ? (isTr() ? '🎙️ Ses kaydı dinlendi' : '🎙️ Listened to voice')
+            : rawLbl;
+          const title = st.error ? `${dispLbl}: ${st.error}` : dispLbl;
+          return `<span class="va-tool-chip ${cls}" title="${esc(title)}"><span class="va-chip-ico">${ico}</span><span class="va-chip-lbl">${esc(dispLbl)}</span></span>`;
         }).join('') + `</div>`
       : '';
 
@@ -1006,8 +1093,14 @@
     const flushBot = () => {
       if (!pendingBot) return;
       if (pendingBot.text) {
-        const parsed = splitVoiceAction(pendingBot.text);
+        const parsed = splitVoiceTags(pendingBot.text);
         pendingBot.text = parsed.visibleText;
+        if (parsed.heardText && msgs.length) {
+          const prevUser = msgs[msgs.length - 1];
+          if (prevUser?.role === 'user' && /sesli mesaj|voice message|voice audio/i.test(prevUser.text)) {
+            prevUser.text = parsed.heardText;
+          }
+        }
         if (parsed.action) {
           pendingBot.dispatchedAction = parsed.action;
         }
@@ -1751,11 +1844,16 @@
           `</div>`
         );
       }
-      const cls = m.role === 'user' ? 'is-user' : (m.error ? 'is-assistant is-error' : 'is-assistant');
+      const cls = m.role === 'user'
+        ? `is-user${m.pendingAudio ? ' is-transcribing' : ''}`
+        : (m.error ? 'is-assistant is-error' : 'is-assistant');
       const activityHtml = m.role === 'assistant' ? buildActivityHtml(m) : '';
       const dispatchHtml = m.role === 'assistant' ? buildDispatchCardHtml(m) : '';
+      const audioBadge = m.role === 'user' && m.audioDuration > 0 && !m.pendingAudio
+        ? `<span class="va-audio-badge mono">🎙️ ${Number(m.audioDuration).toFixed(1)}s</span>`
+        : '';
       const body = m.role === 'user'
-        ? esc(m.text)
+        ? `${audioBadge}${esc(m.text)}`
         : (m.text
             ? mdRender(m.text)
             : (m.streaming ? `<span class="va-typing-dots"><span></span><span></span><span></span></span>` : ''));
@@ -2026,13 +2124,14 @@
     }
   }
 
-  async function sendLiveChatMessage(rawText) {
+  async function sendLiveChatMessage(rawText, { audioId = '', audioDurationSec = 0 } = {}) {
     const text = String(rawText || '').trim();
-    if (!text) return;
+    const isAudioTurn = Boolean(audioId);
+    if (!text && !isAudioTurn) return;
     const folded = foldTr(text);
 
     // Handle pending inline confirmation via voice ("evet"/"başlat"/"iptal")
-    if (voiceState.pendingConfirm) {
+    if (!isAudioTurn && voiceState.pendingConfirm) {
       if (/^(?:evet|tamam|baslat|gonder|onayla|yes|ok|start|confirm|run)$/.test(folded)) {
         appendLiveMsg({ role: 'user', text });
         await resolveInlineConfirm(voiceState.pendingConfirm.msg.id, true);
@@ -2046,12 +2145,12 @@
     }
 
     // Stop phrases
-    if (/^(?:dur|sus|stop|bekle|pause)$/.test(folded)) {
+    if (!isAudioTurn && /^(?:dur|sus|stop|bekle|pause)$/.test(folded)) {
       await interruptLiveAssistant({ userPaused: true });
       appendLiveMsg({ role: 'assistant', text: isTr() ? 'Tamam, sustum. Konuşmak için mikrofona dokun.' : 'Paused. Tap the mic to resume.' });
       return;
     }
-    if (/^(?:kapat|gorusuruz|bye|goodbye|cikis)$/.test(folded)) {
+    if (!isAudioTurn && /^(?:kapat|gorusuruz|bye|goodbye|cikis)$/.test(folded)) {
       await interruptLiveAssistant({ userPaused: true });
       closeVoicePanel();
       return;
@@ -2060,15 +2159,23 @@
     // Stop any previous speech/run before starting new turn
     await interruptLiveAssistant({ userPaused: false });
     voiceState.userStopped = false;
-    appendLiveMsg({ role: 'user', text });
+    const durLabel = audioDurationSec > 0 ? Number(audioDurationSec).toFixed(1) : '0.0';
+    const userMsg = isAudioTurn
+      ? appendLiveMsg({
+          role: 'user',
+          text: isTr() ? `🎙️ Ses kaydı (${durLabel}s) dinleniyor…` : `🎙️ Listening to audio (${durLabel}s)…`,
+          pendingAudio: true,
+          audioDuration: audioDurationSec,
+        })
+      : appendLiveMsg({ role: 'user', text });
     const inp = $('va-live-input');
     if (inp) inp.value = '';
     const interimEl = $('va-live-interim');
-    if (interimEl) { interimEl.textContent = ''; interimEl.classList.add('hidden'); }
+    if (interimEl) { interimEl.innerHTML = ''; interimEl.classList.add('hidden'); }
 
     // Instant deterministic shortcut for opening agy PTY (also tolerates STT typo "PTT")
     const ptyFolded = folded.replace(/[.!?]+$/g, '').trim();
-    if (/^(?:agy\s*(?:pty|ptt|terminal)(?:'?(?:yi|yu|i|u|ni))?\s*(?:ac|baslat)|(?:open|start)\s*(?:agy\s*)?(?:pty|terminal))$/.test(ptyFolded)) {
+    if (!isAudioTurn && /^(?:agy\s*(?:pty|ptt|terminal)(?:'?(?:yi|yu|i|u|ni))?\s*(?:ac|baslat)|(?:open|start)\s*(?:agy\s*)?(?:pty|terminal))$/.test(ptyFolded)) {
       const cwd = voiceState.liveCwd || SS.state?.sessionSnap?.workspacePath || '';
       if (callbacks.onOpenPty) {
         const res = await callbacks.onOpenPty({ cwd, prompt: '' });
@@ -2085,7 +2192,7 @@
     }
 
     // Instant deterministic shortcut for tracking the currently open Workspace task
-    if (/^(?:bu\s+)?(?:gorevi|isi|sohbeti)\s+takip\s+et$|^track\s+(?:this\s+)?(?:task|chat|conversation)$/.test(ptyFolded)) {
+    if (!isAudioTurn && /^(?:bu\s+)?(?:gorevi|isi|sohbeti)\s+takip\s+et$|^track\s+(?:this\s+)?(?:task|chat|conversation)$/.test(ptyFolded)) {
       const activeSess = SS.state?.sessionSnap;
       if (activeSess?.sessionId) {
         const baselineStepIndex = (SS.state?.sessionAllSteps || []).reduce((mx, s) => Math.max(mx, Number(s?.index || 0)), 0);
@@ -2142,7 +2249,7 @@
     }
 
     const explicitTaskRe = /(?:yeni\s+(?:bir\s+)?(?:is|gorev|sohbet)|is\s+(?:ekle|baslat|ac|ver)|gorev\s+(?:ekle|olustur|baslat|ac|ver)|swarm\s+(?:baslat|ac|olustur)|(?:new|add|create|start|launch)\s+(?:a\s+)?(?:new\s+)?(?:task|chat|swarm))/i;
-    if ((parsed.action === 'new_task' || parsed.action === 'swarm') && explicitTaskRe.test(folded)) {
+    if (!isAudioTurn && (parsed.action === 'new_task' || parsed.action === 'swarm') && explicitTaskRe.test(folded)) {
       const confirmText = isTr()
         ? `${parsed.projectName || 'General'} projesinde bu görevi başlatayım mı? "Evet" veya "İptal" diyebilirsin.`
         : `Should I start this task in ${parsed.projectName || 'General'}? Say "yes" or "cancel".`;
@@ -2191,6 +2298,8 @@
         .slice(0, 25);
       const startRes = await callbacks.onVoiceChatTurn({
         message: text,
+        audioId,
+        audioDurationSec,
         conversationId: voiceState.liveConvId || '',
         cwd: voiceState.liveCwd || (voiceState.liveConvId ? '' : (active?.workspacePath || '')),
         model: voiceState.liveModel || 'flash',
@@ -2239,7 +2348,11 @@
           }
 
           const fullText = String(run.text || '');
-          const parsedAct = splitVoiceAction(fullText);
+          const parsedAct = splitVoiceTags(fullText);
+          if (parsedAct.heardText && userMsg?.pendingAudio) {
+            userMsg.text = parsedAct.heardText;
+            userMsg.pendingAudio = false;
+          }
           const visibleText = parsedAct.visibleText;
           if (visibleText) {
             botMsg.text = visibleText;
@@ -2259,6 +2372,10 @@
             botMsg.streaming = false;
             botMsg.elapsedSec = run.durationSec || botMsg.elapsedSec;
             liveRunDone = true;
+            if (userMsg?.pendingAudio) {
+              userMsg.text = parsedAct.heardText || (isTr() ? `🎙️ Sesli mesaj (${durLabel}s)` : `🎙️ Voice message (${durLabel}s)`);
+              userMsg.pendingAudio = false;
+            }
             if (botMsg.conversationId) callbacks.onVoiceActivitySync?.(botMsg.conversationId);
 
             if (parsedAct.action) {
@@ -2350,7 +2467,7 @@
             } else if (!ttsSpeaking && !ttsQueue.length) {
               voiceState.livePhase = 'idle';
               renderLiveUiState();
-              scheduleHandsFreeRelisten(voiceState.tts ? 450 : 600);
+              scheduleHandsFreeRelisten(voiceState.tts ? 900 : 600);
             }
           }
         } catch {
@@ -2391,15 +2508,20 @@
         : `Browser requires <strong>HTTPS</strong> for Microphone &amp; Voice input. <a href="${esc(targetHttps)}" style="color:var(--ss-accent);font-weight:600;text-decoration:underline;margin-left:4px">Switch to HTTPS →</a>`;
       return;
     }
-    const supported = Boolean(getSpeechCtor());
+    const isHd = voiceState.vaMode === 'live' && voiceState.sttMode === 'gemini' && Boolean(callbacks.onUploadVoiceAudio);
+    const supported = isHd ? Boolean(navigator.mediaDevices?.getUserMedia) : Boolean(getSpeechCtor());
     if (supported) {
       note.classList.add('hidden');
       return;
     }
     note.classList.remove('hidden');
-    note.textContent = isTr()
-      ? 'Mikrofon API’si bu çerçevede kapalı — https:// veya http://127.0.0.1:4789 üzerinden Chrome/Edge’de sesli konuşabilir veya aşağıya yazarak akıllı görev yönlendirmesini kullanabilirsin.'
-      : 'SpeechRecognition is unavailable in this frame — open HTTPS or http://127.0.0.1:4789 in Chrome/Edge for voice input, or type a command below.';
+    note.textContent = isHd
+      ? (isTr()
+          ? 'Mikrofon erişimi bu çerçevede kapalı — HTTPS veya http://127.0.0.1:4789 üzerinden Chrome/Edge’de HD Ses kullanabilir veya aşağıya yazabilirsin.'
+          : 'Microphone access is unavailable here — open HTTPS or http://127.0.0.1:4789 in Chrome/Edge for HD Audio, or type below.')
+      : (isTr()
+          ? 'Mikrofon API’si bu çerçevede kapalı — https:// veya http://127.0.0.1:4789 üzerinden Chrome/Edge’de sesli konuşabilir veya aşağıya yazarak akıllı görev yönlendirmesini kullanabilirsin.'
+          : 'SpeechRecognition is unavailable in this frame — open HTTPS or http://127.0.0.1:4789 in Chrome/Edge for voice input, or type a command below.');
   }
 
   function refreshVoiceProjects() {
@@ -2481,6 +2603,16 @@
       autoBtn.classList.toggle('active', voiceState.autoRun);
       autoBtn.textContent = isTr() ? 'Oto 3s' : 'Auto 3s';
       autoBtn.classList.toggle('hidden', voiceState.vaMode === 'live');
+    }
+    const sttBtn = $('va-stt-mode-btn');
+    if (sttBtn) {
+      const isHd = voiceState.sttMode === 'gemini';
+      sttBtn.classList.toggle('active', isHd);
+      sttBtn.classList.toggle('hidden', voiceState.vaMode !== 'live');
+      sttBtn.textContent = isHd ? 'HD Ses' : 'Web STT';
+      sttBtn.title = isHd
+        ? (isTr() ? 'HD Ses aktif: sesi doğrudan Gemini dinler (tıkla → Web STT)' : 'HD Audio active: Gemini listens directly (click → Web STT)')
+        : (isTr() ? 'Tarayıcı STT aktif (tıkla → HD Ses)' : 'Browser STT active (click → HD Audio)');
     }
     const hfBtn = $('va-handsfree-btn');
     if (hfBtn) {
@@ -2768,9 +2900,229 @@
     }
   }
 
+  function cleanupHdRec(rec) {
+    if (!rec) return;
+    if (rec.uiTimer) {
+      clearInterval(rec.uiTimer);
+      rec.uiTimer = null;
+    }
+    try { rec.proc?.disconnect(); } catch { /* ignore */ }
+    try { rec.src?.disconnect(); } catch { /* ignore */ }
+    try { rec.stream?.getTracks().forEach((t) => t.stop()); } catch { /* ignore */ }
+    try { rec.ctx?.close(); } catch { /* ignore */ }
+  }
+
+  function stopHdAudioRecording({ discard = true } = {}) {
+    const rec = hdRec;
+    if (!rec) return;
+    if (discard) {
+      rec.done = true;
+      hdRec = null;
+      cleanupHdRec(rec);
+      const il = $('va-live-interim');
+      if (il) { il.innerHTML = ''; il.classList.add('hidden'); }
+      voiceState.listening = false;
+      commitListeningNow = null;
+      activeSpokenBuffer = '';
+      renderLiveUiState();
+    } else if (typeof rec.finalize === 'function') {
+      rec.finalize(false);
+    }
+  }
+
+  async function startHdAudioRecording() {
+    if (isInsecureRemoteHttp()) {
+      renderCompatNote();
+      SS.showToast?.(
+        isTr()
+          ? `Mikrofon için HTTPS adresine geçin: https://${location.host}`
+          : `Switch to HTTPS for microphone: https://${location.host}`,
+        'error'
+      );
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia) {
+      if (getSpeechCtor()) {
+        voiceState.sttMode = 'browser';
+        updateControlsUi();
+        startVoiceListening();
+      } else {
+        renderCompatNote();
+        $('va-live-input')?.focus();
+      }
+      return;
+    }
+    if (ttsSpeaking || !liveRunDone) {
+      await interruptLiveAssistant({ userPaused: false });
+    }
+    try { window.speechSynthesis?.cancel(); } catch { /* ignore */ }
+    voiceState.userStopped = false;
+    stopVoiceListening({ discard: true });
+
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1,
+        },
+      });
+    } catch {
+      SS.showToast?.(isTr() ? 'Mikrofon izni reddedildi.' : 'Microphone permission denied.', 'error');
+      setStatusText(isTr() ? 'Mikrofon izni reddedildi' : 'Microphone permission denied');
+      return;
+    }
+
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) {
+      stream.getTracks().forEach((t) => t.stop());
+      SS.showToast?.('AudioContext unavailable.', 'error');
+      return;
+    }
+
+    const ctx = new AC();
+    if (ctx.state === 'suspended') {
+      try { await ctx.resume(); } catch { /* ignore */ }
+    }
+    const src = ctx.createMediaStreamSource(stream);
+    const proc = ctx.createScriptProcessor(4096, 1, 1);
+    const rec = {
+      stream,
+      ctx,
+      src,
+      proc,
+      chunks: [],
+      sampleRate: ctx.sampleRate || 48000,
+      startedAt: Date.now(),
+      speechStartAt: 0,
+      lastVoiceAt: 0,
+      heardSpeech: false,
+      noiseFloor: 0.006,
+      noiseSum: 0,
+      noiseCount: 0,
+      uiTimer: null,
+      done: false,
+      finalize: null,
+    };
+    hdRec = rec;
+    voiceState.listening = true;
+    activeSpokenBuffer = '__hd__';
+    renderLiveUiState();
+
+    const finalize = async (discard = false) => {
+      if (rec.done) return;
+      rec.done = true;
+      hdRec = null;
+      commitListeningNow = null;
+      activeSpokenBuffer = '';
+      cleanupHdRec(rec);
+      voiceState.listening = false;
+      renderLiveUiState();
+      const il = $('va-live-interim');
+      if (discard || !rec.heardSpeech) {
+        if (il) { il.innerHTML = ''; il.classList.add('hidden'); }
+        setStatusText(discard ? (isTr() ? 'Durduruldu' : 'Stopped') : (isTr() ? 'Ses algılanmadı' : 'No speech detected'));
+        return;
+      }
+
+      // Trim leading/trailing silence (250ms pre-roll & post-roll)
+      const sr = rec.sampleRate;
+      const chunkSec = 4096 / sr;
+      const startSec = Math.max(0, (rec.speechStartAt - rec.startedAt) / 1000 - 0.25);
+      const endSec = ((rec.lastVoiceAt - rec.startedAt) / 1000) + 0.25;
+      const iStart = Math.max(0, Math.floor(startSec / chunkSec));
+      const iEnd = Math.min(rec.chunks.length, Math.ceil(endSec / chunkSec) + 1);
+      const trimmed = rec.chunks.slice(iStart, Math.max(iStart + 1, iEnd));
+      const totalSamples = trimmed.reduce((acc, c) => acc + c.length, 0);
+      const durSec = totalSamples / sr;
+      if (durSec < 0.25) {
+        if (il) { il.innerHTML = ''; il.classList.add('hidden'); }
+        setStatusText(isTr() ? 'Ses çok kısaydı' : 'Audio too short');
+        return;
+      }
+
+      if (il) {
+        il.innerHTML = esc(isTr() ? `🎙️ Ses gönderiliyor (${durSec.toFixed(1)}s)…` : `🎙️ Uploading audio (${durSec.toFixed(1)}s)…`);
+        il.classList.remove('hidden');
+      }
+      try {
+        const wavBytes = encodeWav16k(trimmed, sr);
+        const blob = new Blob([wavBytes], { type: 'audio/wav' });
+        const up = await callbacks.onUploadVoiceAudio(blob);
+        if (il) { il.innerHTML = ''; il.classList.add('hidden'); }
+        await sendLiveChatMessage('', { audioId: up.audioId, audioDurationSec: durSec });
+      } catch (err) {
+        if (il) { il.innerHTML = ''; il.classList.add('hidden'); }
+        SS.showToast?.(err?.message || (isTr() ? 'Ses yüklenemedi.' : 'Audio upload failed.'), 'error');
+      }
+    };
+
+    rec.finalize = finalize;
+    commitListeningNow = () => finalize(false);
+
+    proc.onaudioprocess = (ev) => {
+      if (rec.done) return;
+      const data = ev.inputBuffer.getChannelData(0);
+      const copy = new Float32Array(data.length);
+      copy.set(data);
+      rec.chunks.push(copy);
+
+      let sumSq = 0;
+      for (let i = 0; i < data.length; i++) sumSq += data[i] * data[i];
+      const rms = Math.sqrt(sumSq / Math.max(1, data.length));
+      const now = Date.now();
+      const elapsed = now - rec.startedAt;
+
+      if (elapsed <= 350 && !rec.heardSpeech) {
+        rec.noiseSum += rms;
+        rec.noiseCount += 1;
+        const avg = rec.noiseSum / rec.noiseCount;
+        rec.noiseFloor = Math.min(0.04, Math.max(0.004, avg));
+      }
+      const threshold = Math.max(0.015, rec.noiseFloor * 2.5);
+      if (rms >= threshold) {
+        if (!rec.heardSpeech) {
+          rec.heardSpeech = true;
+          rec.speechStartAt = now;
+        }
+        rec.lastVoiceAt = now;
+      }
+
+      if (rec.heardSpeech && now - rec.lastVoiceAt >= 1850 && now - rec.speechStartAt >= 300) {
+        finalize(false);
+      } else if (elapsed >= 60000) {
+        finalize(false);
+      } else if (!rec.heardSpeech && elapsed >= 10000) {
+        finalize(true);
+      }
+    };
+
+    src.connect(proc);
+    proc.connect(ctx.destination);
+
+    rec.uiTimer = setInterval(() => {
+      if (rec.done) return;
+      const il = $('va-live-interim');
+      if (!il) return;
+      if (!rec.heardSpeech) {
+        il.innerHTML = esc(isTr() ? '🎙️ HD Dinliyor… (konuşmaya başla)' : '🎙️ HD Listening… (start speaking)');
+      } else {
+        const s = Math.max(0, (Date.now() - rec.speechStartAt) / 1000).toFixed(1);
+        il.innerHTML = `${esc(isTr() ? `🎙️ HD Kayıt · ${s}s` : `🎙️ HD Recording · ${s}s`)}<span class="va-interim-hint">${esc(isTr() ? ' • durunca gönderilir (veya mikrofona bas)' : ' • sends after pause (or tap mic)')}</span>`;
+      }
+      il.classList.remove('hidden');
+    }, 150);
+  }
+
   function stopVoiceListening({ discard = true } = {}) {
     clearSilenceTimer();
     commitListeningNow = null;
+    if (hdRec) {
+      stopHdAudioRecording({ discard });
+      return;
+    }
     if (discard) activeSpokenBuffer = '';
     if (recognition) {
       try { recognition.onend = null; recognition.stop(); } catch { /* ignore */ }
@@ -2782,6 +3134,10 @@
   }
 
   function startVoiceListening() {
+    if (voiceState.vaMode === 'live' && voiceState.sttMode === 'gemini' && callbacks.onUploadVoiceAudio) {
+      startHdAudioRecording();
+      return;
+    }
     cancelCountdown();
     clearRelistenTimer();
     clearSilenceTimer();
@@ -3178,6 +3534,13 @@
       renderPlanCard();
     });
 
+    $('va-stt-mode-btn')?.addEventListener('click', () => {
+      if (voiceState.listening) stopVoiceListening({ discard: true });
+      voiceState.sttMode = voiceState.sttMode === 'gemini' ? 'browser' : 'gemini';
+      safeSet(LS_STT_MODE, voiceState.sttMode);
+      updateControlsUi();
+    });
+
     $('va-handsfree-btn')?.addEventListener('click', () => {
       voiceState.handsFree = !voiceState.handsFree;
       safeSet(LS_HANDSFREE, voiceState.handsFree ? '1' : '0');
@@ -3396,5 +3759,7 @@
     normalizeVoiceStt,
     pickBestSpeechAlternative,
     computeSilenceDelayMs,
+    encodeWav16k,
+    splitVoiceTags,
   });
 })();

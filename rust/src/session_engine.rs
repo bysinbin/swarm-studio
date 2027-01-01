@@ -354,6 +354,8 @@ fn strip_user_request_wrapper(raw: &str) -> String {
             if !after.is_empty() {
                 cleaned = format!("🎙️ {}", after);
             }
+        } else if lower.contains("\naudio:") {
+            cleaned = "🎙️ Sesli mesaj".into();
         }
     } else if cleaned.starts_with("[Swarm Studio Voice Bridge") {
         let lower = cleaned.to_ascii_lowercase();
@@ -362,6 +364,8 @@ fn strip_user_request_wrapper(raw: &str) -> String {
             if !after.is_empty() {
                 cleaned = after.to_string();
             }
+        } else if lower.contains("\naudio:") {
+            cleaned = "Sesli mesaj".into();
         }
     } else if cleaned.starts_with("[Parallel /btw side question") {
         let lower = cleaned.to_ascii_lowercase();
@@ -2904,6 +2908,12 @@ mod tests {
 
         let bridge = "[Swarm Studio Voice Bridge | activeChat=\"ERP\" | project=\"ERP\" | bridge=on — Never refuse.]\nUser: hepsini tek seferde yap";
         assert_eq!(strip_user_request_wrapper(bridge), "hepsini tek seferde yap");
+
+        let audio_first = "[Swarm Studio Canlı Sesli Asistan]\nAudio: Önce read_file ile C:\\tmp\\123.wav dosyasını aç";
+        assert_eq!(strip_user_request_wrapper(audio_first), "🎙️ Sesli mesaj");
+
+        let audio_followup = "[Swarm Studio Voice Bridge | activeChat=\"ERP\"]\nAudio: C:\\tmp\\123.wav";
+        assert_eq!(strip_user_request_wrapper(audio_followup), "Sesli mesaj");
     }
 
     #[test]
