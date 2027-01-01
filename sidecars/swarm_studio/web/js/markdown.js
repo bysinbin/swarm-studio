@@ -46,6 +46,17 @@
     return out;
   }
 
+  function extractLineBadge(fileUri) {
+    const hashIdx = String(fileUri || '').indexOf('#');
+    if (hashIdx < 0) return '';
+    const m = /^L(\d+)(?:-L?(\d+))?$/i.exec(String(fileUri).slice(hashIdx + 1).trim());
+    if (!m) return '';
+    const s = Number(m[1]);
+    const e = m[2] ? Number(m[2]) : s;
+    if (!s) return '';
+    return e > s ? `L${s}-${e}` : `L${s}`;
+  }
+
   function renderInline(text, knownNamesSet, knownNamesList, maxSeq) {
     let out = esc(text);
     const codeTokens = [];
@@ -54,9 +65,49 @@
       return `\u0000C${idx}\u0000`;
     });
 
-    out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) =>
-      `<a href="${url}" target="_blank" rel="noopener noreferrer" style="color:var(--ss-accent)">${label}</a>`
+    const linkTokens = [];
+    const stashLink = (html) => {
+      const idx = linkTokens.push(html) - 1;
+      return `\u0000L${idx}\u0000`;
+    };
+
+    // File links: [label](file:///c:/path/to/file.php#L10-L25)
+    // Note: allow spaces inside path if not ending with ')', keep balancedparens simple.
+    out = out.replace(/\[([^\]]+)\]\((file:\/\/[^\s)]+)\)/gi, (_, label, url) => {
+      const lineBadge = extractLineBadge(url);
+      const badgeHtml = lineBadge ? `<span class="md-line-badge">${esc(lineBadge)}</span>` : '';
+      return stashLink(
+        `<button type="button" class="md-file-link" data-file-uri="${url}" title="${url}">` +
+        `<svg class="md-link-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2.5h5.2l2.8 2.8V13a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3.5a1 1 0 0 1 1-1Z"/><path d="M9 2.6V5.5h2.9"/></svg>` +
+        `<span>${label}</span>${badgeHtml}</button>`
+      );
+    });
+
+    // Conversation links: [label](conversation://<id>)
+    out = out.replace(/\[([^\]]+)\]\((conversation:\/\/[A-Za-z0-9._-]+)\)/gi, (_, label, url) => {
+      const convId = url.replace(/^conversation:\/\//i, '');
+      return stashLink(
+        `<button type="button" class="md-conv-link" data-conv-link="${convId}" title="Open conversation ${convId}">` +
+        `<svg class="md-link-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 3.5h11v7.5H6.8L3.6 13.5V11H2.5Z"/></svg>` +
+        `<span>${label}</span></button>`
+      );
+    });
+
+    // Explicit external HTTP/HTTPS links
+    out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/gi, (_, label, url) =>
+      stashLink(
+        `<a class="md-ext-link" href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`
+      )
     );
+
+    // Bare HTTP/HTTPS URLs (stash avoids double-linking attributes)
+    out = out.replace(/(^|[\s(])(https?:\/\/[^\s<>"')]+)/gi, (full, pre, url) => {
+      const trailMatch = /[.,;:!?]+$/.exec(url);
+      const trail = trailMatch ? trailMatch[0] : '';
+      const cleanUrl = trail ? url.slice(0, -trail.length) : url;
+      if (!cleanUrl) return full;
+      return `${pre}${stashLink(`<a class="md-ext-link" href="${cleanUrl}" target="_blank" rel="noopener noreferrer">${cleanUrl}</a>`)}${trail}`;
+    });
 
     out = out.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
     out = out.replace(/\*([^*\n]+)\*/g, '<em>$1</em>');
@@ -77,6 +128,8 @@
       return full;
     });
 
+    // Restore link HTML first, then inline code placeholders (so backticks inside link labels work!)
+    out = out.replace(/\u0000L(\d+)\u0000/g, (_, i) => linkTokens[Number(i)]);
     out = out.replace(/\u0000C(\d+)\u0000/g, (_, i) => codeTokens[Number(i)]);
     return out;
   }
@@ -236,5 +289,5 @@
     });
   }
 
-  Object.assign(SS, { renderMarkdown, copyCodeBlock, clearMarkdownCache });
+  Object.assign(SS, { renderMarkdown, highlightCode, copyCodeBlock, clearMarkdownCache });
 })();

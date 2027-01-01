@@ -1918,3 +1918,306 @@ pub async fn control_agy_server(action: &str) -> (u16, Value) {
         Err(_) => (504, json!({ "ok": false, "error": format!("agy server {} timed out", clean) })),
     }
 }
+
+// ---------------------------------------------------------------------------
+// Workspace & Brain file preview (realpath-contained + secret blocklist)
+// ---------------------------------------------------------------------------
+
+const FILE_PREVIEW_TEXT_MAX_BYTES: usize = 512 * 1024;
+const FILE_PREVIEW_IMG_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+const BLOCKED_SECRET_FILENAMES: &[&str] = &[
+    "auth_config.json",
+    "ca_key.pem",
+    "server_key.pem",
+    ".poseavsc-credentials.json",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+];
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub fn decode_file_uri(raw: &str) -> (String, Option<usize>, Option<usize>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (String::new(), None, None);
+    }
+
+    let (before_hash, hash_part) = match trimmed.split_once('#') {
+        Some((b, h)) => (b, Some(h)),
+        None => (trimmed, None),
+    };
+
+    let mut start_line: Option<usize> = None;
+    let mut end_line: Option<usize> = None;
+    if let Some(h) = hash_part {
+        static LINE_RE: OnceLock<Regex> = OnceLock::new();
+        let re = LINE_RE.get_or_init(|| Regex::new(r"(?i)^L(\d+)(?:-L?(\d+))?$").unwrap());
+        if let Some(caps) = re.captures(h.trim()) {
+            let s = caps.get(1).and_then(|m| m.as_str().parse::<usize>().ok()).filter(|&n| n > 0);
+            let e = caps.get(2).and_then(|m| m.as_str().parse::<usize>().ok()).filter(|&n| n > 0);
+            if let Some(sn) = s {
+                start_line = Some(sn);
+                end_line = Some(e.map(|en| en.max(sn)).unwrap_or(sn));
+            }
+        }
+    }
+
+    let without_query = before_hash.split('?').next().unwrap_or(before_hash);
+    let lower = without_query.to_ascii_lowercase();
+    let is_file_uri = lower.starts_with("file://");
+    let stripped = if lower.starts_with("file://localhost/") {
+        &without_query[16..] // keep leading '/'
+    } else if lower.starts_with("file:///") {
+        &without_query[7..] // keep leading '/'
+    } else if lower.starts_with("file://") {
+        &without_query[7..]
+    } else {
+        without_query
+    };
+
+    let mut decoded = if is_file_uri {
+        percent_decode_utf8(stripped)
+    } else {
+        stripped.to_string()
+    };
+
+    #[cfg(windows)]
+    {
+        let bytes = decoded.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+        {
+            decoded = decoded[1..].to_string();
+        }
+        decoded = decoded.replace('/', "\\");
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = is_file_uri;
+    }
+
+    (decoded, start_line, end_line)
+}
+
+fn strip_windows_verbatim(p: &Path) -> String {
+    let s = p.to_string_lossy().to_string();
+    s.strip_prefix(r"\\?\").map(|x| x.to_string()).unwrap_or(s)
+}
+
+fn is_blocked_secret_filename(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    BLOCKED_SECRET_FILENAMES.iter().any(|b| *b == lower)
+}
+
+pub fn list_allowed_file_roots() -> Vec<PathBuf> {
+    hydrate_meta_cache();
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if p.as_os_str().is_empty() || !p.is_dir() {
+            return;
+        }
+        if !roots.iter().any(|e| e == &p) {
+            roots.push(p);
+        }
+    };
+
+    if let Ok(guard) = meta_cache().lock() {
+        for info in guard.projects.values() {
+            if !info.workspace_path.trim().is_empty() {
+                push_unique(PathBuf::from(info.workspace_path.trim()));
+            }
+        }
+    }
+    for app_dir in find_app_data_dirs() {
+        push_unique(app_dir.join("brain"));
+        push_unique(app_dir.join("sidecar_data").join("swarm-studio").join("uploads"));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        push_unique(cwd);
+    }
+    roots
+}
+
+fn image_content_type(ext: &str) -> Option<&'static str> {
+    match ext {
+        ".png" => Some("image/png"),
+        ".jpg" | ".jpeg" => Some("image/jpeg"),
+        ".webp" => Some("image/webp"),
+        ".gif" => Some("image/gif"),
+        ".svg" => Some("image/svg+xml"),
+        ".bmp" => Some("image/bmp"),
+        ".ico" => Some("image/x-icon"),
+        _ => None,
+    }
+}
+
+pub fn read_workspace_file(raw_uri_or_path: &str) -> Result<Value, (u16, String)> {
+    let raw = raw_uri_or_path.trim();
+    if raw.is_empty() || raw.contains('\0') {
+        return Err((400, "File URI or path is required.".into()));
+    }
+    let (decoded, start_line, end_line) = decode_file_uri(raw);
+    if decoded.is_empty() || decoded.contains('\0') {
+        return Err((400, "Invalid file URI or path.".into()));
+    }
+    let p = Path::new(&decoded);
+    if !p.is_absolute() {
+        return Err((400, "File path must be absolute.".into()));
+    }
+    let file_name = p
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    if is_blocked_secret_filename(&file_name) {
+        return Err((403, "Access to sensitive credential/key files is blocked.".into()));
+    }
+    if !p.exists() {
+        return Err((404, "File not found.".into()));
+    }
+    if !p.is_file() {
+        return Err((400, "Target path is not a regular file.".into()));
+    }
+    let real = fs::canonicalize(p).map_err(|_| (404, "File could not be resolved.".into()))?;
+    let real_name = real
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&file_name);
+    if is_blocked_secret_filename(real_name) {
+        return Err((403, "Access to sensitive credential/key files is blocked.".into()));
+    }
+
+    let roots = list_allowed_file_roots();
+    if !roots.iter().any(|r| within_dir(r, &real)) {
+        return Err((403, "Path is outside allowed project workspaces and brain directories.".into()));
+    }
+
+    let meta = fs::metadata(&real).map_err(|_| (404, "File metadata unavailable.".into()))?;
+    let size = meta.len() as usize;
+    let disp_path = strip_windows_verbatim(&real);
+    let ext = real
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| format!(".{}", s.to_ascii_lowercase()))
+        .unwrap_or_default();
+
+    if let Some(ct) = image_content_type(&ext) {
+        if size > FILE_PREVIEW_IMG_MAX_BYTES {
+            return Err((413, "Image too large to preview (max 8 MB).".into()));
+        }
+        return Ok(json!({
+            "kind": "image",
+            "name": real_name,
+            "path": disp_path,
+            "ext": ext,
+            "contentType": ct,
+            "size": size,
+            "_path": disp_path,
+        }));
+    }
+
+    let truncated = size > FILE_PREVIEW_TEXT_MAX_BYTES;
+    let mut f = File::open(&real).map_err(|_| (500, "Failed to open file.".into()))?;
+    let read_len = size.min(FILE_PREVIEW_TEXT_MAX_BYTES);
+    let mut buf = vec![0u8; read_len];
+    let n = f.read(&mut buf).map_err(|_| (500, "Failed to read file.".into()))?;
+    buf.truncate(n);
+
+    if buf.iter().take(4096).any(|&b| b == 0) {
+        return Ok(json!({
+            "kind": "binary",
+            "name": real_name,
+            "path": disp_path,
+            "ext": ext,
+            "size": size,
+            "truncated": truncated,
+            "text": "",
+            "totalLines": 0,
+            "startLine": start_line,
+            "endLine": end_line,
+        }));
+    }
+
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let total_lines = if text.is_empty() { 0 } else { text.lines().count() };
+    let clamped_start = start_line.map(|s| if total_lines > 0 { s.min(total_lines) } else { s });
+    let clamped_end = end_line.map(|e| {
+        let base = clamped_start.unwrap_or(e);
+        if total_lines > 0 { e.max(base).min(total_lines) } else { e.max(base) }
+    });
+
+    Ok(json!({
+        "kind": "text",
+        "name": real_name,
+        "path": disp_path,
+        "ext": ext,
+        "size": size,
+        "truncated": truncated,
+        "text": text,
+        "totalLines": total_lines,
+        "startLine": clamped_start,
+        "endLine": clamped_end,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_file_uri_handles_utf8_and_line_anchors() {
+        let (p, s, e) = decode_file_uri(
+            "file:///c:/Users/Ulmo/OneDrive/Masa%C3%BCst%C3%BC/Projects/ERP/includes/db.php#L10-L25",
+        );
+        assert!(p.contains("Masaüstü"));
+        assert!(p.ends_with("db.php"));
+        assert_eq!(s, Some(10));
+        assert_eq!(e, Some(25));
+
+        let (p2, s2, e2) = decode_file_uri(
+            "file://localhost/c:/Users/Ulmo/OneDrive/Masaüstü/ag/swarmui/rust/src/tls.rs#L7",
+        );
+        assert!(p2.contains("Masaüstü"));
+        assert!(p2.ends_with("tls.rs"));
+        assert_eq!(s2, Some(7));
+        assert_eq!(e2, Some(7));
+    }
+
+    #[test]
+    fn read_workspace_file_blocks_secrets_and_outside_paths() {
+        let err_secret = read_workspace_file("file:///c:/Users/Ulmo/.gemini/antigravity/sidecar_data/swarm-studio/auth_config.json");
+        assert_eq!(err_secret.unwrap_err().0, 403);
+
+        let err_key = read_workspace_file("file:///c:/Users/Ulmo/.ssh/id_ed25519");
+        assert_eq!(err_key.unwrap_err().0, 403);
+
+        #[cfg(windows)]
+        {
+            let err_out = read_workspace_file("C:\\Windows\\System32\\drivers\\etc\\hosts");
+            assert_eq!(err_out.unwrap_err().0, 403);
+        }
+    }
+}

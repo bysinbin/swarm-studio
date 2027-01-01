@@ -5168,3 +5168,329 @@ button.artifact-chip:hover { border-color: var(--ss-accent); background: var(--s
   gap: 8px;
   flex-wrap: wrap;
 }
+
+/* ==========================================================================
+   Clickable File, Conversation & External Markdown Links + Code Line Viewer
+   ========================================================================== */
+.md-file-link,
+.md-conv-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  margin: 0 1px;
+  border-radius: 5px;
+  border: 1px solid var(--ss-border-strong);
+  background: var(--ss-surface-2);
+  color: var(--ss-accent);
+  font: inherit;
+  font-size: 0.92em;
+  line-height: 1.35;
+  vertical-align: baseline;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+.md-file-link:hover,
+.md-conv-link:hover {
+  background: var(--ss-accent-soft);
+  border-color: var(--ss-accent);
+}
+.md-conv-link {
+  color: var(--ss-active);
+}
+.md-conv-link:hover {
+  background: var(--ss-active-soft);
+  border-color: var(--ss-active);
+}
+.md-link-ico {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.md-line-badge {
+  display: inline-block;
+  margin-left: 2px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--ss-surface);
+  color: var(--ss-text-2);
+  font-family: var(--ss-mono, ui-monospace, monospace);
+  font-size: 0.85em;
+}
+.md-ext-link {
+  color: var(--ss-accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.md-ext-link:hover {
+  opacity: 0.85;
+}
+
+.code-line-view {
+  width: 100%;
+  min-height: 100%;
+  padding: 10px 0;
+  background: var(--ss-surface-2);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-x: auto;
+}
+.code-line-row {
+  display: flex;
+  align-items: flex-start;
+  padding: 0 14px 0 0;
+  white-space: pre;
+}
+.code-line-row.is-hl {
+  background: var(--ss-accent-soft);
+  box-shadow: inset 3px 0 0 var(--ss-accent);
+}
+.code-ln {
+  flex: 0 0 52px;
+  padding: 0 10px 0 8px;
+  text-align: right;
+  color: var(--ss-text-muted);
+  user-select: none;
+  font-size: 11px;
+}
+.code-line-row.is-hl .code-ln {
+  color: var(--ss-accent);
+  font-weight: 600;
+}
+.code-src {
+  flex: 1;
+  min-width: 0;
+}
+
+/* ==========================================================================
+   Real-Time Two-Way Voice Chat (`Canlı Sohbet`)
+   ========================================================================== */
+.va-mode-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 11px;
+  background: var(--ss-surface);
+  border-bottom: 1px solid var(--ss-border);
+  flex-shrink: 0;
+}
+.va-mode-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--ss-radius-sm);
+  background: var(--ss-surface-2);
+  border: 1px solid var(--ss-border);
+}
+.va-mode-tabs .seg-btn {
+  height: 22px;
+  padding: 0 9px;
+  font-size: 11px;
+}
+.va-live-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 320px;
+  max-height: min(56vh, 420px);
+}
+.va-task-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.va-live-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.va-speed-select {
+  height: 24px;
+  font-size: 11px;
+  padding: 0 6px;
+  width: auto;
+  max-width: 150px;
+}
+.va-live-state {
+  font-size: 10px;
+}
+.va-live-state.is-listening {
+  color: var(--ss-danger);
+  border-color: rgba(239, 68, 68, 0.45);
+  background: rgba(239, 68, 68, 0.12);
+}
+.va-live-state.is-thinking {
+  color: var(--ss-accent);
+  border-color: rgba(139, 92, 246, 0.45);
+  background: var(--ss-accent-soft);
+}
+.va-live-state.is-speaking {
+  color: var(--ss-active);
+  border-color: rgba(45, 212, 191, 0.45);
+  background: var(--ss-active-soft);
+}
+.va-chat-log {
+  flex: 1;
+  min-height: 190px;
+  max-height: 310px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  border-radius: var(--ss-radius-md);
+  background: var(--ss-surface-2);
+  border: 1px solid var(--ss-border);
+}
+.va-chat-empty {
+  margin: auto 0;
+  padding: 16px 12px;
+  text-align: center;
+  font-size: 11.8px;
+  line-height: 1.5;
+  color: var(--ss-text-2);
+}
+.va-bubble {
+  max-width: 88%;
+  padding: 7px 10px;
+  border-radius: 12px;
+  font-size: 12.2px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+.va-bubble.is-user {
+  align-self: flex-end;
+  background: var(--ss-accent);
+  color: #fff;
+  border-bottom-right-radius: 4px;
+}
+.va-bubble.is-assistant {
+  align-self: flex-start;
+  background: var(--ss-surface);
+  color: var(--ss-text);
+  border: 1px solid var(--ss-border-strong);
+  border-bottom-left-radius: 4px;
+}
+.va-bubble.is-error {
+  border-color: rgba(239, 68, 68, 0.5);
+  color: var(--ss-danger);
+}
+.va-bubble-text p {
+  margin: 0 0 4px;
+}
+.va-bubble-text p:last-child {
+  margin-bottom: 0;
+}
+.va-inline-confirm {
+  margin-top: 7px;
+  padding: 8px;
+  border-radius: var(--ss-radius-sm);
+  background: var(--ss-surface-2);
+  border: 1px solid var(--ss-border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.va-confirm-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.va-confirm-prompt {
+  font-size: 11.5px;
+  color: var(--ss-text);
+}
+.va-confirm-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.va-typing-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 14px;
+}
+.va-typing-dots span {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--ss-text-muted);
+  animation: va-dot-bounce 1s infinite ease-in-out;
+}
+.va-typing-dots span:nth-child(2) { animation-delay: 0.16s; }
+.va-typing-dots span:nth-child(3) { animation-delay: 0.32s; }
+@keyframes va-dot-bounce {
+  0%, 80%, 100% { opacity: 0.35; transform: scale(0.8); }
+  40% { opacity: 1; transform: scale(1.1); }
+}
+.va-live-interim {
+  padding: 4px 8px;
+  border-radius: var(--ss-radius-sm);
+  background: var(--ss-surface-hover);
+  border: 1px dashed var(--ss-border-strong);
+  font-size: 11.2px;
+  color: var(--ss-text-2);
+  font-style: italic;
+}
+.va-live-controls {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-shrink: 0;
+}
+.va-live-orb-btn {
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  border: 1px solid var(--ss-border-strong);
+  background: radial-gradient(circle at 32% 30%, var(--ss-accent-soft), var(--ss-surface-2) 72%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: transform 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+}
+.va-live-orb-btn .va-bars {
+  gap: 2.5px;
+  height: 16px;
+}
+.va-live-orb-btn .va-bar {
+  width: 2.5px;
+  height: 13px;
+}
+.va-live-orb-btn:hover {
+  transform: scale(1.05);
+  border-color: var(--ss-accent);
+}
+.va-live-orb-btn.is-listening {
+  border-color: rgba(239, 68, 68, 0.75);
+  background: radial-gradient(circle at 32% 30%, rgba(239, 68, 68, 0.3), var(--ss-surface-2) 75%);
+  animation: va-orb-ripple 1.4s ease-out infinite;
+}
+.va-live-orb-btn.is-listening .va-bar {
+  background: var(--ss-danger);
+}
+.va-live-orb-btn.is-speaking {
+  border-color: rgba(45, 212, 191, 0.75);
+  box-shadow: 0 0 0 3px var(--ss-active-soft);
+}
+.va-live-orb-btn.is-speaking .va-bar {
+  background: var(--ss-active);
+}
+.va-live-input {
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+  padding: 0 10px;
+}

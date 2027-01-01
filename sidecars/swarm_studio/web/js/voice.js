@@ -21,6 +21,9 @@
   const LS_TTS = 'swarm-studio.voiceTts';
   const LS_AUTO = 'swarm-studio.voiceAutoRun';
   const LS_HIST = 'swarm-studio.voiceHistory';
+  const LS_VA_MODE = 'swarm-studio.voiceMode';
+  const LS_HANDSFREE = 'swarm-studio.voiceHandsFree';
+  const LS_LIVE_MODEL = 'swarm-studio.voiceLiveModel';
 
   function safeGet(k, fallback = '') {
     try {
@@ -364,6 +367,15 @@
 
   const voiceState = {
     open: false,
+    vaMode: safeGet(LS_VA_MODE, 'live') === 'task' ? 'task' : 'live',
+    handsFree: safeGet(LS_HANDSFREE, '1') !== '0',
+    liveModel: safeGet(LS_LIVE_MODEL, 'flash_lite') || 'flash_lite',
+    liveConvId: '',
+    liveMessages: [],
+    livePhase: 'idle', // 'idle' | 'listening' | 'thinking' | 'speaking'
+    liveRunId: '',
+    userStopped: false,
+    pendingConfirm: null,
     lang: safeGet(LS_LANG, 'tr-TR') === 'en-US' ? 'en-US' : 'tr-TR',
     tts: safeGet(LS_TTS, '1') !== '0',
     autoRun: safeGet(LS_AUTO, '0') === '1',
@@ -388,6 +400,14 @@
   let countdownTimer = null;
   let countdownLeft = 0;
   let lastAutoExecSig = '';
+  let livePollTimer = null;
+  let relistenTimer = null;
+  let ttsQueue = [];
+  let ttsSpeaking = false;
+  let ttsSessionGen = 0;
+  let spokenOffset = 0;
+  let liveRunDone = true;
+  let liveMsgSeq = 0;
 
   const $ = (id) => document.getElementById(id);
 
@@ -399,15 +419,134 @@
     return voiceState.lang === 'tr-TR';
   }
 
+  function speechToPlainText(md) {
+    const tr = isTr();
+    return String(md || '')
+      .replace(/```[\s\S]*?```/g, tr ? ' kod bloğu eklendi. ' : ' code block omitted. ')
+      .replace(/\[([^\]]+)\]\((?:file|conversation|https?):\/\/[^)]+\)/gi, '$1')
+      .replace(/https?:\/\/\S+/gi, '')
+      .replace(/`([^`\n]+)`/g, '$1')
+      .replace(/^[#>\-*+|:\s]+/gm, '')
+      .replace(/[*_~]+/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function pickVoiceForLang() {
+    const voices = window.speechSynthesis?.getVoices?.() || [];
+    const prefix = isTr() ? 'tr' : 'en';
+    return voices.find((v) => String(v.lang || '').toLowerCase().startsWith(prefix)) || null;
+  }
+
+  function clearRelistenTimer() {
+    if (relistenTimer) {
+      clearTimeout(relistenTimer);
+      relistenTimer = null;
+    }
+  }
+
+  function scheduleHandsFreeRelisten(delayMs = 450) {
+    clearRelistenTimer();
+    if (
+      !voiceState.handsFree ||
+      !voiceState.open ||
+      voiceState.vaMode !== 'live' ||
+      voiceState.userStopped ||
+      voiceState.listening ||
+      !getSpeechCtor() ||
+      isInsecureRemoteHttp()
+    ) {
+      return;
+    }
+    relistenTimer = setTimeout(() => {
+      relistenTimer = null;
+      if (
+        voiceState.open &&
+        voiceState.vaMode === 'live' &&
+        voiceState.handsFree &&
+        !voiceState.userStopped &&
+        !voiceState.listening &&
+        !ttsSpeaking &&
+        liveRunDone
+      ) {
+        startVoiceListening();
+      }
+    }, delayMs);
+  }
+
+  function stopTtsQueue() {
+    ttsSessionGen += 1;
+    ttsQueue = [];
+    ttsSpeaking = false;
+    clearRelistenTimer();
+    try { window.speechSynthesis?.cancel(); } catch { /* ignore */ }
+  }
+
+  function pumpTtsQueue(gen) {
+    if (gen !== ttsSessionGen) return;
+    if (ttsSpeaking) return;
+    if (!ttsQueue.length) {
+      if (liveRunDone) {
+        if (voiceState.livePhase === 'speaking' || voiceState.livePhase === 'thinking') {
+          voiceState.livePhase = 'idle';
+          renderLiveUiState();
+        }
+        scheduleHandsFreeRelisten(450);
+      }
+      return;
+    }
+    if (!voiceState.tts || !window.speechSynthesis) {
+      ttsQueue = [];
+      if (liveRunDone) {
+        voiceState.livePhase = 'idle';
+        renderLiveUiState();
+        scheduleHandsFreeRelisten(600);
+      }
+      return;
+    }
+    const nextText = ttsQueue.shift();
+    if (!nextText) {
+      pumpTtsQueue(gen);
+      return;
+    }
+    try {
+      const u = new SpeechSynthesisUtterance(nextText);
+      u.lang = voiceState.lang;
+      const v = pickVoiceForLang();
+      if (v) u.voice = v;
+      u.rate = 1.05;
+      ttsSpeaking = true;
+      voiceState.livePhase = 'speaking';
+      renderLiveUiState();
+      const finish = () => {
+        if (gen !== ttsSessionGen) return;
+        ttsSpeaking = false;
+        pumpTtsQueue(gen);
+      };
+      u.onend = finish;
+      u.onerror = finish;
+      window.speechSynthesis.speak(u);
+    } catch {
+      ttsSpeaking = false;
+      pumpTtsQueue(gen);
+    }
+  }
+
+  function enqueueTts(text, gen = ttsSessionGen) {
+    const clean = speechToPlainText(text);
+    if (!clean) return;
+    if (!voiceState.tts || !window.speechSynthesis) return;
+    ttsQueue.push(clean.slice(0, 320));
+    pumpTtsQueue(gen);
+  }
+
   function speakReply(text) {
     if (!voiceState.tts || !text || !window.speechSynthesis) return;
     try {
       window.speechSynthesis.cancel();
-      const u = new SpeechSynthesisUtterance(String(text).slice(0, 260));
+      const u = new SpeechSynthesisUtterance(speechToPlainText(text).slice(0, 260));
       u.lang = voiceState.lang;
-      const voices = window.speechSynthesis.getVoices?.() || [];
-      const prefix = isTr() ? 'tr' : 'en';
-      const match = voices.find((v) => String(v.lang || '').toLowerCase().startsWith(prefix));
+      const match = pickVoiceForLang();
       if (match) u.voice = match;
       u.rate = 1.04;
       window.speechSynthesis.speak(u);
@@ -434,7 +573,7 @@
       audioCtx = null;
     }
     analyser = null;
-    document.querySelectorAll('#va-orb-btn .va-bar').forEach((bar) => {
+    document.querySelectorAll('#va-orb-btn .va-bar, #va-live-orb-btn .va-bar').forEach((bar) => {
       bar.style.transform = 'scaleY(0.28)';
     });
   }
@@ -455,7 +594,7 @@
       const tick = () => {
         if (!voiceState.listening || !analyser) return;
         analyser.getByteFrequencyData(data);
-        const bars = document.querySelectorAll('#va-orb-btn .va-bar');
+        const bars = document.querySelectorAll('#va-orb-btn .va-bar, #va-live-orb-btn .va-bar');
         bars.forEach((bar, i) => {
           const val = data[Math.min(data.length - 1, 1 + i * 2)] || 0;
           const scale = Math.max(0.24, Math.min(1.65, 0.24 + (val / 255) * 1.45));
@@ -518,8 +657,373 @@
     const orb = $('va-orb-btn');
     if (orb) orb.classList.toggle('is-listening', voiceState.listening);
 
+    const liveOrb = $('va-live-orb-btn');
+    if (liveOrb) {
+      liveOrb.classList.toggle('is-listening', voiceState.listening);
+      liveOrb.classList.toggle('is-speaking', voiceState.livePhase === 'speaking');
+      liveOrb.classList.toggle('is-thinking', voiceState.livePhase === 'thinking');
+    }
+
     const micBtn = $('composer-mic-btn');
     if (micBtn) micBtn.classList.toggle('is-listening', voiceState.dictating);
+  }
+
+  function renderLiveUiState() {
+    const badge = $('va-live-state');
+    const stopBtn = $('va-live-stop-btn');
+    const phase = voiceState.listening ? 'listening' : voiceState.livePhase;
+    if (badge) {
+      if (phase === 'listening') {
+        badge.textContent = isTr() ? 'Dinliyor…' : 'Listening…';
+        badge.className = 'badge mono va-live-state is-listening';
+      } else if (phase === 'thinking') {
+        badge.textContent = isTr() ? 'Düşünüyor…' : 'Thinking…';
+        badge.className = 'badge mono va-live-state is-thinking';
+      } else if (phase === 'speaking') {
+        badge.textContent = isTr() ? 'Konuşuyor' : 'Speaking';
+        badge.className = 'badge mono va-live-state is-speaking';
+      } else {
+        badge.textContent = isTr() ? 'Hazır' : 'Ready';
+        badge.className = 'badge mono va-live-state';
+      }
+    }
+    if (stopBtn) {
+      const busy = phase === 'thinking' || phase === 'speaking' || phase === 'listening';
+      stopBtn.classList.toggle('hidden', !busy);
+    }
+    syncTopButtons();
+  }
+
+  function renderLiveChatLog() {
+    const log = $('va-chat-log');
+    if (!log) return;
+    if (!voiceState.liveMessages.length) {
+      log.innerHTML = `<div class="va-chat-empty">${
+        isTr()
+          ? '<strong>Canlı Sesli Sohbet</strong><br>Mikrofona dokun veya aşağıya yaz — asistan anlık yanıt verir ve sesli konuşur.<br><span class="muted">İpucu: "Durum ne?", "Basit görünüm" veya "ERP projesinde yeni görev aç: …" diyebilirsin.</span>'
+          : '<strong>Live Voice Chat</strong><br>Tap the mic or type below for real-time two-way conversation.<br><span class="muted">Tip: try "What is running?", "Simple view", or "Add task in ERP: …".</span>'
+      }</div>`;
+      return;
+    }
+    const mdRender = typeof SS.renderMarkdown === 'function' ? SS.renderMarkdown : (s) => esc(s);
+    log.innerHTML = voiceState.liveMessages.map((m) => {
+      if (m.confirmPlan) {
+        const p = m.confirmPlan;
+        const done = Boolean(m.resolved);
+        return (
+          `<div class="va-bubble is-assistant">` +
+          `<div class="va-bubble-text">${esc(m.text)}</div>` +
+          `<div class="va-inline-confirm">` +
+          `<div class="va-confirm-meta">` +
+          `<span class="badge mono">${esc(p.projectName || 'General')}</span>` +
+          `<span class="badge">${p.action === 'swarm' ? '/swarm' : (isTr() ? 'Yeni Görev' : 'New Task')}</span>` +
+          `</div>` +
+          `<div class="va-confirm-prompt">${esc(p.prompt)}</div>` +
+          (done
+            ? `<div class="muted" style="font-size:10.5px">${esc(m.resolvedLabel || '')}</div>`
+            : `<div class="va-confirm-actions">` +
+              `<button type="button" class="send-btn" style="height:24px;padding:0 10px;font-size:11px" data-va-confirm-msg="${m.id}">${isTr() ? 'Başlat' : 'Start'}</button>` +
+              `<button type="button" class="btn-ghost sm" style="height:24px;font-size:11px" data-va-cancel-msg="${m.id}">${isTr() ? 'İptal' : 'Cancel'}</button>` +
+              `</div>`) +
+          `</div>` +
+          `</div>`
+        );
+      }
+      const cls = m.role === 'user' ? 'is-user' : (m.error ? 'is-assistant is-error' : 'is-assistant');
+      const body = m.role === 'user'
+        ? esc(m.text)
+        : (m.text ? mdRender(m.text) : `<span class="va-typing-dots"><span></span><span></span><span></span></span>`);
+      return `<div class="va-bubble ${cls}"><div class="va-bubble-text">${body}</div></div>`;
+    }).join('');
+    log.scrollTop = log.scrollHeight;
+  }
+
+  function appendLiveMsg(msg) {
+    const id = ++liveMsgSeq;
+    const entry = { id, ...msg };
+    voiceState.liveMessages.push(entry);
+    if (voiceState.liveMessages.length > 60) {
+      voiceState.liveMessages.splice(0, voiceState.liveMessages.length - 60);
+    }
+    renderLiveChatLog();
+    return entry;
+  }
+
+  function stopLivePolling() {
+    if (livePollTimer) {
+      clearInterval(livePollTimer);
+      livePollTimer = null;
+    }
+  }
+
+  async function interruptLiveAssistant({ userPaused = false } = {}) {
+    stopTtsQueue();
+    stopLivePolling();
+    liveRunDone = true;
+    if (voiceState.liveRunId) {
+      const rid = voiceState.liveRunId;
+      voiceState.liveRunId = '';
+      try { await callbacks.onStopVoiceRun?.(rid); } catch { /* ignore */ }
+    }
+    voiceState.livePhase = 'idle';
+    if (userPaused) {
+      voiceState.userStopped = true;
+      stopVoiceListening();
+    }
+    renderLiveUiState();
+  }
+
+  async function resolveInlineConfirm(msgId, accepted) {
+    const msg = voiceState.liveMessages.find((m) => m.id === msgId) || voiceState.pendingConfirm?.msg;
+    const plan = msg?.confirmPlan || voiceState.pendingConfirm?.plan;
+    if (!msg || !plan || msg.resolved) return;
+    msg.resolved = true;
+    voiceState.pendingConfirm = null;
+    if (!accepted) {
+      msg.resolvedLabel = isTr() ? 'İptal edildi.' : 'Cancelled.';
+      renderLiveChatLog();
+      const reply = isTr() ? 'Tamam, iptal ettim.' : 'Okay, cancelled.';
+      enqueueAndFinish(reply);
+      return;
+    }
+    msg.resolvedLabel = isTr() ? 'Başlatılıyor…' : 'Starting…';
+    renderLiveChatLog();
+    try {
+      const res = await callbacks.onCreateTask?.({
+        projectId: plan.projectId || 'outside-of-project',
+        projectName: plan.projectName || 'General',
+        title: plan.title || makeTaskTitle(plan.prompt),
+        prompt: plan.prompt,
+        model: plan.model || ($('composer-model')?.value || '').trim(),
+        isSwarm: plan.action === 'swarm',
+      });
+      if (res?.ok) {
+        const rec = {
+          conversationId: res.conversationId || '',
+          projectName: plan.projectName || 'General',
+          title: res.title || plan.title || makeTaskTitle(plan.prompt),
+          prompt: plan.prompt,
+          at: Date.now(),
+        };
+        voiceState.history = [rec, ...voiceState.history.filter((x) => !rec.conversationId || x.conversationId !== rec.conversationId)].slice(0, 5);
+        saveHistory(voiceState.history);
+        msg.resolvedLabel = isTr() ? `✓ ${plan.projectName} projesinde başlatıldı` : `✓ Started in ${plan.projectName}`;
+        renderLiveChatLog();
+        enqueueAndFinish(isTr() ? `${plan.projectName} projesinde görevi başlattım.` : `Started the task in ${plan.projectName}.`);
+      } else {
+        msg.resolvedLabel = res?.error || (isTr() ? 'Başlatılamadı.' : 'Failed to start.');
+        renderLiveChatLog();
+      }
+    } catch (err) {
+      msg.resolvedLabel = err?.message || (isTr() ? 'Hata oluştu.' : 'Error occurred.');
+      renderLiveChatLog();
+    }
+  }
+
+  function enqueueAndFinish(replyText) {
+    liveRunDone = true;
+    const gen = ttsSessionGen;
+    if (voiceState.tts && window.speechSynthesis) {
+      enqueueTts(replyText, gen);
+    } else {
+      voiceState.livePhase = 'idle';
+      renderLiveUiState();
+      scheduleHandsFreeRelisten(600);
+    }
+  }
+
+  function extractCompletedSentences(buffer) {
+    const sentences = [];
+    let consumed = 0;
+    const re = /[.!?…\n]+(?:\s+|$)/g;
+    let m;
+    while ((m = re.exec(buffer)) !== null) {
+      const end = m.index + m[0].length;
+      const seg = buffer.slice(consumed, end).trim();
+      if (seg.length >= 12) {
+        sentences.push(seg);
+        consumed = end;
+      }
+    }
+    return { sentences, consumed };
+  }
+
+  async function sendLiveChatMessage(rawText) {
+    const text = String(rawText || '').trim();
+    if (!text) return;
+    const folded = foldTr(text);
+
+    // Handle pending inline confirmation via voice ("evet"/"başlat"/"iptal")
+    if (voiceState.pendingConfirm) {
+      if (/^(?:evet|tamam|baslat|gonder|onayla|yes|ok|start|confirm|run)$/.test(folded)) {
+        appendLiveMsg({ role: 'user', text });
+        await resolveInlineConfirm(voiceState.pendingConfirm.msg.id, true);
+        return;
+      }
+      if (/^(?:hayir|iptal|vazgec|no|cancel|stop)$/.test(folded)) {
+        appendLiveMsg({ role: 'user', text });
+        await resolveInlineConfirm(voiceState.pendingConfirm.msg.id, false);
+        return;
+      }
+    }
+
+    // Stop phrases
+    if (/^(?:dur|sus|stop|bekle|pause)$/.test(folded)) {
+      await interruptLiveAssistant({ userPaused: true });
+      appendLiveMsg({ role: 'assistant', text: isTr() ? 'Tamam, sustum. Konuşmak için mikrofona dokun.' : 'Paused. Tap the mic to resume.' });
+      return;
+    }
+    if (/^(?:kapat|gorusuruz|bye|goodbye|cikis)$/.test(folded)) {
+      await interruptLiveAssistant({ userPaused: true });
+      closeVoicePanel();
+      return;
+    }
+
+    // Stop any previous speech/run before starting new turn
+    await interruptLiveAssistant({ userPaused: false });
+    voiceState.userStopped = false;
+    appendLiveMsg({ role: 'user', text });
+    const inp = $('va-live-input');
+    if (inp) inp.value = '';
+    const interimEl = $('va-live-interim');
+    if (interimEl) { interimEl.textContent = ''; interimEl.classList.add('hidden'); }
+
+    // Check quick deterministic UI/status commands & explicit task creation
+    const parsed = parseVoiceCommand(text, {
+      projects: SS.state?.projects || [],
+      models: typeof SS.getLoadedModels === 'function' ? SS.getLoadedModels() : [],
+      currentProjectId: SS.state?.sessionSnap?.projectId || SS.state?.sessionProjectFilter || '',
+      currentSession: SS.state?.sessionSnap || null,
+      defaultMode: 'chat',
+    });
+
+    if (parsed.action === 'ui_view_mode') {
+      callbacks.onSetViewMode?.(parsed.uiArg);
+      const reply = parsed.uiArg === 'simple'
+        ? (isTr() ? 'Basit görünüme geçtim.' : 'Switched to Simple view.')
+        : (isTr() ? 'Detaylı görünüme geçtim.' : 'Switched to Detailed view.');
+      appendLiveMsg({ role: 'assistant', text: reply });
+      enqueueAndFinish(reply);
+      return;
+    }
+    if (parsed.action === 'ui_theme') {
+      callbacks.onSetTheme?.(parsed.uiArg);
+      const reply = isTr() ? 'Görünümü güncelledim.' : 'Theme updated.';
+      appendLiveMsg({ role: 'assistant', text: reply });
+      enqueueAndFinish(reply);
+      return;
+    }
+    if (parsed.action === 'status_report') {
+      const reply = callbacks.onGetStatusSummary?.(voiceState.lang) || (isTr() ? 'Durum bilgisi alınamadı.' : 'Status unavailable.');
+      appendLiveMsg({ role: 'assistant', text: reply });
+      enqueueAndFinish(reply);
+      return;
+    }
+
+    const explicitTaskRe = /(?:yeni\s+(?:bir\s+)?(?:is|gorev|sohbet)|is\s+(?:ekle|baslat|ac|ver)|gorev\s+(?:ekle|olustur|baslat|ac|ver)|swarm\s+(?:baslat|ac|olustur)|(?:new|add|create|start|launch)\s+(?:a\s+)?(?:new\s+)?(?:task|chat|swarm))/i;
+    if ((parsed.action === 'new_task' || parsed.action === 'swarm') && explicitTaskRe.test(folded)) {
+      const confirmText = isTr()
+        ? `${parsed.projectName || 'General'} projesinde bu görevi başlatayım mı? "Evet" veya "İptal" diyebilirsin.`
+        : `Should I start this task in ${parsed.projectName || 'General'}? Say "yes" or "cancel".`;
+      const msgObj = appendLiveMsg({ role: 'assistant', text: confirmText, confirmPlan: parsed, resolved: false });
+      voiceState.pendingConfirm = { msg: msgObj, plan: parsed };
+      enqueueAndFinish(confirmText);
+      return;
+    }
+
+    // Real-time two-way AI conversation turn via /api/voice/chat
+    if (!callbacks.onVoiceChatTurn || !callbacks.onPollVoiceRun) {
+      appendLiveMsg({ role: 'assistant', error: true, text: isTr() ? 'Canlı sesli sohbet yalnızca Rust Web uygulamasında aktif.' : 'Live voice chat requires the Rust standalone backend.' });
+      return;
+    }
+
+    const botMsg = appendLiveMsg({ role: 'assistant', text: '', streaming: true });
+    voiceState.livePhase = 'thinking';
+    liveRunDone = false;
+    spokenOffset = 0;
+    const myGen = ++ttsSessionGen;
+    renderLiveUiState();
+
+    try {
+      const active = SS.state?.sessionSnap;
+      const lastModel = [...(SS.state?.sessionAllSteps || [])].reverse().find((s) => s.category === 'model' && s.text);
+      const startRes = await callbacks.onVoiceChatTurn({
+        message: text,
+        conversationId: voiceState.liveConvId || '',
+        cwd: active?.workspacePath || '',
+        model: voiceState.liveModel || 'flash_lite',
+        lang: voiceState.lang,
+        projectName: active?.projectName || '',
+        contextTitle: active?.title || '',
+        contextSnippet: lastModel ? String(lastModel.text).slice(0, 1000) : '',
+      });
+      const runId = startRes?.run?.runId || '';
+      if (!runId) {
+        throw new Error(startRes?.error || (isTr() ? 'Sesli yanıt başlatılamadı.' : 'Failed to start voice reply.'));
+      }
+      voiceState.liveRunId = runId;
+
+      livePollTimer = setInterval(async () => {
+        if (myGen !== ttsSessionGen || voiceState.liveRunId !== runId) {
+          stopLivePolling();
+          return;
+        }
+        try {
+          const poll = await callbacks.onPollVoiceRun(runId);
+          const run = poll?.run;
+          if (!run) return;
+          if (run.conversationId && !voiceState.liveConvId) {
+            voiceState.liveConvId = run.conversationId;
+          }
+          const fullText = String(run.text || '');
+          if (fullText) {
+            botMsg.text = fullText;
+            renderLiveChatLog();
+            const unsp = fullText.slice(spokenOffset);
+            const { sentences, consumed } = extractCompletedSentences(unsp);
+            if (sentences.length) {
+              spokenOffset += consumed;
+              for (const s of sentences) enqueueTts(s, myGen);
+            }
+          }
+          if (run.done) {
+            stopLivePolling();
+            voiceState.liveRunId = '';
+            botMsg.streaming = false;
+            liveRunDone = true;
+            if (!fullText && run.error) {
+              botMsg.error = true;
+              botMsg.text = run.error;
+              renderLiveChatLog();
+              voiceState.livePhase = 'idle';
+              renderLiveUiState();
+              return;
+            }
+            const tail = fullText.slice(spokenOffset).trim();
+            spokenOffset = fullText.length;
+            if (tail && voiceState.tts && window.speechSynthesis) {
+              enqueueTts(tail, myGen);
+            } else if (!ttsSpeaking && !ttsQueue.length) {
+              voiceState.livePhase = 'idle';
+              renderLiveUiState();
+              scheduleHandsFreeRelisten(voiceState.tts ? 450 : 600);
+            }
+          }
+        } catch {
+          // Keep polling transiently unless cancelled.
+        }
+      }, 200);
+    } catch (err) {
+      stopLivePolling();
+      liveRunDone = true;
+      voiceState.liveRunId = '';
+      botMsg.streaming = false;
+      botMsg.error = true;
+      botMsg.text = err?.message || (isTr() ? 'Bağlantı hatası.' : 'Connection error.');
+      voiceState.livePhase = 'idle';
+      renderLiveChatLog();
+      renderLiveUiState();
+    }
   }
 
   function setStatusText(txt) {
@@ -631,7 +1135,37 @@
     if (autoBtn) {
       autoBtn.classList.toggle('active', voiceState.autoRun);
       autoBtn.textContent = isTr() ? 'Oto 3s' : 'Auto 3s';
+      autoBtn.classList.toggle('hidden', voiceState.vaMode === 'live');
     }
+    const hfBtn = $('va-handsfree-btn');
+    if (hfBtn) {
+      hfBtn.classList.toggle('active', voiceState.handsFree);
+      hfBtn.classList.toggle('hidden', voiceState.vaMode !== 'live');
+      hfBtn.textContent = isTr() ? 'Karşılıklı' : 'Hands-free';
+    }
+    const isLive = voiceState.vaMode === 'live';
+    $('va-tab-live')?.classList.toggle('active', isLive);
+    $('va-tab-live')?.setAttribute('aria-selected', String(isLive));
+    $('va-tab-task')?.classList.toggle('active', !isLive);
+    $('va-tab-task')?.setAttribute('aria-selected', String(!isLive));
+    $('va-live-pane')?.classList.toggle('hidden', !isLive);
+    $('va-task-pane')?.classList.toggle('hidden', isLive);
+
+    const speedSel = $('va-speed-select');
+    if (speedSel && speedSel.value !== voiceState.liveModel) {
+      speedSel.value = voiceState.liveModel;
+    }
+    const liveInp = $('va-live-input');
+    if (liveInp) {
+      liveInp.placeholder = isTr() ? 'Konuş veya mesaj yaz…' : 'Speak or type a message…';
+    }
+    const liveSend = $('va-live-send');
+    if (liveSend) liveSend.textContent = isTr() ? 'Gönder' : 'Send';
+    const liveReset = $('va-live-reset-btn');
+    if (liveReset) liveReset.textContent = isTr() ? 'Yeni' : 'New';
+    const liveStop = $('va-live-stop-btn');
+    if (liveStop) liveStop.textContent = isTr() ? 'Durdur' : 'Stop';
+
     const ta = $('va-transcript');
     if (ta) {
       ta.placeholder = isTr()
@@ -639,6 +1173,8 @@
         : 'Speak or type a command… e.g. "Add task in ERP: fix login error"';
     }
     renderCompatNote();
+    renderLiveChatLog();
+    renderLiveUiState();
     renderExamples();
     renderHistory();
   }
@@ -871,6 +1407,7 @@
 
   function startVoiceListening() {
     cancelCountdown();
+    clearRelistenTimer();
     stopComposerDictation();
     if (isInsecureRemoteHttp()) {
       renderCompatNote();
@@ -887,11 +1424,17 @@
     if (!Ctor) {
       renderCompatNote();
       setStatusText(isTr() ? 'Yazarak komut verebilirsin' : 'Type a command below');
-      $('va-transcript')?.focus();
+      (voiceState.vaMode === 'live' ? $('va-live-input') : $('va-transcript'))?.focus();
       return;
     }
+    // Barge-in: interrupt AI speech/stream immediately when user starts listening in live mode
+    if (voiceState.vaMode === 'live' && (ttsSpeaking || !liveRunDone)) {
+      interruptLiveAssistant({ userPaused: false });
+    }
+    voiceState.userStopped = false;
     stopVoiceListening();
-    const prefixDraft = voiceState.transcript.trim();
+    const isLiveMode = voiceState.vaMode === 'live';
+    const prefixDraft = !isLiveMode ? voiceState.transcript.trim() : '';
     const rec = new Ctor();
     rec.lang = voiceState.lang;
     rec.interimResults = true;
@@ -899,11 +1442,12 @@
     rec.maxAlternatives = 1;
     recognition = rec;
     voiceState.listening = true;
-    syncTopButtons();
+    renderLiveUiState();
     setStatusText(isTr() ? 'Dinliyorum…' : 'Listening…');
     startMicMeter();
 
     let finalAccum = '';
+    let lastHeard = '';
     rec.onresult = (event) => {
       let interim = '';
       for (let i = event.resultIndex; i < event.results.length; i++) {
@@ -913,8 +1457,18 @@
         else interim += txt;
       }
       const spoken = `${finalAccum}${interim}`.replace(/\s+/g, ' ').trim();
-      const spokenFolded = foldTr(spoken);
+      lastHeard = spoken;
 
+      if (isLiveMode) {
+        const il = $('va-live-interim');
+        if (il) {
+          il.textContent = spoken;
+          il.classList.toggle('hidden', !spoken);
+        }
+        return;
+      }
+
+      const spokenFolded = foldTr(spoken);
       // Voice confirmation/cancel shortcut when a draft already exists
       if (prefixDraft && !interim && /^(?:gonder|baslat|onayla|send|confirm|run)$/.test(spokenFolded)) {
         executeCurrentPlan();
@@ -934,18 +1488,31 @@
     rec.onerror = (ev) => {
       const code = ev?.error || '';
       if (code === 'not-allowed' || code === 'service-not-allowed') {
+        voiceState.userStopped = true;
         setStatusText(isTr() ? 'Mikrofon izni reddedildi' : 'Microphone permission denied');
+        SS.showToast?.(isTr() ? 'Mikrofon izni reddedildi.' : 'Microphone permission denied.', 'error');
       } else if (code !== 'no-speech' && code !== 'aborted') {
         setStatusText(isTr() ? `Hata: ${code}` : `Error: ${code}`);
       }
     };
 
     rec.onend = () => {
-      const hadFinal = Boolean(finalAccum.trim() || voiceState.transcript.trim());
+      const spokenFinal = (finalAccum || lastHeard).replace(/\s+/g, ' ').trim();
       recognition = null;
       voiceState.listening = false;
       stopMicMeter();
-      syncTopButtons();
+      renderLiveUiState();
+      if (isLiveMode) {
+        const il = $('va-live-interim');
+        if (il) { il.textContent = ''; il.classList.add('hidden'); }
+        if (spokenFinal) {
+          sendLiveChatMessage(spokenFinal);
+        } else {
+          setStatusText(isTr() ? 'Ses algılanmadı' : 'No speech detected');
+        }
+        return;
+      }
+      const hadFinal = Boolean(finalAccum.trim() || voiceState.transcript.trim());
       if (hadFinal && voiceState.transcript.trim()) {
         setStatusText(isTr() ? 'Plan hazır — kontrol et veya başlat' : 'Plan ready — review or run');
         parseAndRender({ fromFinalSpeech: true });
@@ -958,14 +1525,20 @@
       rec.start();
     } catch {
       stopVoiceListening();
+      renderLiveUiState();
       setStatusText(isTr() ? 'Mikrofon başlatılamadı' : 'Could not start microphone');
     }
   }
 
   function toggleVoiceListening() {
     if (voiceState.listening) {
+      voiceState.userStopped = true;
       stopVoiceListening();
+      renderLiveUiState();
       setStatusText(isTr() ? 'Durduruldu' : 'Stopped');
+    } else if (voiceState.vaMode === 'live' && (ttsSpeaking || !liveRunDone)) {
+      // Barge-in directly on orb tap
+      interruptLiveAssistant({ userPaused: false }).then(() => startVoiceListening());
     } else {
       startVoiceListening();
     }
@@ -1070,7 +1643,11 @@
 
   function closeVoicePanel() {
     cancelCountdown();
+    clearRelistenTimer();
+    stopTtsQueue();
+    stopLivePolling();
     stopVoiceListening();
+    voiceState.userStopped = true;
     voiceState.open = false;
     $('voice-assistant-panel')?.classList.add('hidden');
     syncTopButtons();
@@ -1088,6 +1665,60 @@
 
     $('va-close-btn')?.addEventListener('click', closeVoicePanel);
     $('va-orb-btn')?.addEventListener('click', toggleVoiceListening);
+    $('va-live-orb-btn')?.addEventListener('click', toggleVoiceListening);
+
+    $('va-tab-live')?.addEventListener('click', () => {
+      voiceState.vaMode = 'live';
+      safeSet(LS_VA_MODE, 'live');
+      cancelCountdown();
+      updateControlsUi();
+    });
+    $('va-tab-task')?.addEventListener('click', () => {
+      voiceState.vaMode = 'task';
+      safeSet(LS_VA_MODE, 'task');
+      clearRelistenTimer();
+      stopTtsQueue();
+      updateControlsUi();
+      renderPlanCard();
+    });
+
+    $('va-handsfree-btn')?.addEventListener('click', () => {
+      voiceState.handsFree = !voiceState.handsFree;
+      safeSet(LS_HANDSFREE, voiceState.handsFree ? '1' : '0');
+      if (!voiceState.handsFree) clearRelistenTimer();
+      updateControlsUi();
+    });
+
+    $('va-speed-select')?.addEventListener('change', (e) => {
+      voiceState.liveModel = e.target.value || 'flash_lite';
+      safeSet(LS_LIVE_MODEL, voiceState.liveModel);
+    });
+
+    $('va-live-stop-btn')?.addEventListener('click', () => {
+      interruptLiveAssistant({ userPaused: true });
+    });
+
+    $('va-live-reset-btn')?.addEventListener('click', async () => {
+      await interruptLiveAssistant({ userPaused: false });
+      voiceState.liveConvId = '';
+      voiceState.liveMessages = [];
+      voiceState.pendingConfirm = null;
+      voiceState.userStopped = false;
+      renderLiveChatLog();
+      renderLiveUiState();
+    });
+
+    const submitLiveInput = () => {
+      const val = ($('va-live-input')?.value || '').trim();
+      if (val) sendLiveChatMessage(val);
+    };
+    $('va-live-send')?.addEventListener('click', submitLiveInput);
+    $('va-live-input')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        submitLiveInput();
+      }
+    });
 
     $('va-lang-btn')?.addEventListener('click', () => {
       voiceState.lang = isTr() ? 'en-US' : 'tr-TR';
@@ -1103,6 +1734,7 @@
     $('va-tts-btn')?.addEventListener('click', () => {
       voiceState.tts = !voiceState.tts;
       safeSet(LS_TTS, voiceState.tts ? '1' : '0');
+      if (!voiceState.tts) stopTtsQueue();
       updateControlsUi();
     });
 
@@ -1134,6 +1766,16 @@
     });
 
     panel.addEventListener('click', (e) => {
+      const confirmBtn = e.target.closest('[data-va-confirm-msg]');
+      if (confirmBtn) {
+        resolveInlineConfirm(Number(confirmBtn.dataset.vaConfirmMsg), true);
+        return;
+      }
+      const cancelBtn = e.target.closest('[data-va-cancel-msg]');
+      if (cancelBtn) {
+        resolveInlineConfirm(Number(cancelBtn.dataset.vaCancelMsg), false);
+        return;
+      }
       const modeBtn = e.target.closest('[data-va-mode]');
       if (modeBtn) {
         cancelCountdown();

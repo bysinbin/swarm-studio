@@ -35,6 +35,7 @@ import {
   readSessionMedia,
   readSessionTaskLog,
   readUploadPreview,
+  readWorkspaceFile,
   saveUpload,
   sendSessionMessage,
 } from './session_store.mjs';
@@ -476,6 +477,7 @@ function createHandlers(defaultConvFn, meta = {}) {
       const sessionId = String(data.sessionId || conv || '').trim();
       return readSessionTaskLog(sessionId, data.name || '');
     },
+    filePreview: (data) => readWorkspaceFile(data.uri || data.path || ''),
     createSession: (data) => createSession(data || {}),
     sendMessage: (data) => sendSessionMessage(data || {}),
     slashCommands: () => listSlashCommands(),
@@ -567,6 +569,18 @@ async function startSidecar() {
     const res = h.sessionTask(data);
     if (!res) return new Response(JSON.stringify({ error: 'Not found' }), { status: 404, contentType: 'application/json' });
     if (res.error) return new Response(JSON.stringify({ error: res.error }), { status: res.status || 400, contentType: 'application/json' });
+    return res;
+  }, 'GET');
+  app.api('/api/file/preview', async (data) => {
+    const res = await h.filePreview(data);
+    if (!res) return new Response(JSON.stringify({ error: 'Not found' }), { status: 404, contentType: 'application/json' });
+    if (res.error) return new Response(JSON.stringify({ error: res.error }), { status: res.status || 400, contentType: 'application/json' });
+    if (res.kind === 'image' && (data.raw === '1' || data.raw === 'true')) {
+      return new Response(res.buffer, { contentType: res.contentType, headers: { 'Cache-Control': 'private, max-age=300' } });
+    }
+    if (res.kind === 'image') {
+      return { kind: 'image', name: res.name, path: res.path, ext: res.ext, contentType: res.contentType, size: res.size };
+    }
     return res;
   }, 'GET');
   app.api('/api/sessions/create', async (data) => {
@@ -985,6 +999,30 @@ function createStandaloneHttpServer(h, { port, host, token = '' }) {
         }
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' });
         res.end(JSON.stringify(out));
+        return;
+      }
+      if (url.pathname === '/api/file/preview') {
+        const out = await h.filePreview(data);
+        if (!out) {
+          res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: 'File not found' }));
+          return;
+        }
+        if (out.error) {
+          res.writeHead(out.status || 400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: out.error }));
+          return;
+        }
+        if (out.kind === 'image' && (data.raw === '1' || data.raw === 'true')) {
+          res.writeHead(200, { 'Content-Type': out.contentType, 'Cache-Control': 'private, max-age=300' });
+          res.end(out.buffer);
+          return;
+        }
+        const payload = out.kind === 'image'
+          ? { kind: 'image', name: out.name, path: out.path, ext: out.ext, contentType: out.contentType, size: out.size }
+          : out;
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' });
+        res.end(JSON.stringify(payload));
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/sessions/create') {

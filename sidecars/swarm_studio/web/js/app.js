@@ -26,6 +26,7 @@
     focusAgyPty,
     getCurrentConvId,
     getLastSwarmId,
+    highlightCode,
     initAgyExtras,
     initVoiceAssistant,
     isGraphInteracting,
@@ -1405,6 +1406,7 @@
 
   function closePreviewModal() {
     $('preview-modal')?.classList.add('hidden');
+    if ($('preview-copy')) $('preview-copy').textContent = 'Copy';
     activePreview = null;
   }
 
@@ -1455,6 +1457,78 @@
     body.innerHTML = `<div class="preview-img-wrap"><img src="${esc(url)}" alt="${esc(name || 'media')}"></div>`;
     body.dataset.copyText = url;
     modal.classList.remove('hidden');
+  }
+
+  function langFromExt(ext = '') {
+    const clean = String(ext || '').replace(/^\./, '').toLowerCase();
+    const map = {
+      js: 'js', mjs: 'js', cjs: 'js', jsx: 'js', ts: 'ts', tsx: 'ts',
+      rs: 'rust', py: 'python', php: 'php', json: 'json', md: 'md',
+      css: 'css', scss: 'css', html: 'html', htm: 'html', xml: 'html', svg: 'html',
+      sh: 'sh', bash: 'sh', ps1: 'ps1', yml: 'yaml', yaml: 'yaml', toml: 'toml', sql: 'sql',
+    };
+    return map[clean] || clean;
+  }
+
+  async function openFilePreview(fileUri) {
+    if (!fileUri) return;
+    activePreview = { kind: 'file', uri: fileUri };
+    const modal = $('preview-modal');
+    const body = $('preview-body');
+    const baseLabel = decodeURIComponent(fileUri.split('#')[0].split('?')[0].replace(/\\/g, '/').split('/').pop() || 'file');
+    $('preview-modal-kind').textContent = 'File';
+    $('preview-modal-kind').className = 'badge role';
+    $('preview-modal-title').textContent = baseLabel;
+    $('preview-meta').textContent = 'Loading…';
+    if ($('preview-copy')) $('preview-copy').textContent = 'Copy Path';
+    body.innerHTML = '';
+    modal.classList.remove('hidden');
+    try {
+      const qs = new URLSearchParams({ uri: fileUri });
+      const data = await apiGet(`/api/file/preview?${qs.toString()}`);
+      $('preview-modal-title').textContent = data.name || baseLabel;
+      body.dataset.copyText = data.path || fileUri;
+      if (data.kind === 'image') {
+        const imgUrl = `/api/file/preview?${qs.toString()}&raw=1`;
+        $('preview-meta').textContent = `${data.path} · ${data.contentType} · ${fmtNum(data.size)} bytes`;
+        body.innerHTML = `<div class="preview-img-wrap"><img src="${esc(imgUrl)}" alt="${esc(data.name || baseLabel)}"></div>`;
+        return;
+      }
+      if (data.kind === 'binary') {
+        $('preview-meta').textContent = `${data.path} · ${fmtNum(data.size)} bytes (binary)`;
+        body.innerHTML = `<p class="muted" style="padding:18px">Binary file (${fmtNum(data.size)} bytes) — preview unavailable.</p>`;
+        return;
+      }
+      const lineRangeLabel = data.startLine
+        ? ` · L${data.startLine}${data.endLine && data.endLine > data.startLine ? `-L${data.endLine}` : ''}`
+        : '';
+      $('preview-meta').textContent = `${data.path} · ${fmtNum(data.totalLines || 0)} lines · ${fmtNum(data.size)} bytes${data.truncated ? ' (truncated to 512 KB)' : ''}${lineRangeLabel}`;
+      const rawText = String(data.text || '');
+      const lang = langFromExt(data.ext);
+      if (lang === 'md' && !data.startLine) {
+        body.innerHTML = `<div class="msg-body" style="padding:14px">${renderMarkdown(rawText)}</div>`;
+      } else {
+        const highlighted = typeof highlightCode === 'function' ? highlightCode(rawText, lang) : esc(rawText);
+        const lines = highlighted.split('\n');
+        const hlStart = Number(data.startLine) || 0;
+        const hlEnd = Number(data.endLine) || hlStart;
+        const rowsHtml = lines.map((lineHtml, idx) => {
+          const ln = idx + 1;
+          const isHl = hlStart > 0 && ln >= hlStart && ln <= hlEnd;
+          return `<div class="code-line-row${isHl ? ' is-hl' : ''}" data-ln="${ln}"><span class="code-ln">${ln}</span><span class="code-src">${lineHtml || ' '}</span></div>`;
+        }).join('');
+        body.innerHTML = `<div class="code-line-view mono">${rowsHtml}</div>`;
+        if (hlStart > 0) {
+          requestAnimationFrame(() => {
+            const targetRow = body.querySelector(`.code-line-row[data-ln="${hlStart}"]`);
+            if (targetRow) targetRow.scrollIntoView({ block: 'center', behavior: 'smooth' });
+          });
+        }
+      }
+    } catch (err) {
+      $('preview-meta').textContent = 'Error';
+      body.innerHTML = `<p class="muted" style="padding:18px;color:var(--ss-danger)">${esc(err?.message || 'Could not load file')}</p>`;
+    }
   }
 
   async function openTaskLogPreview(sessionId, name) {
@@ -2207,6 +2281,9 @@
         state.tab = 'sessions';
         selectSession(id);
       },
+      onVoiceChatTurn: async (payload) => apiPost('/api/voice/chat', payload),
+      onPollVoiceRun: async (runId) => apiGet(`/api/agy/turn?id=${encodeURIComponent(runId)}`),
+      onStopVoiceRun: async (runId) => apiPost('/api/agy/turn/stop', { id: runId }),
       onGetStatusSummary: (lang) => {
         const tr = lang === 'tr-TR';
         const running = state.sessionsRunningCount || 0;
@@ -2305,7 +2382,26 @@
       if (!activePreview) return;
       if (activePreview.kind === 'artifact') openArtifactPreview(activePreview.sessionId, activePreview.name);
       else if (activePreview.kind === 'media') openMediaPreview(activePreview.url, activePreview.name);
+      else if (activePreview.kind === 'file') openFilePreview(activePreview.uri);
       else openTaskLogPreview(activePreview.sessionId, activePreview.name);
+    });
+    document.addEventListener('click', (e) => {
+      const fileBtn = e.target.closest('[data-file-uri]');
+      if (fileBtn) {
+        e.preventDefault();
+        openFilePreview(fileBtn.dataset.fileUri);
+        return;
+      }
+      const convBtn = e.target.closest('[data-conv-link]');
+      if (convBtn) {
+        e.preventDefault();
+        const cid = convBtn.dataset.convLink;
+        if (cid) {
+          state.activeKind = 'session';
+          state.tab = 'sessions';
+          selectSession(cid);
+        }
+      }
     });
     $('preview-copy')?.addEventListener('click', () => {
       const txt = $('preview-body')?.dataset?.copyText || $('preview-body')?.innerText || '';

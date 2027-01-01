@@ -30,7 +30,7 @@ use axum::{Json, Router};
 use brain::{
     control_agy_server, create_project, find_agy_binary, find_app_data_dirs, get_agy_models,
     get_agy_server_status, get_model_usage, list_slash_commands, pick_folder_native,
-    read_upload_preview, save_upload, urlencoding_simple,
+    read_upload_preview, read_workspace_file, save_upload, urlencoding_simple,
 };
 use rand::RngCore;
 use serde_json::{json, Value};
@@ -854,6 +854,89 @@ async fn h_btw_ask(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> 
     json_status(code, val)
 }
 
+async fn h_file_preview(Query(q): Query<HashMap<String, String>>) -> Response {
+    let raw_ref = q
+        .get("uri")
+        .or_else(|| q.get("path"))
+        .map(|s| s.as_str())
+        .unwrap_or("");
+    let raw = q.get("raw").map(|s| s == "1" || s == "true").unwrap_or(false);
+    match read_workspace_file(raw_ref) {
+        Ok(mut val) => {
+            if val.get("kind").and_then(|v| v.as_str()) == Some("image") && raw {
+                let path = val.get("_path").and_then(|v| v.as_str()).unwrap_or("");
+                let ct = val
+                    .get("contentType")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("application/octet-stream")
+                    .to_string();
+                match fs::read(path) {
+                    Ok(buf) => Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, ct)
+                        .header(header::CACHE_CONTROL, "private, max-age=300")
+                        .body(Body::from(buf))
+                        .unwrap(),
+                    Err(_) => (StatusCode::NOT_FOUND, "Not found").into_response(),
+                }
+            } else {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.remove("_path");
+                }
+                Json(val).into_response()
+            }
+        }
+        Err((code, msg)) => json_status(code, json!({ "error": msg })),
+    }
+}
+
+async fn h_voice_chat(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
+    let message = body.get("message").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if message.is_empty() {
+        return json_status(400, json!({ "ok": false, "error": "Message cannot be empty." }));
+    }
+    let cwd = body.get("cwd").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let conv_id = body.get("conversationId").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let raw_model = body.get("model").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let model = if raw_model.is_empty() { "flash_lite" } else { raw_model };
+    let lang = body.get("lang").and_then(|v| v.as_str()).unwrap_or("tr-TR").trim();
+    let ctx_title = body.get("contextTitle").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let ctx_snippet = body.get("contextSnippet").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let proj_name = body.get("projectName").and_then(|v| v.as_str()).unwrap_or("").trim();
+
+    let prompt_for_agy = if conv_id.is_empty() {
+        let is_tr = lang.to_ascii_lowercase().starts_with("tr");
+        let mut p = if is_tr {
+            String::from(
+                "[Swarm Studio Canlı Sesli Asistan — Kullanıcıyla karşılıklı sesli konuşuyorsun. Kısa, doğal, konuşma diline uygun Türkçe yanıt ver (genellikle 1-3 kısa cümle). Markdown tablosu, uzun kod bloğu veya gereksiz sembol kullanma. Dosya değiştirme veya komut çalıştırma istenmedikçe salt yanıt ver.]\n",
+            )
+        } else {
+            String::from(
+                "[Swarm Studio Live Voice Assistant — You are in a real-time spoken conversation. Reply concisely and naturally in plain English (usually 1-3 short sentences). Avoid markdown tables, long code blocks, or heavy formatting. Do not modify files unless explicitly asked.]\n",
+            )
+        };
+        if !proj_name.is_empty() {
+            p.push_str(&format!("Active project: {}\n", proj_name));
+        }
+        if !ctx_title.is_empty() {
+            p.push_str(&format!("Active conversation: {}\n", ctx_title));
+        }
+        if !ctx_snippet.is_empty() {
+            let clipped: String = ctx_snippet.chars().take(1200).collect();
+            p.push_str(&format!("Recent excerpt:\n{}\n", clipped));
+        }
+        p.push_str(&format!("\nUser: {}", message));
+        p
+    } else {
+        message.to_string()
+    };
+
+    let (code, val) = st
+        .streams
+        .start_turn("voice", &prompt_for_agy, message, cwd, conv_id, model, "", "low", true);
+    json_status(code, val)
+}
+
 async fn h_agy_turn_get(State(st): State<Arc<AppState>>, Query(q): Query<HashMap<String, String>>) -> Response {
     let id = q.get("id").map(|s| s.trim()).unwrap_or("");
     if id.is_empty() {
@@ -1081,6 +1164,8 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/agy/models", get(h_agy_models))
         .route("/api/agy/server", get(h_agy_server_status).post(h_agy_server_control))
         .route("/api/btw/ask", post(h_btw_ask))
+        .route("/api/voice/chat", post(h_voice_chat))
+        .route("/api/file/preview", get(h_file_preview))
         .route("/api/agy/turn", get(h_agy_turn_get).post(h_agy_turn_start))
         .route("/api/agy/turn/stop", post(h_agy_turn_stop))
         .route("/api/slash-commands", get(h_slash_commands))

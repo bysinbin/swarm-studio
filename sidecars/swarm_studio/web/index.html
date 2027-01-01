@@ -324,55 +324,98 @@
         </div>
       </div>
 
+      <div class="va-mode-bar">
+        <div class="va-mode-tabs" role="tablist" aria-label="Voice Assistant Mode">
+          <button id="va-tab-live" type="button" role="tab" class="seg-btn active" data-va-tab="live" aria-selected="true">Canlı Sohbet</button>
+          <button id="va-tab-task" type="button" role="tab" class="seg-btn" data-va-tab="task" aria-selected="false">Görev Komutu</button>
+        </div>
+        <button id="va-handsfree-btn" type="button" class="btn-ghost sm active" title="Karşılıklı eller serbest sohbet (yanıt bitince otomatik tekrar dinler)">Karşılıklı</button>
+      </div>
+
       <div class="va-body">
         <div id="va-compat-note" class="va-compat-note hidden"></div>
 
-        <div id="va-orb-wrap" class="va-orb-wrap">
-          <button id="va-orb-btn" type="button" class="va-orb-btn" aria-label="Start or stop voice listening" title="Click to speak (Alt+Space)">
-            <span class="va-bars" aria-hidden="true">
-              <span class="va-bar"></span>
-              <span class="va-bar"></span>
-              <span class="va-bar"></span>
-              <span class="va-bar"></span>
-              <span class="va-bar"></span>
-            </span>
-          </button>
-          <div id="va-status-text" class="va-status-text">Konuşmaya hazır</div>
+        <!-- Live Two-Way Voice Chat Pane -->
+        <div id="va-live-pane" class="va-live-pane">
+          <div class="va-live-bar">
+            <select id="va-speed-select" class="sess-project-select va-speed-select" aria-label="Voice chat model">
+              <option value="flash_lite">Hızlı (Flash Lite)</option>
+              <option value="flash">Dengeli (Flash)</option>
+              <option value="pro">Derin (Pro)</option>
+            </select>
+            <span id="va-live-state" class="badge mono va-live-state">Hazır</span>
+            <span class="spacer"></span>
+            <button id="va-live-stop-btn" type="button" class="btn-ghost sm hidden" style="height:22px;padding:0 7px;font-size:10px;color:var(--ss-danger)">Durdur</button>
+            <button id="va-live-reset-btn" type="button" class="btn-ghost sm" style="height:22px;padding:0 7px;font-size:10px" title="Yeni sesli sohbet başlat">Yeni</button>
+          </div>
+
+          <div id="va-chat-log" class="va-chat-log" aria-live="polite"></div>
+          <div id="va-live-interim" class="va-live-interim hidden"></div>
+
+          <div class="va-live-controls">
+            <button id="va-live-orb-btn" type="button" class="va-live-orb-btn" aria-label="Konuş / Sözünü kes" title="Konuş veya yanıtı kes (Alt+Space)">
+              <span class="va-bars" aria-hidden="true">
+                <span class="va-bar"></span>
+                <span class="va-bar"></span>
+                <span class="va-bar"></span>
+                <span class="va-bar"></span>
+                <span class="va-bar"></span>
+              </span>
+            </button>
+            <input id="va-live-input" type="text" class="composer-input va-live-input" placeholder="Konuş veya mesaj yaz…" autocomplete="off">
+            <button id="va-live-send" type="button" class="send-btn" style="height:34px;padding:0 12px;font-size:11.5px">Gönder</button>
+          </div>
         </div>
 
-        <textarea id="va-transcript" class="va-transcript" rows="2" placeholder="Konuş veya komut yaz…"></textarea>
-
-        <div id="va-status-reply" class="va-status-reply hidden"></div>
-
-        <div id="va-plan-card" class="va-plan-card hidden">
-          <div class="va-action-pills" role="group" aria-label="Action type">
-            <button type="button" class="seg-btn" data-va-mode="new_task">New Task</button>
-            <button type="button" class="seg-btn" data-va-mode="send_current">Active Chat</button>
-            <button type="button" class="seg-btn" data-va-mode="btw">/btw</button>
-            <button type="button" class="seg-btn" data-va-mode="swarm">/swarm</button>
+        <!-- Structured Task Command Pane (legacy preserved) -->
+        <div id="va-task-pane" class="va-task-pane hidden">
+          <div id="va-orb-wrap" class="va-orb-wrap">
+            <button id="va-orb-btn" type="button" class="va-orb-btn" aria-label="Start or stop voice listening" title="Click to speak (Alt+Space)">
+              <span class="va-bars" aria-hidden="true">
+                <span class="va-bar"></span>
+                <span class="va-bar"></span>
+                <span class="va-bar"></span>
+                <span class="va-bar"></span>
+                <span class="va-bar"></span>
+              </span>
+            </button>
+            <div id="va-status-text" class="va-status-text">Konuşmaya hazır</div>
           </div>
-          <div id="va-route-row" class="va-route-row">
-            <select id="va-project-select" class="sess-project-select" aria-label="Target project"></select>
-            <span id="va-matched-badge" class="badge done hidden" style="font-size:9.5px">Eşleşti</span>
-            <span id="va-model-badge" class="badge model mono" style="font-size:9.5px">Auto</span>
-          </div>
-          <div id="va-parsed-prompt" class="va-parsed-prompt"></div>
-          <div id="va-countdown" class="va-countdown hidden">
-            <div class="va-countdown-head">
-              <span id="va-countdown-label">3s içinde başlatılıyor…</span>
-              <button id="va-countdown-cancel" type="button" class="link-btn">Cancel</button>
+
+          <textarea id="va-transcript" class="va-transcript" rows="2" placeholder="Konuş veya komut yaz…"></textarea>
+
+          <div id="va-status-reply" class="va-status-reply hidden"></div>
+
+          <div id="va-plan-card" class="va-plan-card hidden">
+            <div class="va-action-pills" role="group" aria-label="Action type">
+              <button type="button" class="seg-btn" data-va-mode="new_task">New Task</button>
+              <button type="button" class="seg-btn" data-va-mode="send_current">Active Chat</button>
+              <button type="button" class="seg-btn" data-va-mode="btw">/btw</button>
+              <button type="button" class="seg-btn" data-va-mode="swarm">/swarm</button>
             </div>
-            <div class="va-countdown-track"><div id="va-countdown-fill" class="va-countdown-fill"></div></div>
+            <div id="va-route-row" class="va-route-row">
+              <select id="va-project-select" class="sess-project-select" aria-label="Target project"></select>
+              <span id="va-matched-badge" class="badge done hidden" style="font-size:9.5px">Eşleşti</span>
+              <span id="va-model-badge" class="badge model mono" style="font-size:9.5px">Auto</span>
+            </div>
+            <div id="va-parsed-prompt" class="va-parsed-prompt"></div>
+            <div id="va-countdown" class="va-countdown hidden">
+              <div class="va-countdown-head">
+                <span id="va-countdown-label">3s içinde başlatılıyor…</span>
+                <button id="va-countdown-cancel" type="button" class="link-btn">Cancel</button>
+              </div>
+              <div class="va-countdown-track"><div id="va-countdown-fill" class="va-countdown-fill"></div></div>
+            </div>
+            <div class="va-plan-actions">
+              <button id="va-run-btn" type="button" class="send-btn" style="flex:1;height:28px;font-size:11.5px">Görevi Başlat</button>
+              <button id="va-to-composer-btn" type="button" class="btn-ghost sm" style="height:28px">To Composer</button>
+              <button id="va-clear-btn" type="button" class="btn-ghost sm" style="height:28px">Clear</button>
+            </div>
           </div>
-          <div class="va-plan-actions">
-            <button id="va-run-btn" type="button" class="send-btn" style="flex:1;height:28px;font-size:11.5px">Görevi Başlat</button>
-            <button id="va-to-composer-btn" type="button" class="btn-ghost sm" style="height:28px">To Composer</button>
-            <button id="va-clear-btn" type="button" class="btn-ghost sm" style="height:28px">Clear</button>
-          </div>
-        </div>
 
-        <div id="va-examples" class="va-examples"></div>
-        <div id="va-history" class="va-history hidden"></div>
+          <div id="va-examples" class="va-examples"></div>
+          <div id="va-history" class="va-history hidden"></div>
+        </div>
       </div>
     </aside>
 

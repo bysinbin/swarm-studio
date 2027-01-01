@@ -2023,6 +2023,177 @@ export function readSessionTaskLog(convId, fileName) {
   return { name: safeName, totalBytes, truncated, text };
 }
 
+const BLOCKED_SECRET_FILENAMES = new Set([
+  'auth_config.json',
+  'ca_key.pem',
+  'server_key.pem',
+  '.poseavsc-credentials.json',
+  'id_rsa',
+  'id_ed25519',
+  'id_ecdsa',
+  'id_dsa',
+]);
+
+function percentDecodeUtf8(input) {
+  try {
+    return decodeURIComponent(String(input || ''));
+  } catch {
+    return String(input || '');
+  }
+}
+
+export function decodeFileUri(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return { path: '', startLine: null, endLine: null };
+
+  const hashIdx = trimmed.indexOf('#');
+  const beforeHash = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
+  const hashPart = hashIdx >= 0 ? trimmed.slice(hashIdx + 1) : '';
+
+  let startLine = null;
+  let endLine = null;
+  const lm = /^L(\d+)(?:-L?(\d+))?$/i.exec(hashPart.trim());
+  if (lm) {
+    const s = Number(lm[1]);
+    const e = lm[2] ? Number(lm[2]) : s;
+    if (s > 0) {
+      startLine = s;
+      endLine = Math.max(s, e || s);
+    }
+  }
+
+  const qIdx = beforeHash.indexOf('?');
+  const noQuery = qIdx >= 0 ? beforeHash.slice(0, qIdx) : beforeHash;
+  const low = noQuery.toLowerCase();
+  const isFileUri = low.startsWith('file://');
+  let stripped = noQuery;
+  if (low.startsWith('file://localhost/')) stripped = noQuery.slice(16);
+  else if (low.startsWith('file:///')) stripped = noQuery.slice(7);
+  else if (low.startsWith('file://')) stripped = noQuery.slice(7);
+
+  let decoded = isFileUri ? percentDecodeUtf8(stripped) : stripped;
+  if (process.platform === 'win32') {
+    if (/^\/[A-Za-z]:/.test(decoded)) decoded = decoded.slice(1);
+    decoded = decoded.replace(/\//g, '\\');
+  }
+  return { path: decoded, startLine, endLine };
+}
+
+function listAllowedFileRoots() {
+  const roots = [];
+  const pushUnique = (dirPath) => {
+    if (!dirPath) return;
+    try {
+      if (existsSync(dirPath) && statSync(dirPath).isDirectory() && !roots.includes(dirPath)) {
+        roots.push(dirPath);
+      }
+    } catch { /* ignore */ }
+  };
+  for (const info of projectMetaCache.values()) {
+    if (info?.workspacePath) pushUnique(info.workspacePath);
+  }
+  for (const appDir of findAppDataDirs()) {
+    pushUnique(join(appDir, 'brain'));
+    pushUnique(join(appDir, 'sidecar_data', 'swarm-studio', 'uploads'));
+  }
+  try { pushUnique(process.cwd()); } catch { /* ignore */ }
+  return roots;
+}
+
+export async function readWorkspaceFile(rawUriOrPath) {
+  const raw = String(rawUriOrPath || '').trim();
+  if (!raw || raw.includes('\0')) {
+    return { error: 'File URI or path is required.', status: 400 };
+  }
+  const { path: decoded, startLine, endLine } = decodeFileUri(raw);
+  if (!decoded || decoded.includes('\0') || !isAbsolute(decoded)) {
+    return { error: 'File path must be absolute.', status: 400 };
+  }
+  const base = basename(decoded);
+  if (BLOCKED_SECRET_FILENAMES.has(base.toLowerCase())) {
+    return { error: 'Access to sensitive credential/key files is blocked.', status: 403 };
+  }
+  if (!existsSync(decoded)) {
+    return { error: 'File not found.', status: 404 };
+  }
+  let real;
+  let st;
+  try {
+    st = statSync(decoded);
+    if (!st.isFile()) return { error: 'Target path is not a regular file.', status: 400 };
+    real = realpathSync(decoded);
+  } catch {
+    return { error: 'File could not be resolved.', status: 404 };
+  }
+  const realName = basename(real);
+  if (BLOCKED_SECRET_FILENAMES.has(realName.toLowerCase())) {
+    return { error: 'Access to sensitive credential/key files is blocked.', status: 403 };
+  }
+  await hydrateFromSummariesDb();
+  const roots = listAllowedFileRoots();
+  if (!roots.some((r) => isWithinDir(r, real))) {
+    return { error: 'Path is outside allowed project workspaces and brain directories.', status: 403 };
+  }
+  const dot = realName.lastIndexOf('.');
+  const ext = dot >= 0 ? realName.slice(dot).toLowerCase() : '';
+  if (IMG_EXT_MAP[ext]) {
+    if (st.size > ARTIFACT_IMG_MAX_BYTES) return { error: 'Image too large to preview (max 8 MB).', status: 413 };
+    return {
+      kind: 'image',
+      name: realName,
+      path: real,
+      ext,
+      contentType: IMG_EXT_MAP[ext],
+      size: st.size,
+      buffer: readFileSync(real),
+    };
+  }
+  const truncated = st.size > ARTIFACT_TEXT_MAX_BYTES;
+  const readLen = Math.min(st.size, ARTIFACT_TEXT_MAX_BYTES);
+  const fd = openSync(real, 'r');
+  let buf;
+  try {
+    buf = Buffer.allocUnsafe(readLen);
+    const n = readSync(fd, buf, 0, readLen, 0);
+    buf = buf.subarray(0, n);
+  } finally {
+    closeSync(fd);
+  }
+  const checkLen = Math.min(buf.length, 4096);
+  for (let i = 0; i < checkLen; i++) {
+    if (buf[i] === 0) {
+      return {
+        kind: 'binary',
+        name: realName,
+        path: real,
+        ext,
+        size: st.size,
+        truncated,
+        text: '',
+        totalLines: 0,
+        startLine,
+        endLine,
+      };
+    }
+  }
+  const text = buf.toString('utf-8');
+  const totalLines = text ? text.split(/\r?\n/).length : 0;
+  const clampedStart = startLine != null ? (totalLines > 0 ? Math.min(startLine, totalLines) : startLine) : null;
+  const clampedEnd = endLine != null ? (totalLines > 0 ? Math.min(Math.max(endLine, clampedStart || endLine), totalLines) : Math.max(endLine, clampedStart || endLine)) : null;
+  return {
+    kind: 'text',
+    name: realName,
+    path: real,
+    ext,
+    size: st.size,
+    truncated,
+    text,
+    totalLines,
+    startLine: clampedStart,
+    endLine: clampedEnd,
+  };
+}
+
 export function getSessionRaw(convId) {
   const safeId = String(convId || '').trim();
   if (!safeId || !isValidId(safeId)) return null;
