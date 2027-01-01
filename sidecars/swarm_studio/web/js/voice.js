@@ -424,9 +424,111 @@
     return voiceState.lang === 'tr-TR';
   }
 
+  function splitVoiceAction(rawText) {
+    const src = String(rawText || '');
+    const marker = '[[SS_ACTION:';
+    const start = src.indexOf(marker);
+    if (start < 0) {
+      // Guard partial streaming prefix like "[[SS_ACT..."
+      const partialIdx = src.lastIndexOf('[[SS_');
+      if (partialIdx >= 0 && src.indexOf(']]', partialIdx) < 0) {
+        return { visibleText: src.slice(0, partialIdx).trimEnd(), action: null, rawTag: '' };
+      }
+      if (src.endsWith('[[S') || src.endsWith('[[SS') || src.endsWith('[[')) {
+        const idx = src.lastIndexOf('[[');
+        return { visibleText: src.slice(0, idx).trimEnd(), action: null, rawTag: '' };
+      }
+      return { visibleText: src, action: null, rawTag: '' };
+    }
+
+    // Find balanced JSON closing brace, then optional whitespace and "]]"
+    const jsonStart = src.indexOf('{', start + marker.length);
+    let endIdx = -1;
+    let jsonStr = '';
+    if (jsonStart >= 0) {
+      let depth = 0;
+      let inStr = false;
+      let escape = false;
+      for (let i = jsonStart; i < src.length; i++) {
+        const ch = src[i];
+        if (inStr) {
+          if (escape) escape = false;
+          else if (ch === '\\') escape = true;
+          else if (ch === '"') inStr = false;
+          continue;
+        }
+        if (ch === '"') inStr = true;
+        else if (ch === '{') depth++;
+        else if (ch === '}') {
+          depth--;
+          if (depth === 0) {
+            const closeIdx = src.indexOf(']]', i + 1);
+            if (closeIdx >= 0) {
+              jsonStr = src.slice(jsonStart, i + 1);
+              endIdx = closeIdx + 2;
+            }
+            break;
+          }
+        }
+      }
+    }
+
+    if (endIdx < 0) {
+      // Incomplete tag while streaming — hide tail so raw JSON never flickers or enters TTS
+      return { visibleText: src.slice(0, start).trimEnd(), action: null, rawTag: '' };
+    }
+
+    const before = src.slice(0, start);
+    const after = src.slice(endIdx);
+    const visibleText = `${before}${after}`.replace(/\n{3,}/g, '\n\n').trim();
+    const rawTag = src.slice(start, endIdx);
+    let action = null;
+    try {
+      const obj = JSON.parse(jsonStr);
+      const validTypes = ['create_task', 'send_current', 'start_swarm', 'open_pty'];
+      const type = String(obj?.type || '').trim();
+      if (validTypes.includes(type)) {
+        const prompt = String(obj?.prompt || '').trim();
+        const project = String(obj?.project || '').trim();
+        const title = String(obj?.title || '').trim();
+        if (type === 'open_pty' || prompt) {
+          action = { type, project, title, prompt };
+        }
+      }
+    } catch {
+      action = null;
+    }
+    return { visibleText, action, rawTag };
+  }
+
+  function resolveProjectByName(name) {
+    const projects = SS.state?.projects || [];
+    const target = foldTr(name);
+    if (!target) return null;
+    const exact = projects.find((p) => foldTr(p.name) === target || foldTr(extractBaseName(p.workspacePath || '')) === target);
+    if (exact) return exact;
+    const match = matchProjectFromText(name, projects);
+    return match.project || null;
+  }
+
+  function actionTypeLabel(type) {
+    const tr = isTr();
+    if (type === 'send_current') return tr ? 'Aktif Sohbete Gönder' : 'Send to Active Chat';
+    if (type === 'start_swarm') return '/swarm';
+    if (type === 'open_pty') return 'agy PTY';
+    return tr ? 'Yeni Görev' : 'New Task';
+  }
+
+  function isVoiceChatSession(s) {
+    const t = String(s?.title || '');
+    return t.startsWith('🎙️') || t.startsWith('[Swarm Studio Canlı Sesli Asistan') || t.startsWith('[Swarm Studio Live Voice Assistant');
+  }
+
   function speechToPlainText(md) {
     const tr = isTr();
     return String(md || '')
+      .replace(/\[\[SS_ACTION:[\s\S]*$/g, '')
+      .replace(/\[\[SS_[\s\S]*$/g, '')
       .replace(/```[\s\S]*?```/g, tr ? ' kod bloğu eklendi. ' : ' code block omitted. ')
       .replace(/\[([^\]]+)\]\((?:file|conversation|https?):\/\/[^)]+\)/gi, '$1')
       .replace(/https?:\/\/\S+/gi, '')
@@ -806,7 +908,8 @@
     const s = String(raw || '').trim();
     if (
       s.startsWith('[Swarm Studio Canlı Sesli Asistan') ||
-      s.startsWith('[Swarm Studio Live Voice Assistant')
+      s.startsWith('[Swarm Studio Live Voice Assistant') ||
+      s.startsWith('[Swarm Studio Voice Bridge')
     ) {
       const idx = s.toLowerCase().lastIndexOf('\nuser:');
       if (idx >= 0) {
@@ -823,7 +926,19 @@
     let pendingBot = null;
     const flushBot = () => {
       if (!pendingBot) return;
-      const hasContent = Boolean(pendingBot.text || pendingBot.diskTrace.steps.length || pendingBot.diskTrace.errors.length);
+      if (pendingBot.text) {
+        const parsed = splitVoiceAction(pendingBot.text);
+        pendingBot.text = parsed.visibleText;
+        if (parsed.action) {
+          pendingBot.dispatchedAction = parsed.action;
+        }
+      }
+      const hasContent = Boolean(
+        pendingBot.text ||
+        pendingBot.dispatchedAction ||
+        pendingBot.diskTrace.steps.length ||
+        pendingBot.diskTrace.errors.length
+      );
       if (hasContent) {
         msgs.push({ id: ++liveMsgSeq, ...pendingBot });
       }
@@ -971,6 +1086,85 @@
     }
   }
 
+  function buildDispatchCardHtml(m) {
+    const tr = isTr();
+    if (m.pendingAction && !m.dispatchState) {
+      const a = m.pendingAction;
+      const projLabel = a.project || SS.state?.sessionSnap?.projectName || 'General';
+      return (
+        `<div class="va-dispatch-card is-pending">` +
+        `<div class="va-dispatch-head">` +
+        `<span class="badge mono">${esc(projLabel)}</span>` +
+        `<span class="badge role">${esc(actionTypeLabel(a.type))}</span>` +
+        `<span class="va-dispatch-status">${tr ? 'Onay bekliyor' : 'Awaiting confirmation'}</span>` +
+        `</div>` +
+        (a.title ? `<div class="va-dispatch-title">${esc(a.title)}</div>` : '') +
+        (a.prompt ? `<div class="va-dispatch-prompt">${esc(a.prompt)}</div>` : '') +
+        `<div class="va-dispatch-foot">` +
+        `<button type="button" class="send-btn" style="height:24px;padding:0 10px;font-size:11px" data-va-confirm-action="${m.id}">${tr ? 'Başlat' : 'Start'}</button>` +
+        `<button type="button" class="btn-ghost sm" style="height:24px;font-size:11px" data-va-cancel-action="${m.id}">${tr ? 'İptal' : 'Cancel'}</button>` +
+        `</div>` +
+        `</div>`
+      );
+    }
+
+    const ds = m.dispatchState;
+    if (ds) {
+      const a = ds.action || {};
+      const projLabel = ds.projectName || a.project || 'General';
+      const isErr = ds.status === 'error';
+      const isRun = ds.status === 'running';
+      const isCancel = ds.status === 'cancelled';
+      const cls = isErr ? 'is-err' : (isRun ? 'is-running' : (isCancel ? 'is-cancelled' : 'is-done'));
+      const statusTxt = isRun
+        ? (tr ? 'Başlatılıyor…' : 'Dispatching…')
+        : isErr
+        ? (ds.error || (tr ? 'Başlatılamadı' : 'Dispatch failed'))
+        : isCancel
+        ? (tr ? 'İptal edildi' : 'Cancelled')
+        : a.type === 'open_pty'
+        ? (tr ? '✓ agy PTY açıldı' : '✓ agy PTY opened')
+        : a.type === 'send_current'
+        ? (tr ? '✓ Sohbete gönderildi' : '✓ Sent to chat')
+        : (tr ? '✓ Görev başlatıldı' : '✓ Task started');
+      const watchBtn = ds.conversationId && ds.status === 'done'
+        ? `<button type="button" class="va-watch-link" data-va-watch-conv="${esc(ds.conversationId)}">${tr ? 'Canlı İzle ↗' : 'Watch Live ↗'}</button>`
+        : '';
+      const retryBtn = isErr
+        ? `<button type="button" class="btn-ghost sm" style="height:22px;padding:0 8px;font-size:10.5px" data-va-retry-dispatch="${m.id}">${tr ? 'Tekrar Dene' : 'Retry'}</button>`
+        : '';
+      return (
+        `<div class="va-dispatch-card ${cls}">` +
+        `<div class="va-dispatch-head">` +
+        `<span class="badge mono">${esc(projLabel)}</span>` +
+        `<span class="badge role">${esc(actionTypeLabel(a.type))}</span>` +
+        `<span class="va-dispatch-status">${esc(statusTxt)}</span>` +
+        watchBtn +
+        `</div>` +
+        (a.title ? `<div class="va-dispatch-title">${esc(a.title)}</div>` : '') +
+        (a.prompt ? `<div class="va-dispatch-prompt">${esc(a.prompt)}</div>` : '') +
+        (retryBtn ? `<div class="va-dispatch-foot">${retryBtn}</div>` : '') +
+        `</div>`
+      );
+    }
+
+    if (m.dispatchedAction) {
+      const a = m.dispatchedAction;
+      return (
+        `<div class="va-dispatch-card is-history">` +
+        `<div class="va-dispatch-head">` +
+        `<span class="badge mono">${esc(a.project || 'General')}</span>` +
+        `<span class="badge">${esc(actionTypeLabel(a.type))}</span>` +
+        `<span class="va-dispatch-status">${tr ? 'Önceki eylem' : 'Previous action'}</span>` +
+        `</div>` +
+        (a.title ? `<div class="va-dispatch-title">${esc(a.title)}</div>` : '') +
+        (a.prompt ? `<div class="va-dispatch-prompt">${esc(a.prompt)}</div>` : '') +
+        `</div>`
+      );
+    }
+    return '';
+  }
+
   function renderLiveChatLog() {
     const log = $('va-chat-log');
     if (!log) return;
@@ -1027,12 +1221,13 @@
       }
       const cls = m.role === 'user' ? 'is-user' : (m.error ? 'is-assistant is-error' : 'is-assistant');
       const activityHtml = m.role === 'assistant' ? buildActivityHtml(m) : '';
+      const dispatchHtml = m.role === 'assistant' ? buildDispatchCardHtml(m) : '';
       const body = m.role === 'user'
         ? esc(m.text)
         : (m.text
             ? mdRender(m.text)
             : (m.streaming ? `<span class="va-typing-dots"><span></span><span></span><span></span></span>` : ''));
-      return `<div class="va-bubble ${cls}">${activityHtml}${body ? `<div class="va-bubble-text">${body}</div>` : ''}</div>`;
+      return `<div class="va-bubble ${cls}">${activityHtml}${body ? `<div class="va-bubble-text">${body}</div>` : ''}${dispatchHtml}</div>`;
     }).join('');
     log.scrollTop = log.scrollHeight;
   }
@@ -1149,6 +1344,121 @@
     return { sentences, consumed };
   }
 
+  async function executeVoiceBridgeAction(botMsg, action) {
+    if (!botMsg || !action) return;
+    const tr = isTr();
+    const active = SS.state?.sessionSnap || null;
+    const matchedProj = resolveProjectByName(action.project);
+    const fallbackProjId = active?.projectId || SS.state?.sessionProjectFilter || 'outside-of-project';
+    const fallbackProjObj = (SS.state?.projects || []).find((p) => p.id === fallbackProjId);
+    const projectId = matchedProj?.id || fallbackProjId;
+    const projectName = matchedProj?.name || action.project || fallbackProjObj?.name || active?.projectName || 'General';
+    const cwd = matchedProj?.workspacePath || fallbackProjObj?.workspacePath || active?.workspacePath || '';
+    const model = ($('composer-model')?.value || '').trim();
+    const title = action.title || makeTaskTitle(action.prompt || '');
+
+    botMsg.pendingAction = null;
+    botMsg.dispatchState = {
+      status: 'running',
+      action,
+      projectName,
+      conversationId: '',
+      ptyId: '',
+      error: '',
+    };
+    renderLiveChatLog();
+
+    try {
+      if (action.type === 'open_pty') {
+        if (!callbacks.onOpenPty) {
+          throw new Error(tr ? 'agy PTY köprüsü kullanılamıyor.' : 'agy PTY bridge unavailable.');
+        }
+        const res = await callbacks.onOpenPty({ cwd, prompt: action.prompt || '', model });
+        if (res?.ok === false) {
+          throw new Error(res?.error || (tr ? 'agy PTY açılamadı.' : 'Failed to open agy PTY.'));
+        }
+        botMsg.dispatchState = {
+          ...botMsg.dispatchState,
+          status: 'done',
+          ptyId: res?.ptyId || '',
+        };
+        renderLiveChatLog();
+        SS.showToast?.(tr ? 'agy PTY açıldı.' : 'agy PTY opened.', 'ok');
+        return;
+      }
+
+      if (action.type === 'send_current') {
+        let targetId = active?.sessionId || '';
+        if (targetId && targetId === voiceState.liveConvId) {
+          targetId = '';
+        }
+        if (!targetId) {
+          const fallbackTarget = (SS.state?.sessions || []).find(
+            (s) => s && !s.trashed && !s.isPty && s.id !== voiceState.liveConvId && !isVoiceChatSession(s) && (!projectId || projectId === 'outside-of-project' || s.projectId === projectId)
+          );
+          targetId = fallbackTarget?.id || '';
+        }
+        if (targetId && callbacks.onSendCurrent) {
+          const res = await callbacks.onSendCurrent({ prompt: action.prompt, model, targetId });
+          if (res?.ok === false) {
+            throw new Error(res?.error || (tr ? 'Aktif sohbete gönderilemedi.' : 'Failed to send to active chat.'));
+          }
+          botMsg.dispatchState = {
+            ...botMsg.dispatchState,
+            status: 'done',
+            conversationId: res?.conversationId || targetId,
+          };
+          renderLiveChatLog();
+          callbacks.onVoiceActivitySync?.(res?.conversationId || targetId);
+          SS.showToast?.(tr ? 'Aktif sohbete gönderildi.' : 'Sent to active chat.', 'ok');
+          return;
+        }
+        // Fallback to creating a new task when no non-voice target chat exists
+      }
+
+      // create_task or start_swarm (or fallback from send_current)
+      if (!callbacks.onCreateTask) {
+        throw new Error(tr ? 'Görev başlatma köprüsü kullanılamıyor.' : 'Task dispatch bridge unavailable.');
+      }
+      const res = await callbacks.onCreateTask({
+        projectId,
+        projectName,
+        title,
+        prompt: action.prompt,
+        model,
+        isSwarm: action.type === 'start_swarm',
+      });
+      if (!res?.ok) {
+        throw new Error(res?.error || (tr ? 'Görev başlatılamadı.' : 'Failed to start task.'));
+      }
+      const rec = {
+        conversationId: res.conversationId || '',
+        projectName,
+        title: res.title || title,
+        prompt: action.prompt,
+        at: Date.now(),
+      };
+      voiceState.history = [rec, ...voiceState.history.filter((x) => !rec.conversationId || x.conversationId !== rec.conversationId)].slice(0, 5);
+      saveHistory(voiceState.history);
+      botMsg.dispatchState = {
+        ...botMsg.dispatchState,
+        status: 'done',
+        conversationId: res.conversationId || '',
+      };
+      renderLiveChatLog();
+      callbacks.onVoiceActivitySync?.(res.conversationId || '');
+      SS.showToast?.(tr ? `${projectName} projesinde görev başlatıldı.` : `Started task in ${projectName}.`, 'ok');
+    } catch (err) {
+      botMsg.dispatchState = {
+        ...botMsg.dispatchState,
+        status: 'error',
+        error: err?.message || (tr ? 'Görev gönderilemedi.' : 'Dispatch failed.'),
+      };
+      renderLiveChatLog();
+      SS.showToast?.(botMsg.dispatchState.error, 'error');
+    }
+  }
+
   async function sendLiveChatMessage(rawText) {
     const text = String(rawText || '').trim();
     if (!text) return;
@@ -1188,6 +1498,24 @@
     if (inp) inp.value = '';
     const interimEl = $('va-live-interim');
     if (interimEl) { interimEl.textContent = ''; interimEl.classList.add('hidden'); }
+
+    // Instant deterministic shortcut for opening agy PTY (also tolerates STT typo "PTT")
+    const ptyFolded = folded.replace(/[.!?]+$/g, '').trim();
+    if (/^(?:agy\s*(?:pty|ptt|terminal)(?:'?(?:yi|yu|i|u|ni))?\s*(?:ac|baslat)|(?:open|start)\s*(?:agy\s*)?(?:pty|terminal))$/.test(ptyFolded)) {
+      const cwd = voiceState.liveCwd || SS.state?.sessionSnap?.workspacePath || '';
+      if (callbacks.onOpenPty) {
+        const res = await callbacks.onOpenPty({ cwd, prompt: '' });
+        const reply = res?.ok === false
+          ? (res?.error || (isTr() ? 'agy PTY açılamadı.' : 'Could not open agy PTY.'))
+          : (isTr() ? 'agy PTY terminalini açtım.' : 'Opened the agy PTY terminal.');
+        appendLiveMsg({ role: 'assistant', error: res?.ok === false, text: reply });
+        enqueueAndFinish(reply);
+      } else {
+        const reply = isTr() ? 'agy PTY köprüsü aktif değil.' : 'agy PTY bridge is unavailable.';
+        appendLiveMsg({ role: 'assistant', error: true, text: reply });
+      }
+      return;
+    }
 
     // Check quick deterministic UI/status commands & explicit task creation
     const parsed = parseVoiceCommand(text, {
@@ -1265,6 +1593,10 @@
         .map((s) => `${s.category === 'user' ? 'User' : 'Assistant'}: ${String(s.text).slice(0, 620)}`)
         .join('\n\n')
         .slice(0, 2000);
+      const availableProjects = (SS.state?.projects || [])
+        .map((p) => String(p?.name || '').trim())
+        .filter((n) => n && n.toLowerCase() !== 'general')
+        .slice(0, 25);
       const startRes = await callbacks.onVoiceChatTurn({
         message: text,
         conversationId: voiceState.liveConvId || '',
@@ -1274,6 +1606,11 @@
         lang: voiceState.lang,
         projectName: active?.projectName || '',
         contextTitle: active?.title || '',
+        activeChatTitle: active?.title || '',
+        activeChatProject: active?.projectName || '',
+        availableProjects,
+        bridgeConnected: Boolean(SS.state?.runtimeInfo?.lsConnected || SS.state?.runtimeInfo?.bridgeConnected),
+        agyPtyAvailable: Boolean(SS.state?.runtimeInfo?.agyPty),
         contextSnippet: recentChat,
       });
       const runId = startRes?.run?.runId || '';
@@ -1309,9 +1646,11 @@
           }
 
           const fullText = String(run.text || '');
-          if (fullText) {
-            botMsg.text = fullText;
-            const unsp = fullText.slice(spokenOffset);
+          const parsedAct = splitVoiceAction(fullText);
+          const visibleText = parsedAct.visibleText;
+          if (visibleText) {
+            botMsg.text = visibleText;
+            const unsp = visibleText.slice(spokenOffset);
             const { sentences, consumed } = extractCompletedSentences(unsp);
             if (sentences.length) {
               spokenOffset += consumed;
@@ -1329,7 +1668,39 @@
             liveRunDone = true;
             if (botMsg.conversationId) callbacks.onVoiceActivitySync?.(botMsg.conversationId);
 
-            if (!fullText.trim()) {
+            if (parsedAct.action) {
+              const act = parsedAct.action;
+              if (!visibleText.trim()) {
+                botMsg.text = isTr()
+                  ? (voiceState.liveExecMode === 'plan'
+                      ? `${act.project || 'General'} için aksiyon hazır. Başlatayım mı?`
+                      : `${act.project || 'General'} için aksiyonu gönderiyorum.`)
+                  : (voiceState.liveExecMode === 'plan'
+                      ? `Action ready for ${act.project || 'General'}. Should I start it?`
+                      : `Dispatching action for ${act.project || 'General'}.`);
+              } else {
+                botMsg.text = visibleText;
+              }
+              if (voiceState.liveExecMode === 'plan') {
+                botMsg.pendingAction = act;
+                renderLiveChatLog();
+              } else {
+                renderLiveChatLog();
+                executeVoiceBridgeAction(botMsg, act);
+              }
+              const tail = botMsg.text.slice(spokenOffset).trim();
+              spokenOffset = botMsg.text.length;
+              if (tail && voiceState.tts && window.speechSynthesis) {
+                enqueueTts(tail, myGen);
+              } else if (!ttsSpeaking && !ttsQueue.length) {
+                voiceState.livePhase = 'idle';
+                renderLiveUiState();
+                scheduleHandsFreeRelisten(voiceState.tts ? 450 : 600);
+              }
+              return;
+            }
+
+            if (!visibleText.trim()) {
               const diskErrs = Array.isArray(botMsg.diskTrace?.errors) ? botMsg.diskTrace.errors : [];
               const firstErr = run.error || diskErrs[0] || '';
               const didTools = Boolean(botMsg.diskTrace?.steps?.length || botMsg.toolsUsed.length);
@@ -1378,8 +1749,8 @@
               renderLiveUiState();
               return;
             }
-            const tail = fullText.slice(spokenOffset).trim();
-            spokenOffset = fullText.length;
+            const tail = visibleText.slice(spokenOffset).trim();
+            spokenOffset = visibleText.length;
             renderLiveChatLog();
             if (tail && voiceState.tts && window.speechSynthesis) {
               enqueueTts(tail, myGen);
@@ -2167,6 +2538,29 @@
     });
 
     panel.addEventListener('click', (e) => {
+      const confirmActBtn = e.target.closest('[data-va-confirm-action]');
+      if (confirmActBtn) {
+        const m = voiceState.liveMessages.find((x) => x.id === Number(confirmActBtn.dataset.vaConfirmAction));
+        if (m?.pendingAction) executeVoiceBridgeAction(m, m.pendingAction);
+        return;
+      }
+      const cancelActBtn = e.target.closest('[data-va-cancel-action]');
+      if (cancelActBtn) {
+        const m = voiceState.liveMessages.find((x) => x.id === Number(cancelActBtn.dataset.vaCancelAction));
+        if (m?.pendingAction) {
+          const act = m.pendingAction;
+          m.pendingAction = null;
+          m.dispatchState = { status: 'cancelled', action: act, projectName: act.project || 'General' };
+          renderLiveChatLog();
+        }
+        return;
+      }
+      const retryDispatchBtn = e.target.closest('[data-va-retry-dispatch]');
+      if (retryDispatchBtn) {
+        const m = voiceState.liveMessages.find((x) => x.id === Number(retryDispatchBtn.dataset.vaRetryDispatch));
+        if (m?.dispatchState?.action) executeVoiceBridgeAction(m, m.dispatchState.action);
+        return;
+      }
       const confirmBtn = e.target.closest('[data-va-confirm-msg]');
       if (confirmBtn) {
         resolveInlineConfirm(Number(confirmBtn.dataset.vaConfirmMsg), true);

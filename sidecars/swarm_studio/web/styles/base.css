@@ -5560,6 +5560,72 @@ button.artifact-chip:hover { border-color: var(--ss-accent); background: var(--s
   align-items: center;
   gap: 6px;
 }
+.va-dispatch-card {
+  margin-top: 8px;
+  padding: 8px 9px;
+  border-radius: var(--ss-radius-sm);
+  background: var(--ss-surface-2);
+  border: 1px solid var(--ss-border-strong);
+  border-left: 3px solid var(--ss-accent);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.va-dispatch-card.is-done {
+  border-left-color: var(--ss-active);
+}
+.va-dispatch-card.is-err {
+  border-left-color: var(--ss-danger);
+  background: rgba(239, 68, 68, 0.08);
+}
+.va-dispatch-card.is-running {
+  border-left-color: var(--ss-accent);
+}
+.va-dispatch-card.is-cancelled,
+.va-dispatch-card.is-history {
+  border-left-color: var(--ss-waiting);
+  opacity: 0.88;
+}
+.va-dispatch-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.va-dispatch-status {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--ss-text-2);
+  margin-right: auto;
+}
+.va-dispatch-card.is-done .va-dispatch-status {
+  color: var(--ss-active);
+}
+.va-dispatch-card.is-err .va-dispatch-status {
+  color: var(--ss-danger);
+}
+.va-dispatch-title {
+  font-size: 11.4px;
+  font-weight: 600;
+  color: var(--ss-text);
+}
+.va-dispatch-prompt {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--ss-text-2);
+  max-height: 78px;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  white-space: pre-wrap;
+}
+.va-dispatch-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}
 .va-typing-dots {
   display: inline-flex;
   align-items: center;

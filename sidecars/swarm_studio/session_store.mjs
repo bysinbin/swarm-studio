@@ -843,6 +843,12 @@ function stripUserRequestWrapper(raw) {
       const after = cleaned.slice(idx + 6).trim();
       if (after) cleaned = `🎙️ ${after}`;
     }
+  } else if (cleaned.startsWith('[Swarm Studio Voice Bridge')) {
+    const idx = cleaned.toLowerCase().lastIndexOf('\nuser:');
+    if (idx >= 0) {
+      const after = cleaned.slice(idx + 6).trim();
+      if (after) cleaned = after;
+    }
   } else if (cleaned.startsWith('[Parallel /btw side question')) {
     const idx = cleaned.toLowerCase().lastIndexOf('\nquestion:');
     if (idx >= 0) {

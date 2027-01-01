@@ -2358,8 +2358,8 @@
         }
         return { ok: false, error: 'Neither Antigravity Desktop Bridge nor agy CLI is available.' };
       },
-      onSendCurrent: async ({ prompt, model }) => {
-        const targetId = state.sessionSnap?.sessionId || state.selectedSessionId || '';
+      onSendCurrent: async ({ prompt, model, targetId: explicitTargetId }) => {
+        const targetId = explicitTargetId || state.sessionSnap?.sessionId || state.selectedSessionId || '';
         if (!targetId) {
           showToast('No active conversation selected.', 'error');
           return { ok: false };
@@ -2382,6 +2382,24 @@
           setTimeout(() => fetchSession(true), 600);
         }
         return { ok: true, conversationId: targetId };
+      },
+      onOpenPty: async ({ cwd, prompt, model } = {}) => {
+        const targetCwd = cwd || state.sessionSnap?.workspacePath || '';
+        const cleanPrompt = String(prompt || '').trim();
+        try {
+          if (cleanPrompt) {
+            const sess = await startAgyForConversation({
+              cwd: targetCwd,
+              model: model || '',
+              prompt: cleanPrompt,
+            });
+            return { ok: true, ptyId: sess?.id || '' };
+          }
+          await openAgyModal({ cwd: targetCwd, autoStart: true });
+          return { ok: true };
+        } catch (err) {
+          return { ok: false, error: err?.message || 'Failed to open agy PTY' };
+        }
       },
       onAskBtw: async ({ question, model }) => {
         const lastModel = [...(state.sessionAllSteps || [])].reverse().find((s) => s.category === 'model' && s.text);

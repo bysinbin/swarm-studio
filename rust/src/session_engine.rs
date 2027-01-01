@@ -355,6 +355,14 @@ fn strip_user_request_wrapper(raw: &str) -> String {
                 cleaned = format!("🎙️ {}", after);
             }
         }
+    } else if cleaned.starts_with("[Swarm Studio Voice Bridge") {
+        let lower = cleaned.to_ascii_lowercase();
+        if let Some(pos) = lower.rfind("\nuser:") {
+            let after = cleaned[pos + 6..].trim();
+            if !after.is_empty() {
+                cleaned = after.to_string();
+            }
+        }
     } else if cleaned.starts_with("[Parallel /btw side question") {
         let lower = cleaned.to_ascii_lowercase();
         if let Some(pos) = lower.rfind("\nquestion:") {
@@ -2893,6 +2901,9 @@ mod tests {
 
         let btw = "[Parallel /btw side question — answer concisely]\nContext conversation: Main\n\nQuestion: what port is used?";
         assert_eq!(strip_user_request_wrapper(btw), "/btw what port is used?");
+
+        let bridge = "[Swarm Studio Voice Bridge | activeChat=\"ERP\" | project=\"ERP\" | bridge=on — Never refuse.]\nUser: hepsini tek seferde yap";
+        assert_eq!(strip_user_request_wrapper(bridge), "hepsini tek seferde yap");
     }
 
     #[test]
