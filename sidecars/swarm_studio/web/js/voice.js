@@ -23,7 +23,7 @@
   const LS_HIST = 'swarm-studio.voiceHistory';
   const LS_VA_MODE = 'swarm-studio.voiceMode';
   const LS_HANDSFREE = 'swarm-studio.voiceHandsFree';
-  const LS_LIVE_MODEL = 'swarm-studio.voiceLiveModel';
+  const LS_LIVE_MODEL = 'swarm-studio.voiceLiveModelV2';
   const LS_LIVE_EXEC_MODE = 'swarm-studio.voiceExecMode';
   const LS_LIVE_CONV_ID = 'swarm-studio.voiceLiveConvId';
   const LS_TRACKED = 'swarm-studio.voiceTrackedTasks';
@@ -395,7 +395,7 @@
     open: false,
     vaMode: safeGet(LS_VA_MODE, 'live') === 'task' ? 'task' : 'live',
     handsFree: safeGet(LS_HANDSFREE, '1') !== '0',
-    liveModel: safeGet(LS_LIVE_MODEL, 'flash_lite') || 'flash_lite',
+    liveModel: safeGet(LS_LIVE_MODEL, 'flash') || 'flash',
     liveExecMode: ['auto', 'accept-edits', 'plan'].includes(safeGet(LS_LIVE_EXEC_MODE, 'auto')) ? safeGet(LS_LIVE_EXEC_MODE, 'auto') : 'auto',
     liveConvId: safeGet(LS_LIVE_CONV_ID, '') || '',
     liveCwd: '',
@@ -431,6 +431,10 @@
   let countdownLeft = 0;
   let lastAutoExecSig = '';
   let livePollTimer = null;
+  let silenceTimer = null;
+  let activeSpokenBuffer = '';
+  let commitListeningNow = null;
+  let dictSilenceTimer = null;
   let taskWatchTimer = null;
   let taskWatchBusy = false;
   let relistenTimer = null;
@@ -572,6 +576,74 @@
     return voices.find((v) => String(v.lang || '').toLowerCase().startsWith(prefix)) || null;
   }
 
+  const STT_TECH_TERMS = [
+    'agy', 'pty', 'swarm', 'btw', 'git', 'commit', 'push', 'test',
+    'api', 'erp', 'rust', 'cargo', 'php', 'sql', 'docker', 'build',
+  ];
+
+  function normalizeVoiceStt(raw) {
+    return String(raw || '')
+      .replace(/\b(?:agy|agi|ege)\s*(?:ptt|pty|pt)\b/gi, 'agy PTY')
+      .replace(/\b(?:sivorm|suvorm|svorm|suarm|sivarm)\b/gi, 'swarm')
+      .replace(/\bbt\s+w\b/gi, 'btw')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function pickBestSpeechAlternative(result, projects = []) {
+    if (!result || !result.length) return '';
+    if (result.length === 1) return String(result[0]?.transcript || '');
+    const aliasList = [];
+    for (const p of (Array.isArray(projects) ? projects : [])) {
+      if (!p || !p.id || p.id === 'outside-of-project') continue;
+      for (const a of buildProjectAliases(p)) {
+        if (a.length >= 2) aliasList.push(a);
+      }
+    }
+    let bestIdx = 0;
+    let bestScore = -1;
+    for (let i = 0; i < result.length; i++) {
+      const txt = String(result[i]?.transcript || '');
+      const folded = foldTr(txt);
+      let score = i === 0 ? 0.5 : 0;
+      const seenAliases = new Set();
+      for (const a of aliasList) {
+        if (seenAliases.has(a)) continue;
+        const re = new RegExp(`(?:^|[^a-z0-9])${escapeRe(a)}(?:'?[a-z]{0,4})?(?:$|[^a-z0-9])`, 'i');
+        if (re.test(folded)) {
+          seenAliases.add(a);
+          score += 2.0;
+        }
+      }
+      for (const term of STT_TECH_TERMS) {
+        const re = new RegExp(`(?:^|[^a-z0-9])${term}(?:$|[^a-z0-9])`, 'i');
+        if (re.test(folded)) score += 1.0;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = i;
+      }
+    }
+    return String(result[bestIdx]?.transcript || '');
+  }
+
+  function computeSilenceDelayMs(spoken, hasInterim) {
+    if (hasInterim) return 3000;
+    const clean = foldTr(spoken).replace(/[.!?,;:]+$/g, '').trim();
+    if (clean.length < 4) return 2700;
+    if (/\b(?:ve|ama|fakat|ancak|cunku|yani|sey|sonra|bir|bir de|de|da|ki|icin|ile|ya|ya da|veya|hatta|mesela|ornegin|eger|bunu|sunu|orada|burada|and|but|or|so|because|then|that|with|for|to|the|uh|um)$/i.test(clean)) {
+      return 2700;
+    }
+    return 1900;
+  }
+
+  function clearSilenceTimer() {
+    if (silenceTimer) {
+      clearTimeout(silenceTimer);
+      silenceTimer = null;
+    }
+  }
+
   function clearRelistenTimer() {
     if (relistenTimer) {
       clearTimeout(relistenTimer);
@@ -579,7 +651,7 @@
     }
   }
 
-  function scheduleHandsFreeRelisten(delayMs = 450) {
+  function scheduleHandsFreeRelisten(delayMs = 900) {
     clearRelistenTimer();
     if (
       !voiceState.handsFree ||
@@ -625,7 +697,7 @@
           voiceState.livePhase = 'idle';
           renderLiveUiState();
         }
-        scheduleHandsFreeRelisten(450);
+        scheduleHandsFreeRelisten(900);
       }
       return;
     }
@@ -707,40 +779,10 @@
       audioCtx = null;
     }
     analyser = null;
-    document.querySelectorAll('#va-orb-btn .va-bar, #va-live-orb-btn .va-bar').forEach((bar) => {
-      bar.style.transform = 'scaleY(0.28)';
-    });
   }
 
-  async function startMicMeter() {
-    stopMicMeter();
-    if (!navigator.mediaDevices?.getUserMedia) return;
-    try {
-      micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const AC = window.AudioContext || window.webkitAudioContext;
-      if (!AC) return;
-      audioCtx = new AC();
-      const src = audioCtx.createMediaStreamSource(micStream);
-      analyser = audioCtx.createAnalyser();
-      analyser.fftSize = 64;
-      src.connect(analyser);
-      const data = new Uint8Array(analyser.frequencyBinCount);
-      const tick = () => {
-        if (!voiceState.listening || !analyser) return;
-        analyser.getByteFrequencyData(data);
-        const bars = document.querySelectorAll('#va-orb-btn .va-bar, #va-live-orb-btn .va-bar');
-        bars.forEach((bar, i) => {
-          const val = data[Math.min(data.length - 1, 1 + i * 2)] || 0;
-          const scale = Math.max(0.24, Math.min(1.65, 0.24 + (val / 255) * 1.45));
-          bar.style.transform = `scaleY(${scale.toFixed(2)})`;
-        });
-        meterRaf = requestAnimationFrame(tick);
-      };
-      meterRaf = requestAnimationFrame(tick);
-    } catch {
-      // SpeechRecognition can still operate without AudioContext meter.
-      stopMicMeter();
-    }
+  function startMicMeter() {
+    // Pure CSS wave animation avoids competing getUserMedia mic handles on Windows/Bluetooth headsets.
   }
 
   function cancelCountdown() {
@@ -2151,7 +2193,7 @@
         message: text,
         conversationId: voiceState.liveConvId || '',
         cwd: voiceState.liveCwd || (voiceState.liveConvId ? '' : (active?.workspacePath || '')),
-        model: voiceState.liveModel || 'flash_lite',
+        model: voiceState.liveModel || 'flash',
         mode: voiceState.liveExecMode || 'auto',
         lang: voiceState.lang,
         projectName: active?.projectName || '',
@@ -2246,7 +2288,7 @@
               } else if (!ttsSpeaking && !ttsQueue.length) {
                 voiceState.livePhase = 'idle';
                 renderLiveUiState();
-                scheduleHandsFreeRelisten(voiceState.tts ? 450 : 600);
+                scheduleHandsFreeRelisten(voiceState.tts ? 900 : 600);
               }
               return;
             }
@@ -2726,7 +2768,10 @@
     }
   }
 
-  function stopVoiceListening() {
+  function stopVoiceListening({ discard = true } = {}) {
+    clearSilenceTimer();
+    commitListeningNow = null;
+    if (discard) activeSpokenBuffer = '';
     if (recognition) {
       try { recognition.onend = null; recognition.stop(); } catch { /* ignore */ }
       recognition = null;
@@ -2739,6 +2784,7 @@
   function startVoiceListening() {
     cancelCountdown();
     clearRelistenTimer();
+    clearSilenceTimer();
     stopComposerDictation();
     if (isInsecureRemoteHttp()) {
       renderCompatNote();
@@ -2762,80 +2808,44 @@
     if (voiceState.vaMode === 'live' && (ttsSpeaking || !liveRunDone)) {
       interruptLiveAssistant({ userPaused: false });
     }
+    try { window.speechSynthesis?.cancel(); } catch { /* ignore */ }
     voiceState.userStopped = false;
-    stopVoiceListening();
+    stopVoiceListening({ discard: true });
     const isLiveMode = voiceState.vaMode === 'live';
     const prefixDraft = !isLiveMode ? voiceState.transcript.trim() : '';
-    const rec = new Ctor();
-    rec.lang = voiceState.lang;
-    rec.interimResults = true;
-    rec.continuous = false;
-    rec.maxAlternatives = 1;
-    recognition = rec;
-    voiceState.listening = true;
-    renderLiveUiState();
-    setStatusText(isTr() ? 'Dinliyorum…' : 'Listening…');
-    startMicMeter();
 
+    let committedPrefix = '';
     let finalAccum = '';
     let lastHeard = '';
-    rec.onresult = (event) => {
-      let interim = '';
-      for (let i = event.resultIndex; i < event.results.length; i++) {
-        const res = event.results[i];
-        const txt = res[0]?.transcript || '';
-        if (res.isFinal) finalAccum += `${txt} `;
-        else interim += txt;
-      }
-      const spoken = `${finalAccum}${interim}`.replace(/\s+/g, ' ').trim();
-      lastHeard = spoken;
+    let lastSpeechAt = 0;
+    let autoRestartCount = 0;
+    let doneHandled = false;
+    let discardOnStop = false;
 
-      if (isLiveMode) {
-        const il = $('va-live-interim');
-        if (il) {
-          il.textContent = spoken;
-          il.classList.toggle('hidden', !spoken);
-        }
-        return;
+    const finalizeUtterance = ({ discard = false } = {}) => {
+      if (doneHandled) return;
+      doneHandled = true;
+      clearSilenceTimer();
+      commitListeningNow = null;
+      const rawFinal = [committedPrefix, finalAccum].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim() || lastHeard;
+      activeSpokenBuffer = '';
+      if (recognition) {
+        try { recognition.onend = null; recognition.stop(); } catch { /* ignore */ }
+        recognition = null;
       }
-
-      const spokenFolded = foldTr(spoken);
-      // Voice confirmation/cancel shortcut when a draft already exists
-      if (prefixDraft && !interim && /^(?:gonder|baslat|onayla|send|confirm|run)$/.test(spokenFolded)) {
-        executeCurrentPlan();
-        return;
-      }
-      if (prefixDraft && !interim && /^(?:iptal|vazgec|cancel|temizle)$/.test(spokenFolded)) {
-        clearDraft();
-        return;
-      }
-
-      voiceState.transcript = spoken;
-      const ta = $('va-transcript');
-      if (ta) ta.value = spoken;
-      parseAndRender({ fromFinalSpeech: false });
-    };
-
-    rec.onerror = (ev) => {
-      const code = ev?.error || '';
-      if (code === 'not-allowed' || code === 'service-not-allowed') {
-        voiceState.userStopped = true;
-        setStatusText(isTr() ? 'Mikrofon izni reddedildi' : 'Microphone permission denied');
-        SS.showToast?.(isTr() ? 'Mikrofon izni reddedildi.' : 'Microphone permission denied.', 'error');
-      } else if (code !== 'no-speech' && code !== 'aborted') {
-        setStatusText(isTr() ? `Hata: ${code}` : `Error: ${code}`);
-      }
-    };
-
-    rec.onend = () => {
-      const spokenFinal = (finalAccum || lastHeard).replace(/\s+/g, ' ').trim();
-      recognition = null;
       voiceState.listening = false;
       stopMicMeter();
       renderLiveUiState();
       if (isLiveMode) {
         const il = $('va-live-interim');
-        if (il) { il.textContent = ''; il.classList.add('hidden'); }
+        if (il) { il.innerHTML = ''; il.classList.add('hidden'); }
+      }
+      if (discard) {
+        setStatusText(isTr() ? 'Durduruldu' : 'Stopped');
+        return;
+      }
+      const spokenFinal = normalizeVoiceStt(rawFinal);
+      if (isLiveMode) {
         if (spokenFinal) {
           sendLiveChatMessage(spokenFinal);
         } else {
@@ -2843,8 +2853,10 @@
         }
         return;
       }
-      const hadFinal = Boolean(finalAccum.trim() || voiceState.transcript.trim());
-      if (hadFinal && voiceState.transcript.trim()) {
+      if (spokenFinal) {
+        voiceState.transcript = spokenFinal;
+        const ta = $('va-transcript');
+        if (ta) ta.value = spokenFinal;
         setStatusText(isTr() ? 'Plan hazır — kontrol et veya başlat' : 'Plan ready — review or run');
         parseAndRender({ fromFinalSpeech: true });
       } else {
@@ -2852,10 +2864,136 @@
       }
     };
 
+    commitListeningNow = () => finalizeUtterance({ discard: false });
+
+    const attachRecHandlers = (rec) => {
+      rec.onresult = (event) => {
+        if (doneHandled) return;
+        const projects = SS.state?.projects || [];
+        let turnFinal = '';
+        let turnInterim = '';
+        for (let i = 0; i < event.results.length; i++) {
+          const res = event.results[i];
+          if (!res) continue;
+          if (res.isFinal) {
+            const best = pickBestSpeechAlternative(res, projects);
+            if (best) turnFinal += `${best} `;
+          } else {
+            const txt = res[0]?.transcript || '';
+            if (txt) turnInterim += `${txt} `;
+          }
+        }
+        finalAccum = turnFinal.replace(/\s+/g, ' ').trim();
+        const interimClean = turnInterim.replace(/\s+/g, ' ').trim();
+        const spoken = [committedPrefix, finalAccum, interimClean].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+        lastHeard = spoken;
+        activeSpokenBuffer = spoken;
+        lastSpeechAt = Date.now();
+
+        if (isLiveMode) {
+          const il = $('va-live-interim');
+          if (il) {
+            if (spoken) {
+              const hint = isTr() ? ' • durunca gönderilir' : ' • sends after pause';
+              il.innerHTML = `${esc(spoken)}<span class="va-interim-hint">${esc(hint)}</span>`;
+              il.classList.remove('hidden');
+            } else {
+              il.innerHTML = '';
+              il.classList.add('hidden');
+            }
+          }
+        } else {
+          const spokenFolded = foldTr(spoken);
+          // Voice confirmation/cancel shortcut when a draft already exists
+          if (prefixDraft && !interimClean && /^(?:gonder|baslat|onayla|send|confirm|run)$/.test(spokenFolded)) {
+            voiceState.transcript = prefixDraft;
+            clearSilenceTimer();
+            stopVoiceListening({ discard: true });
+            doneHandled = true;
+            executeCurrentPlan();
+            return;
+          }
+          if (prefixDraft && !interimClean && /^(?:iptal|vazgec|cancel|temizle)$/.test(spokenFolded)) {
+            clearSilenceTimer();
+            stopVoiceListening({ discard: true });
+            doneHandled = true;
+            clearDraft();
+            return;
+          }
+          voiceState.transcript = spoken;
+          const ta = $('va-transcript');
+          if (ta) ta.value = spoken;
+          parseAndRender({ fromFinalSpeech: false });
+        }
+
+        clearSilenceTimer();
+        if (spoken) {
+          const waitMs = computeSilenceDelayMs(spoken, Boolean(interimClean));
+          silenceTimer = setTimeout(() => {
+            silenceTimer = null;
+            finalizeUtterance({ discard: false });
+          }, waitMs);
+        }
+      };
+
+      rec.onerror = (ev) => {
+        const code = ev?.error || '';
+        if (code === 'not-allowed' || code === 'service-not-allowed') {
+          voiceState.userStopped = true;
+          discardOnStop = true;
+          setStatusText(isTr() ? 'Mikrofon izni reddedildi' : 'Microphone permission denied');
+          SS.showToast?.(isTr() ? 'Mikrofon izni reddedildi.' : 'Microphone permission denied.', 'error');
+          finalizeUtterance({ discard: true });
+        } else if (code !== 'no-speech' && code !== 'aborted') {
+          setStatusText(isTr() ? `Hata: ${code}` : `Error: ${code}`);
+        }
+      };
+
+      rec.onend = () => {
+        if (doneHandled) return;
+        if (discardOnStop || voiceState.userStopped) {
+          finalizeUtterance({ discard: true });
+          return;
+        }
+        // Seamless auto-restart if browser closes continuous session mid-sentence
+        if (activeSpokenBuffer && Date.now() - lastSpeechAt < 2200 && autoRestartCount < 5) {
+          committedPrefix = activeSpokenBuffer;
+          finalAccum = '';
+          autoRestartCount += 1;
+          try {
+            const nextRec = new Ctor();
+            nextRec.lang = voiceState.lang;
+            nextRec.interimResults = true;
+            nextRec.continuous = true;
+            nextRec.maxAlternatives = 3;
+            recognition = nextRec;
+            attachRecHandlers(nextRec);
+            nextRec.start();
+            return;
+          } catch {
+            // Fall through to finalize with captured speech
+          }
+        }
+        finalizeUtterance({ discard: false });
+      };
+    };
+
+    const rec = new Ctor();
+    rec.lang = voiceState.lang;
+    rec.interimResults = true;
+    rec.continuous = true;
+    rec.maxAlternatives = 3;
+    recognition = rec;
+    voiceState.listening = true;
+    renderLiveUiState();
+    setStatusText(isTr() ? 'Dinliyorum…' : 'Listening…');
+    startMicMeter();
+    attachRecHandlers(rec);
+
     try {
       rec.start();
     } catch {
-      stopVoiceListening();
+      stopVoiceListening({ discard: true });
       renderLiveUiState();
       setStatusText(isTr() ? 'Mikrofon başlatılamadı' : 'Could not start microphone');
     }
@@ -2863,10 +3001,14 @@
 
   function toggleVoiceListening() {
     if (voiceState.listening) {
-      voiceState.userStopped = true;
-      stopVoiceListening();
-      renderLiveUiState();
-      setStatusText(isTr() ? 'Durduruldu' : 'Stopped');
+      if (activeSpokenBuffer.trim() && typeof commitListeningNow === 'function') {
+        commitListeningNow();
+      } else {
+        voiceState.userStopped = true;
+        stopVoiceListening({ discard: true });
+        renderLiveUiState();
+        setStatusText(isTr() ? 'Durduruldu' : 'Stopped');
+      }
     } else if (voiceState.vaMode === 'live' && (ttsSpeaking || !liveRunDone)) {
       // Barge-in directly on orb tap
       interruptLiveAssistant({ userPaused: false }).then(() => startVoiceListening());
@@ -2876,6 +3018,10 @@
   }
 
   function stopComposerDictation() {
+    if (dictSilenceTimer) {
+      clearTimeout(dictSilenceTimer);
+      dictSilenceTimer = null;
+    }
     if (dictRecognition) {
       try { dictRecognition.onend = null; dictRecognition.stop(); } catch { /* ignore */ }
       dictRecognition = null;
@@ -2909,32 +3055,38 @@
       );
       return;
     }
-    stopVoiceListening();
+    stopVoiceListening({ discard: true });
     const inp = $('composer-input');
     const baseText = inp ? inp.value.trim() : '';
     const rec = new Ctor();
     rec.lang = voiceState.lang;
     rec.interimResults = true;
-    rec.continuous = false;
-    rec.maxAlternatives = 1;
+    rec.continuous = true;
+    rec.maxAlternatives = 3;
     dictRecognition = rec;
     voiceState.dictating = true;
     syncTopButtons();
     SS.showToast?.(isTr() ? 'Dinleniyor…' : 'Listening…', 'ok');
 
-    let finalAccum = '';
     rec.onresult = (event) => {
-      let interim = '';
-      for (let i = event.resultIndex; i < event.results.length; i++) {
-        const txt = event.results[i][0]?.transcript || '';
-        if (event.results[i].isFinal) finalAccum += `${txt} `;
-        else interim += txt;
+      const projects = SS.state?.projects || [];
+      let turnFinal = '';
+      let turnInterim = '';
+      for (let i = 0; i < event.results.length; i++) {
+        const res = event.results[i];
+        if (!res) continue;
+        if (res.isFinal) turnFinal += `${pickBestSpeechAlternative(res, projects)} `;
+        else turnInterim += `${res[0]?.transcript || ''} `;
       }
-      const spoken = `${finalAccum}${interim}`.replace(/\s+/g, ' ').trim();
-      if (inp) {
+      const spoken = normalizeVoiceStt(`${turnFinal} ${turnInterim}`);
+      if (inp && spoken) {
         inp.value = baseText ? `${baseText} ${spoken}` : spoken;
         inp.focus();
       }
+      if (dictSilenceTimer) clearTimeout(dictSilenceTimer);
+      dictSilenceTimer = setTimeout(() => {
+        stopComposerDictation();
+      }, 2200);
     };
     rec.onerror = (ev) => {
       if (ev?.error === 'not-allowed') {
@@ -2942,6 +3094,10 @@
       }
     };
     rec.onend = () => {
+      if (dictSilenceTimer) {
+        clearTimeout(dictSilenceTimer);
+        dictSilenceTimer = null;
+      }
       dictRecognition = null;
       voiceState.dictating = false;
       syncTopButtons();
@@ -3030,7 +3186,7 @@
     });
 
     $('va-speed-select')?.addEventListener('change', (e) => {
-      voiceState.liveModel = e.target.value || 'flash_lite';
+      voiceState.liveModel = e.target.value || 'flash';
       safeSet(LS_LIVE_MODEL, voiceState.liveModel);
     });
     $('va-exec-mode-select')?.addEventListener('change', (e) => {
@@ -3057,7 +3213,11 @@
 
     const submitLiveInput = () => {
       const val = ($('va-live-input')?.value || '').trim();
-      if (val) sendLiveChatMessage(val);
+      if (val) {
+        sendLiveChatMessage(val);
+      } else if (voiceState.listening && activeSpokenBuffer.trim() && typeof commitListeningNow === 'function') {
+        commitListeningNow();
+      }
     };
     $('va-live-send')?.addEventListener('click', submitLiveInput);
     $('va-live-input')?.addEventListener('keydown', (e) => {
@@ -3233,5 +3393,8 @@
     trackVoiceTask,
     untrackVoiceTask,
     getTrackedVoiceTasks,
+    normalizeVoiceStt,
+    pickBestSpeechAlternative,
+    computeSilenceDelayMs,
   });
 })();
