@@ -26,6 +26,30 @@
   const LS_LIVE_MODEL = 'swarm-studio.voiceLiveModel';
   const LS_LIVE_EXEC_MODE = 'swarm-studio.voiceExecMode';
   const LS_LIVE_CONV_ID = 'swarm-studio.voiceLiveConvId';
+  const LS_TRACKED = 'swarm-studio.voiceTrackedTasks';
+
+  function loadTrackedTasks() {
+    try {
+      const raw = safeGet(LS_TRACKED, '[]');
+      const arr = JSON.parse(raw);
+      if (!Array.isArray(arr)) return [];
+      const now = Date.now();
+      return arr
+        .filter((t) => {
+          if (!t || !t.id) return false;
+          const active = ['watching', 'working', 'needs_input'].includes(t.status);
+          const maxAge = active ? 60 * 60 * 1000 : 30 * 60 * 1000;
+          const refTs = active ? (t.startedAt || 0) : (t.completedAt || t.startedAt || 0);
+          return now - refTs <= maxAge;
+        })
+        .slice(0, 8);
+    } catch {
+      return [];
+    }
+  }
+  function saveTrackedTasks() {
+    safeSet(LS_TRACKED, JSON.stringify((voiceState.trackedTasks || []).slice(0, 8)));
+  }
 
   function safeGet(k, fallback = '') {
     try {
@@ -391,6 +415,7 @@
     transcript: '',
     lastParsed: null,
     history: loadHistory(),
+    trackedTasks: loadTrackedTasks(),
     running: false,
     statusReply: '',
   };
@@ -406,6 +431,8 @@
   let countdownLeft = 0;
   let lastAutoExecSig = '';
   let livePollTimer = null;
+  let taskWatchTimer = null;
+  let taskWatchBusy = false;
   let relistenTimer = null;
   let ttsQueue = [];
   let ttsSpeaking = false;
@@ -757,9 +784,19 @@
   function syncTopButtons() {
     const vBtn = $('voice-btn');
     const vDot = $('voice-btn-dot');
+    const vTrack = $('voice-track-badge');
+    const activeTracked = (voiceState.trackedTasks || []).filter((t) => ['watching', 'working', 'needs_input'].includes(t.status)).length;
     if (vBtn) vBtn.classList.toggle('is-listening', voiceState.listening);
     if (vBtn) vBtn.classList.toggle('active', voiceState.open);
+    if (vBtn) vBtn.classList.toggle('has-tracked', activeTracked > 0);
     if (vDot) vDot.classList.toggle('hidden', !voiceState.listening);
+    if (vTrack) {
+      vTrack.textContent = String(activeTracked);
+      vTrack.classList.toggle('hidden', activeTracked === 0);
+      vTrack.title = isTr()
+        ? `${activeTracked} takip edilen görev`
+        : `${activeTracked} tracked task${activeTracked === 1 ? '' : 's'}`;
+    }
 
     const orb = $('va-orb-btn');
     if (orb) orb.classList.toggle('is-listening', voiceState.listening);
@@ -1086,6 +1123,395 @@
     }
   }
 
+  function clipTaskSummary(raw, maxLen = 360) {
+    const clean = String(raw || '')
+      .replace(/\[\[SS_ACTION:[\s\S]*?\]\]/g, '')
+      .replace(/\[\[SS_[\s\S]*$/g, '')
+      .replace(/```[\s\S]*?```/g, isTr() ? '[kod bloğu]' : '[code block]')
+      .replace(/Do not attempt to circumvent[\s\S]*$/i, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (clean.length <= maxLen) return clean;
+    return `${clean.slice(0, maxLen - 1).trim()}…`;
+  }
+
+  function speakNotification(text) {
+    if (!voiceState.tts || !text || !window.speechSynthesis) return;
+    if (voiceState.listening || !liveRunDone || ttsSpeaking) return;
+    const clean = speechToPlainText(text).slice(0, 280);
+    if (!clean) return;
+    try {
+      const u = new SpeechSynthesisUtterance(clean);
+      u.lang = voiceState.lang;
+      const v = pickVoiceForLang();
+      if (v) u.voice = v;
+      u.rate = 1.05;
+      window.speechSynthesis.speak(u);
+    } catch {
+      // Ignore speechSynthesis errors.
+    }
+  }
+
+  function trackedStatusLabel(status) {
+    const tr = isTr();
+    if (status === 'working') return tr ? 'Çalışıyor' : 'Working';
+    if (status === 'needs_input') return tr ? 'Soru bekliyor' : 'Needs input';
+    if (status === 'done') return tr ? 'Tamamlandı' : 'Completed';
+    if (status === 'error') return tr ? 'Hata' : 'Error';
+    if (status === 'stopped') return tr ? 'Süre doldu' : 'Stopped';
+    return tr ? 'İzleniyor' : 'Watching';
+  }
+
+  function renderTrackedStrip() {
+    const strip = $('va-tracked-strip');
+    if (!strip) return;
+    const list = (voiceState.trackedTasks || []).filter((t) => t && t.status !== 'stopped').slice(0, 4);
+    if (!list.length) {
+      strip.innerHTML = '';
+      strip.classList.add('hidden');
+      return;
+    }
+    const tr = isTr();
+    strip.classList.remove('hidden');
+    strip.innerHTML = list.map((t) => {
+      const cls = t.status === 'working'
+        ? 'is-working'
+        : t.status === 'needs_input'
+        ? 'is-question'
+        : t.status === 'done'
+        ? 'is-done'
+        : t.status === 'error'
+        ? 'is-err'
+        : '';
+      const dotCls = t.status === 'working'
+        ? 'working'
+        : t.status === 'needs_input'
+        ? 'waiting'
+        : t.status === 'done'
+        ? 'done'
+        : t.status === 'error'
+        ? 'error'
+        : 'waiting';
+      const metaParts = [trackedStatusLabel(t.status)];
+      if (t.checklist && t.checklist.total > 0) metaParts.push(`${t.checklist.done}/${t.checklist.total}`);
+      if (t.elapsedSec > 0) metaParts.push(`${t.elapsedSec}s`);
+      if (t.status === 'working' && (t.focus || t.activity)) metaParts.push(t.focus || t.activity);
+      return (
+        `<div class="va-tracked-pill ${cls}">` +
+        `<span class="state-dot ${dotCls}"></span>` +
+        `<div class="va-tracked-main">` +
+        `<div class="va-tracked-top">` +
+        `<span class="badge mono" style="font-size:9px;padding:0 4px">${esc(t.projectName || 'General')}</span>` +
+        `<span class="va-tracked-title" title="${esc(t.title || t.id)}">${esc(t.title || t.id.slice(0, 8))}</span>` +
+        `</div>` +
+        `<div class="va-tracked-meta">${esc(metaParts.join(' · '))}</div>` +
+        `</div>` +
+        `<button type="button" class="va-watch-link" data-va-watch-conv="${esc(t.id)}">${tr ? 'İzle ↗' : 'Watch ↗'}</button>` +
+        `<button type="button" class="va-tracked-untrack" data-va-untrack="${esc(t.id)}" title="${tr ? 'Takibi bırak' : 'Stop tracking'}" aria-label="${tr ? 'Takibi bırak' : 'Stop tracking'}">×</button>` +
+        `</div>`
+      );
+    }).join('');
+  }
+
+  function getTrackedVoiceTasks() {
+    return (voiceState.trackedTasks || []).slice();
+  }
+
+  function getTrackedTasksForPrompt() {
+    return (voiceState.trackedTasks || []).slice(0, 5).map((t) => ({
+      title: String(t.title || t.id.slice(0, 8)),
+      project: String(t.projectName || 'General'),
+      status: String(t.status || 'watching'),
+      progress: t.checklist && t.checklist.total > 0 ? `${t.checklist.done}/${t.checklist.total}` : '',
+      focus: String(t.focus || t.activity || '').slice(0, 80),
+      elapsedSec: Number(t.elapsedSec || 0),
+      summary: String(t.lastSummary || '').slice(0, 180),
+    }));
+  }
+
+  function syncLinkedDispatchCard(task) {
+    if (!task) return;
+    for (const m of voiceState.liveMessages) {
+      if (!m.dispatchState) continue;
+      if ((task.msgId && m.id === task.msgId) || (m.dispatchState.conversationId && m.dispatchState.conversationId === task.id)) {
+        m.dispatchState.track = {
+          status: task.status,
+          activity: task.activity || '',
+          focus: task.focus || '',
+          checklist: task.checklist || null,
+          elapsedSec: task.elapsedSec || 0,
+          summary: task.lastSummary || '',
+        };
+      }
+    }
+  }
+
+  function emitTaskNotification(task, kind, summary) {
+    const tr = isTr();
+    appendLiveMsg({
+      role: 'assistant',
+      text: '',
+      notifyTask: {
+        kind,
+        conversationId: task.id,
+        projectName: task.projectName || 'General',
+        title: task.title || task.id.slice(0, 8),
+        elapsedSec: task.elapsedSec || 0,
+        checklist: task.checklist || null,
+        summary: String(summary || '').trim(),
+      },
+    });
+    callbacks.onVoiceActivitySync?.(task.id);
+
+    const shortTitle = task.title || task.projectName || 'Görev';
+    let toastMsg = '';
+    let toastKind = 'ok';
+    let ttsText = '';
+    if (kind === 'needs_input') {
+      toastMsg = tr ? `${shortTitle}: yanıt bekliyor` : `${shortTitle}: needs input`;
+      toastKind = '';
+      ttsText = tr
+        ? `${shortTitle} görevi sizden yanıt bekliyor. ${summary ? clipTaskSummary(summary, 140) : ''}`
+        : `${shortTitle} is waiting for your input. ${summary ? clipTaskSummary(summary, 140) : ''}`;
+    } else if (kind === 'error') {
+      toastMsg = tr ? `${shortTitle}: hata oluştu` : `${shortTitle}: error occurred`;
+      toastKind = 'error';
+      ttsText = tr
+        ? `${shortTitle} görevinde hata oluştu.`
+        : `${shortTitle} encountered an error.`;
+    } else {
+      toastMsg = tr ? `✓ ${shortTitle} tamamlandı` : `✓ ${shortTitle} completed`;
+      ttsText = tr
+        ? `${task.projectName || ''} projesindeki ${shortTitle} görevi tamamlandı. ${summary ? clipTaskSummary(summary, 140) : ''}`
+        : `${shortTitle} in ${task.projectName || 'your project'} is complete. ${summary ? clipTaskSummary(summary, 140) : ''}`;
+    }
+    SS.showToast?.(toastMsg, toastKind, {
+      actionLabel: tr ? 'İzle ↗' : 'Watch ↗',
+      onAction: () => callbacks.onSelectSession?.(task.id),
+      durationMs: 10000,
+    });
+    speakNotification(ttsText);
+  }
+
+  function untrackVoiceTask(convId) {
+    const id = String(convId || '').trim();
+    if (!id) return;
+    voiceState.trackedTasks = (voiceState.trackedTasks || []).filter((t) => t.id !== id);
+    saveTrackedTasks();
+    renderTrackedStrip();
+    syncTopButtons();
+    renderLiveChatLog();
+    const hasActive = voiceState.trackedTasks.some((t) => ['watching', 'working', 'needs_input'].includes(t.status));
+    if (!hasActive && taskWatchTimer) {
+      clearInterval(taskWatchTimer);
+      taskWatchTimer = null;
+    }
+  }
+
+  function trackVoiceTask({
+    conversationId = '',
+    title = '',
+    projectName = 'General',
+    actionType = 'create_task',
+    msgId = 0,
+    baselineStepIndex = 0,
+    baselineTotalSteps = 0,
+  } = {}) {
+    const id = String(conversationId || '').trim();
+    if (!id) return null;
+    const existing = (voiceState.trackedTasks || []).find((t) => t.id === id);
+    if (existing) {
+      if (msgId) existing.msgId = msgId;
+      if (title) existing.title = title;
+      if (projectName) existing.projectName = projectName;
+      if (['done', 'error', 'stopped'].includes(existing.status)) {
+        existing.status = 'watching';
+        existing.seenWorking = false;
+        existing.idleStreak = 0;
+        existing.startedAt = Date.now();
+        existing.completedAt = 0;
+        existing.baselineStepIndex = Number(baselineStepIndex || 0);
+        existing.baselineTotalSteps = Number(baselineTotalSteps || 0);
+      }
+      syncLinkedDispatchCard(existing);
+      saveTrackedTasks();
+      renderTrackedStrip();
+      syncTopButtons();
+      renderLiveChatLog();
+      ensureTaskWatchLoop();
+      return existing;
+    }
+
+    const entry = {
+      id,
+      title: String(title || '').trim() || id.slice(0, 8),
+      projectName: String(projectName || '').trim() || 'General',
+      actionType: String(actionType || 'create_task'),
+      msgId: Number(msgId || 0),
+      baselineStepIndex: Number(baselineStepIndex || 0),
+      baselineTotalSteps: Number(baselineTotalSteps || 0),
+      startedAt: Date.now(),
+      completedAt: 0,
+      status: 'watching',
+      seenWorking: false,
+      idleStreak: 0,
+      activity: '',
+      focus: '',
+      checklist: null,
+      stepCount: Number(baselineTotalSteps || 0),
+      elapsedSec: 0,
+      notifiedQuestionStep: 0,
+      lastSummary: '',
+    };
+    voiceState.trackedTasks = [entry, ...(voiceState.trackedTasks || [])].slice(0, 8);
+    syncLinkedDispatchCard(entry);
+    saveTrackedTasks();
+    renderTrackedStrip();
+    syncTopButtons();
+    renderLiveChatLog();
+    ensureTaskWatchLoop();
+    return entry;
+  }
+
+  async function pollTrackedTasks() {
+    if (taskWatchBusy || !callbacks.onPollTrackedSession) return;
+    const activeList = (voiceState.trackedTasks || []).filter((t) => ['watching', 'working', 'needs_input'].includes(t.status));
+    if (!activeList.length) {
+      if (taskWatchTimer) {
+        clearInterval(taskWatchTimer);
+        taskWatchTimer = null;
+      }
+      return;
+    }
+    taskWatchBusy = true;
+    let changed = false;
+    try {
+      for (const t of activeList) {
+        const now = Date.now();
+        t.elapsedSec = Math.max(0, Math.floor((now - (t.startedAt || now)) / 1000));
+        if (now - (t.startedAt || now) > 60 * 60 * 1000) {
+          t.status = 'stopped';
+          syncLinkedDispatchCard(t);
+          changed = true;
+          continue;
+        }
+        let snap = null;
+        try {
+          snap = await callbacks.onPollTrackedSession(t.id);
+        } catch {
+          continue;
+        }
+        if (!snap || snap.empty || snap.error) {
+          changed = true;
+          continue;
+        }
+        changed = true;
+        if (snap.title) t.title = snap.title;
+        if (snap.projectName) t.projectName = snap.projectName;
+        t.activity = snap.activity || '';
+        t.focus = snap.liveFocus?.text || '';
+        t.checklist = snap.checklist || null;
+        t.stepCount = Number(snap.stats?.totalSteps || 0);
+
+        const steps = Array.isArray(snap.steps) ? snap.steps : [];
+        const newSteps = steps.filter((s) => {
+          if (t.baselineStepIndex > 0) return (s.index || 0) > t.baselineStepIndex;
+          if (t.actionType === 'send_current') return (s.ts || 0) >= t.startedAt - 3000;
+          return true;
+        });
+        const latestModelWithText = [...newSteps].reverse().find((s) => s.category === 'model' && String(s.text || '').trim());
+        const latestErrStep = [...newSteps].reverse().find((s) => s.category === 'error' || s.status === 'ERROR');
+        const hasNewActivity = newSteps.length > 0 || t.stepCount > (t.baselineTotalSteps || 0);
+
+        // 1. Check pending ask_question newer than baseline
+        const pq = snap.pendingQuestion;
+        if (pq && pq.stepIndex) {
+          const isNewQ = t.baselineStepIndex > 0
+            ? pq.stepIndex > t.baselineStepIndex
+            : ((pq.ts || 0) >= t.startedAt - 3000 || t.actionType !== 'send_current');
+          if (isNewQ) {
+            t.status = 'needs_input';
+            t.idleStreak = 0;
+            syncLinkedDispatchCard(t);
+            if (t.notifiedQuestionStep !== pq.stepIndex) {
+              t.notifiedQuestionStep = pq.stepIndex;
+              const firstQ = String(pq.questions?.[0]?.question || '').trim();
+              emitTaskNotification(t, 'needs_input', firstQ);
+            }
+            continue;
+          }
+        }
+
+        // 2. Working state
+        if (snap.status === 'working') {
+          t.status = 'working';
+          t.seenWorking = true;
+          t.idleStreak = 0;
+          syncLinkedDispatchCard(t);
+          continue;
+        }
+
+        // 3. Error state
+        if (snap.status === 'error' && hasNewActivity) {
+          t.idleStreak = (t.idleStreak || 0) + 1;
+          if (t.idleStreak >= 1) {
+            t.status = 'error';
+            t.completedAt = Date.now();
+            t.lastSummary = clipTaskSummary(latestErrStep?.error || latestErrStep?.text || '', 300);
+            syncLinkedDispatchCard(t);
+            emitTaskNotification(t, 'error', t.lastSummary);
+          }
+          continue;
+        }
+
+        // 4. Waiting / Completed state (2 consecutive idle polls to avoid premature exit_plan_mode handoff alerts)
+        if (snap.status === 'waiting') {
+          const eligible = (t.seenWorking && (hasNewActivity || t.elapsedSec >= 4))
+            || (Boolean(latestModelWithText) && t.elapsedSec >= 3);
+          if (eligible) {
+            t.idleStreak = (t.idleStreak || 0) + 1;
+            if (t.idleStreak >= 2) {
+              t.status = 'done';
+              t.completedAt = Date.now();
+              t.lastSummary = clipTaskSummary(latestModelWithText?.text || '', 360);
+              syncLinkedDispatchCard(t);
+              emitTaskNotification(t, 'done', t.lastSummary);
+              continue;
+            }
+          }
+          syncLinkedDispatchCard(t);
+        }
+      }
+    } finally {
+      taskWatchBusy = false;
+      if (changed) {
+        saveTrackedTasks();
+        renderTrackedStrip();
+        syncTopButtons();
+        renderLiveChatLog();
+      }
+      const stillActive = (voiceState.trackedTasks || []).some((t) => ['watching', 'working', 'needs_input'].includes(t.status));
+      if (!stillActive && taskWatchTimer) {
+        clearInterval(taskWatchTimer);
+        taskWatchTimer = null;
+      }
+    }
+  }
+
+  function ensureTaskWatchLoop() {
+    const hasActive = (voiceState.trackedTasks || []).some((t) => ['watching', 'working', 'needs_input'].includes(t.status));
+    if (!hasActive) {
+      if (taskWatchTimer) {
+        clearInterval(taskWatchTimer);
+        taskWatchTimer = null;
+      }
+      return;
+    }
+    if (!taskWatchTimer) {
+      taskWatchTimer = setInterval(pollTrackedTasks, 2500);
+    }
+  }
+
   function buildDispatchCardHtml(m) {
     const tr = isTr();
     if (m.pendingAction && !m.dispatchState) {
@@ -1108,17 +1534,18 @@
       );
     }
 
-    const ds = m.dispatchState;
+      const ds = m.dispatchState;
     if (ds) {
       const a = ds.action || {};
+      const trk = ds.track || (ds.conversationId ? (voiceState.trackedTasks || []).find((t) => t.id === ds.conversationId) : null);
       const projLabel = ds.projectName || a.project || 'General';
-      const isErr = ds.status === 'error';
+      const isErr = ds.status === 'error' || trk?.status === 'error';
       const isRun = ds.status === 'running';
       const isCancel = ds.status === 'cancelled';
       const cls = isErr ? 'is-err' : (isRun ? 'is-running' : (isCancel ? 'is-cancelled' : 'is-done'));
-      const statusTxt = isRun
+      let statusTxt = isRun
         ? (tr ? 'Başlatılıyor…' : 'Dispatching…')
-        : isErr
+        : ds.status === 'error'
         ? (ds.error || (tr ? 'Başlatılamadı' : 'Dispatch failed'))
         : isCancel
         ? (tr ? 'İptal edildi' : 'Cancelled')
@@ -1127,12 +1554,42 @@
         : a.type === 'send_current'
         ? (tr ? '✓ Sohbete gönderildi' : '✓ Sent to chat')
         : (tr ? '✓ Görev başlatıldı' : '✓ Task started');
+      if (trk && ds.status === 'done') {
+        const elTxt = trk.elapsedSec > 0 ? ` ${trk.elapsedSec}s` : '';
+        if (trk.status === 'watching' || trk.status === 'working') {
+          statusTxt = tr ? `Takip · ${trackedStatusLabel(trk.status)}${elTxt}` : `Tracking · ${trackedStatusLabel(trk.status)}${elTxt}`;
+        } else if (trk.status === 'needs_input') {
+          statusTxt = tr ? `? Soru bekliyor${elTxt}` : `? Needs input${elTxt}`;
+        } else if (trk.status === 'done') {
+          statusTxt = tr ? `✓ Tamamlandı${elTxt}` : `✓ Completed${elTxt}`;
+        } else if (trk.status === 'error') {
+          statusTxt = tr ? `✕ Hata${elTxt}` : `✕ Error${elTxt}`;
+        }
+      }
       const watchBtn = ds.conversationId && ds.status === 'done'
         ? `<button type="button" class="va-watch-link" data-va-watch-conv="${esc(ds.conversationId)}">${tr ? 'Canlı İzle ↗' : 'Watch Live ↗'}</button>`
         : '';
-      const retryBtn = isErr
+      const retryBtn = ds.status === 'error'
         ? `<button type="button" class="btn-ghost sm" style="height:22px;padding:0 8px;font-size:10.5px" data-va-retry-dispatch="${m.id}">${tr ? 'Tekrar Dene' : 'Retry'}</button>`
         : '';
+      let progressHtml = '';
+      if (trk && ds.status === 'done') {
+        const cl = trk.checklist;
+        const pct = cl && cl.total > 0 ? Math.min(100, Math.round((cl.done / cl.total) * 100)) : 0;
+        const focusLine = trk.status === 'working' ? (trk.focus || trk.activity || '') : '';
+        const resLine = (trk.status === 'done' || trk.status === 'error') ? (trk.lastSummary || trk.summary || '') : '';
+        if ((cl && cl.total > 0) || focusLine || resLine) {
+          progressHtml =
+            `<div class="va-dispatch-progress">` +
+            (cl && cl.total > 0
+              ? `<div class="va-dispatch-prog-track"><div class="va-dispatch-prog-fill" style="width:${pct}%"></div></div>` +
+                `<div class="va-dispatch-focus">${cl.done}/${cl.total}${cl.currentTitle ? ` · ${esc(cl.currentTitle)}` : ''}</div>`
+              : '') +
+            (focusLine ? `<div class="va-dispatch-focus">${esc(focusLine)}</div>` : '') +
+            (resLine ? `<div class="va-dispatch-result">${esc(resLine)}</div>` : '') +
+            `</div>`;
+        }
+      }
       return (
         `<div class="va-dispatch-card ${cls}">` +
         `<div class="va-dispatch-head">` +
@@ -1143,6 +1600,7 @@
         `</div>` +
         (a.title ? `<div class="va-dispatch-title">${esc(a.title)}</div>` : '') +
         (a.prompt ? `<div class="va-dispatch-prompt">${esc(a.prompt)}</div>` : '') +
+        progressHtml +
         (retryBtn ? `<div class="va-dispatch-foot">${retryBtn}</div>` : '') +
         `</div>`
       );
@@ -1194,6 +1652,38 @@
     }
     const mdRender = typeof SS.renderMarkdown === 'function' ? SS.renderMarkdown : (s) => esc(s);
     log.innerHTML = voiceState.liveMessages.map((m) => {
+      if (m.notifyTask) {
+        const n = m.notifyTask;
+        const tr = isTr();
+        const isQ = n.kind === 'needs_input';
+        const isErr = n.kind === 'error';
+        const cls = isErr ? 'is-err' : (isQ ? 'is-question' : 'is-done');
+        const badgeCls = isErr ? 'blocked' : (isQ ? 'role' : 'done');
+        const badgeTxt = isErr
+          ? (tr ? '✕ Hata' : '✕ Error')
+          : isQ
+          ? (tr ? '? Yanıt Bekliyor' : '? Needs Input')
+          : (tr ? '✓ Tamamlandı' : '✓ Completed');
+        const sumHtml = n.summary ? mdRender(n.summary) : (isQ ? esc(tr ? 'Görev sizden seçim/yanıt bekliyor.' : 'Waiting for your input.') : '');
+        const elTxt = n.elapsedSec > 0 ? `<span class="va-activity-time mono">${n.elapsedSec}s</span>` : '';
+        const clTxt = n.checklist && n.checklist.total > 0 ? `<span class="badge mono" style="font-size:9px;padding:0 4px">${n.checklist.done}/${n.checklist.total}</span>` : '';
+        return (
+          `<div class="va-bubble is-assistant is-notify ${cls}">` +
+          `<div class="va-notify-head">` +
+          `<span class="badge ${badgeCls}">${badgeTxt}</span>` +
+          `<span class="badge mono" style="font-size:9.5px;padding:0 5px">${esc(n.projectName || 'General')}</span>` +
+          clTxt +
+          `<span class="spacer"></span>` +
+          elTxt +
+          `</div>` +
+          `<div class="va-notify-title">${esc(n.title || n.conversationId.slice(0, 8))}</div>` +
+          (sumHtml ? `<div class="va-notify-body">${sumHtml}</div>` : '') +
+          `<div class="va-notify-foot">` +
+          `<button type="button" class="va-watch-link" data-va-watch-conv="${esc(n.conversationId)}">${tr ? 'Sohbeti Aç ↗' : 'Open Chat ↗'}</button>` +
+          `</div>` +
+          `</div>`
+        );
+      }
       if (m.confirmPlan) {
         const p = m.confirmPlan;
         const done = Boolean(m.resolved);
@@ -1305,7 +1795,16 @@
         msg.resolvedLabel = isTr() ? `✓ ${plan.projectName} projesinde başlatıldı` : `✓ Started in ${plan.projectName}`;
         renderLiveChatLog();
         callbacks.onVoiceActivitySync?.(res.conversationId || '');
-        enqueueAndFinish(isTr() ? `${plan.projectName} projesinde görevi başlattım.` : `Started the task in ${plan.projectName}.`);
+        if (res.conversationId) {
+          trackVoiceTask({
+            conversationId: res.conversationId,
+            title: res.title || plan.title || makeTaskTitle(plan.prompt),
+            projectName: plan.projectName || 'General',
+            actionType: plan.action === 'swarm' ? 'start_swarm' : 'create_task',
+            msgId: msg.id,
+          });
+        }
+        enqueueAndFinish(isTr() ? `${plan.projectName} projesinde görevi başlattım. Bitince buraya bildirim düşecek.` : `Started the task in ${plan.projectName}. I'll notify you here when it finishes.`);
       } else {
         msg.resolvedLabel = res?.error || (isTr() ? 'Başlatılamadı.' : 'Failed to start.');
         renderLiveChatLog();
@@ -1399,18 +1898,35 @@
           targetId = fallbackTarget?.id || '';
         }
         if (targetId && callbacks.onSendCurrent) {
+          const isSameActive = targetId === active?.sessionId;
+          const baselineStepIndex = isSameActive
+            ? (SS.state?.sessionAllSteps || []).reduce((mx, s) => Math.max(mx, Number(s?.index || 0)), 0)
+            : 0;
+          const baselineTotalSteps = isSameActive
+            ? Number(active?.stats?.totalSteps || 0)
+            : 0;
           const res = await callbacks.onSendCurrent({ prompt: action.prompt, model, targetId });
           if (res?.ok === false) {
             throw new Error(res?.error || (tr ? 'Aktif sohbete gönderilemedi.' : 'Failed to send to active chat.'));
           }
+          const finalCid = res?.conversationId || targetId;
           botMsg.dispatchState = {
             ...botMsg.dispatchState,
             status: 'done',
-            conversationId: res?.conversationId || targetId,
+            conversationId: finalCid,
           };
           renderLiveChatLog();
-          callbacks.onVoiceActivitySync?.(res?.conversationId || targetId);
-          SS.showToast?.(tr ? 'Aktif sohbete gönderildi.' : 'Sent to active chat.', 'ok');
+          callbacks.onVoiceActivitySync?.(finalCid);
+          trackVoiceTask({
+            conversationId: finalCid,
+            title: action.title || (isSameActive ? active?.title : '') || makeTaskTitle(action.prompt),
+            projectName,
+            actionType: 'send_current',
+            msgId: botMsg.id,
+            baselineStepIndex,
+            baselineTotalSteps,
+          });
+          SS.showToast?.(tr ? 'Aktif sohbete gönderildi ve takibe alındı.' : 'Sent to active chat and tracking.', 'ok');
           return;
         }
         // Fallback to creating a new task when no non-voice target chat exists
@@ -1447,7 +1963,16 @@
       };
       renderLiveChatLog();
       callbacks.onVoiceActivitySync?.(res.conversationId || '');
-      SS.showToast?.(tr ? `${projectName} projesinde görev başlatıldı.` : `Started task in ${projectName}.`, 'ok');
+      if (res.conversationId) {
+        trackVoiceTask({
+          conversationId: res.conversationId,
+          title: res.title || title,
+          projectName,
+          actionType: action.type === 'start_swarm' ? 'start_swarm' : 'create_task',
+          msgId: botMsg.id,
+        });
+      }
+      SS.showToast?.(tr ? `${projectName} projesinde görev başlatıldı ve takibe alındı.` : `Started and tracking task in ${projectName}.`, 'ok');
     } catch (err) {
       botMsg.dispatchState = {
         ...botMsg.dispatchState,
@@ -1512,6 +2037,31 @@
         enqueueAndFinish(reply);
       } else {
         const reply = isTr() ? 'agy PTY köprüsü aktif değil.' : 'agy PTY bridge is unavailable.';
+        appendLiveMsg({ role: 'assistant', error: true, text: reply });
+      }
+      return;
+    }
+
+    // Instant deterministic shortcut for tracking the currently open Workspace task
+    if (/^(?:bu\s+)?(?:gorevi|isi|sohbeti)\s+takip\s+et$|^track\s+(?:this\s+)?(?:task|chat|conversation)$/.test(ptyFolded)) {
+      const activeSess = SS.state?.sessionSnap;
+      if (activeSess?.sessionId) {
+        const baselineStepIndex = (SS.state?.sessionAllSteps || []).reduce((mx, s) => Math.max(mx, Number(s?.index || 0)), 0);
+        trackVoiceTask({
+          conversationId: activeSess.sessionId,
+          title: activeSess.title || activeSess.sessionId.slice(0, 8),
+          projectName: activeSess.projectName || 'General',
+          actionType: 'manual',
+          baselineStepIndex,
+          baselineTotalSteps: Number(activeSess.stats?.totalSteps || 0),
+        });
+        const reply = isTr()
+          ? `${activeSess.title || 'Bu görev'} takibe alındı. Bittiğinde, soru sorduğunda veya hata oluştuğunda buraya bildirim düşecek.`
+          : `Now tracking ${activeSess.title || 'this task'}. I'll notify you here when it finishes, asks a question, or errors.`;
+        appendLiveMsg({ role: 'assistant', text: reply });
+        enqueueAndFinish(reply);
+      } else {
+        const reply = isTr() ? 'Takip edilecek açık bir görev sohbeti seçili değil.' : 'No open conversation selected to track.';
         appendLiveMsg({ role: 'assistant', error: true, text: reply });
       }
       return;
@@ -1611,6 +2161,7 @@
         availableProjects,
         bridgeConnected: Boolean(SS.state?.runtimeInfo?.lsConnected || SS.state?.runtimeInfo?.bridgeConnected),
         agyPtyAvailable: Boolean(SS.state?.runtimeInfo?.agyPty),
+        trackedTasks: getTrackedTasksForPrompt(),
         contextSnippet: recentChat,
       });
       const runId = startRes?.run?.runId || '';
@@ -1929,6 +2480,7 @@
         : 'Speak or type a command… e.g. "Add task in ERP: fix login error"';
     }
     renderCompatNote();
+    renderTrackedStrip();
     renderLiveChatLog();
     renderLiveUiState();
     renderExamples();
@@ -2103,9 +2655,24 @@
       }
 
       if (action === 'send_current') {
+        const active = SS.state?.sessionSnap;
+        const targetId = active?.sessionId || SS.state?.selectedSessionId || '';
+        const baselineStepIndex = (SS.state?.sessionAllSteps || []).reduce((mx, s) => Math.max(mx, Number(s?.index || 0)), 0);
+        const baselineTotalSteps = Number(active?.stats?.totalSteps || 0);
         const res = await callbacks.onSendCurrent?.({ prompt: p.prompt, model });
         if (res?.ok !== false) {
-          const msg = isTr() ? 'Mesaj aktif sohbete gönderildi.' : 'Message sent to active chat.';
+          const finalCid = res?.conversationId || targetId;
+          if (finalCid) {
+            trackVoiceTask({
+              conversationId: finalCid,
+              title: active?.title || makeTaskTitle(p.prompt),
+              projectName: active?.projectName || projectName,
+              actionType: 'send_current',
+              baselineStepIndex,
+              baselineTotalSteps,
+            });
+          }
+          const msg = isTr() ? 'Mesaj aktif sohbete gönderildi ve takibe alındı.' : 'Message sent and tracking active chat.';
           speakReply(msg);
           SS.showToast?.(msg, 'ok');
           clearDraft();
@@ -2133,9 +2700,17 @@
         };
         voiceState.history = [rec, ...voiceState.history.filter((x) => !rec.conversationId || x.conversationId !== rec.conversationId)].slice(0, 5);
         saveHistory(voiceState.history);
+        if (res.conversationId) {
+          trackVoiceTask({
+            conversationId: res.conversationId,
+            title: res.title || p.title || makeTaskTitle(p.prompt),
+            projectName,
+            actionType: action === 'swarm' ? 'start_swarm' : 'create_task',
+          });
+        }
         const msg = isTr()
-          ? `${projectName} projesinde görev başlatıldı.`
-          : `Started task in ${projectName}.`;
+          ? `${projectName} projesinde görev başlatıldı ve takibe alındı.`
+          : `Started and tracking task in ${projectName}.`;
         speakReply(msg);
         SS.showToast?.(msg, 'ok');
         clearDraft();
@@ -2604,6 +3179,11 @@
         }
         return;
       }
+      const untrackBtn = e.target.closest('[data-va-untrack]');
+      if (untrackBtn) {
+        untrackVoiceTask(untrackBtn.dataset.vaUntrack || '');
+        return;
+      }
       const watchBtn = e.target.closest('[data-va-watch-conv]');
       if (watchBtn) {
         const cid = watchBtn.dataset.vaWatchConv || '';
@@ -2634,7 +3214,9 @@
     });
 
     updateControlsUi();
+    renderTrackedStrip();
     syncTopButtons();
+    ensureTaskWatchLoop();
   }
 
   Object.assign(SS, {
@@ -2648,5 +3230,8 @@
     refreshVoiceProjects,
     refreshVoiceSessionsSelect,
     loadLiveConversation,
+    trackVoiceTask,
+    untrackVoiceTask,
+    getTrackedVoiceTasks,
   });
 })();

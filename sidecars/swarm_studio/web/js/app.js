@@ -2307,6 +2307,7 @@
     });
 
     initVoiceAssistant({
+      onPollTrackedSession: async (convId) => apiGet(`/api/session?sessionId=${encodeURIComponent(convId)}&tail=20`),
       onCreateTask: async ({ projectId, title, prompt, model, isSwarm }) => {
         const cleanPrompt = isSwarm && !/^\/swarm\b/i.test(prompt) ? `/swarm ${prompt}` : prompt;
         const canLs = Boolean(state.runtimeInfo?.lsConnected || state.runtimeInfo?.bridgeConnected);
@@ -2336,6 +2337,12 @@
             onUpdate: (r) => {
               if (r?.conversationId && r.conversationId !== switchedTo) {
                 switchedTo = r.conversationId;
+                SS.trackVoiceTask?.({
+                  conversationId: r.conversationId,
+                  title: title || cleanPrompt.slice(0, 60),
+                  projectName: proj?.name || 'General',
+                  actionType: isSwarm ? 'start_swarm' : 'create_task',
+                });
                 fetchSessionsList().then(() => {
                   state.activeKind = 'session';
                   state.tab = 'sessions';
@@ -2450,14 +2457,25 @@
         const running = state.sessionsRunningCount || 0;
         const active = state.sessionSnap;
         const cl = active?.checklist;
+        const tracked = typeof SS.getTrackedVoiceTasks === 'function'
+          ? SS.getTrackedVoiceTasks().filter((t) => ['watching', 'working', 'needs_input'].includes(t.status))
+          : [];
         if (tr) {
           const parts = [running > 0 ? `Şu an ${running} sohbet çalışıyor.` : 'Şu an aktif çalışan iş yok.'];
+          if (tracked.length) {
+            const list = tracked.slice(0, 3).map((t) => t.title || t.projectName).join(', ');
+            parts.push(`Sesli takip: ${tracked.length} görev (${list}).`);
+          }
           if (active?.title) {
             parts.push(`Açık sohbet: ${active.title}${cl?.total ? ` (${cl.done}/${cl.total} adım tamamlandı)` : ''}.`);
           }
           return parts.join(' ');
         }
         const parts = [running > 0 ? `${running} conversation${running === 1 ? '' : 's'} currently running.` : 'No conversations are currently running.'];
+        if (tracked.length) {
+          const list = tracked.slice(0, 3).map((t) => t.title || t.projectName).join(', ');
+          parts.push(`Voice tracking: ${tracked.length} task${tracked.length === 1 ? '' : 's'} (${list}).`);
+        }
         if (active?.title) {
           parts.push(`Active: ${active.title}${cl?.total ? ` (${cl.done}/${cl.total} steps done)` : ''}.`);
         }

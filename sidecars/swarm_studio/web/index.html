@@ -170,6 +170,7 @@
             <svg class="icon-xs" viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="1.8" width="5" height="8" rx="2.5"/><path d="M3.2 7.8a4.8 4.8 0 0 0 9.6 0M8 12.6v2M5.8 14.6h4.4"/></svg>
             <span class="voice-btn-lbl">Voice</span>
             <span id="voice-btn-dot" class="voice-live-dot hidden" aria-hidden="true"></span>
+            <span id="voice-track-badge" class="voice-track-badge mono hidden" title="Takip edilen görevler"></span>
           </button>
 
           <button id="new-chat-btn" type="button" class="icon-btn" title="New conversation (N)" aria-label="New conversation">
@@ -360,6 +361,8 @@
               <option value="">+ Yeni Sesli Sohbet</option>
             </select>
           </div>
+
+          <div id="va-tracked-strip" class="va-tracked-strip hidden" aria-label="Takip edilen görevler"></div>
 
           <div id="va-chat-log" class="va-chat-log" aria-live="polite"></div>
           <div id="va-live-interim" class="va-live-interim hidden"></div>

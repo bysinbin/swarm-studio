@@ -974,6 +974,50 @@ async fn h_voice_chat(State(st): State<Arc<AppState>>, Json(body): Json<Value>) 
         .get("agyPtyAvailable")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
+    let tracked_tasks_vec: Vec<String> = match body.get("trackedTasks") {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .take(5)
+            .filter_map(|item| {
+                let obj = item.as_object()?;
+                let title = obj.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let project = obj.get("project").and_then(|v| v.as_str()).unwrap_or("General").trim();
+                let status = obj.get("status").and_then(|v| v.as_str()).unwrap_or("watching").trim();
+                let progress = obj.get("progress").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let focus = obj.get("focus").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let summary: String = obj
+                    .get("summary")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .chars()
+                    .take(180)
+                    .collect();
+                let elapsed = obj.get("elapsedSec").and_then(|v| v.as_i64()).unwrap_or(0);
+                if title.is_empty() && project.is_empty() {
+                    return None;
+                }
+                let mut parts = vec![format!("[{}] {} ({})", project, title, status)];
+                if !progress.is_empty() {
+                    parts.push(progress.to_string());
+                }
+                if elapsed > 0 {
+                    parts.push(format!("{}s", elapsed));
+                }
+                if !focus.is_empty() {
+                    let fc: String = focus.chars().take(80).collect();
+                    parts.push(format!("focus: {}", fc));
+                }
+                if !summary.is_empty() {
+                    parts.push(format!("summary: {}", summary));
+                }
+                Some(parts.join(" · "))
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let tracked_summary = tracked_tasks_vec.join("\n");
+    let tracked_compact = tracked_tasks_vec.join(" ; ").replace('"', "'");
 
     let is_tr = lang.to_ascii_lowercase().starts_with("tr");
     let bridge_lbl = if bridge_on { "on" } else { "off" };
@@ -984,23 +1028,23 @@ async fn h_voice_chat(State(st): State<Arc<AppState>>, Json(body): Json<Value>) 
         let mut p = if mode == "plan" {
             if is_tr {
                 format!(
-                    "[Swarm Studio Canlı Sesli Asistan — Salt okunur sesli sohbet modundasın. Kısa, doğal, konuşma diline uygun Türkçe yanıt ver (genellikle 1-3 kısa cümle). Markdown tablosu veya uzun kod bloğu kullanma. Dosya değiştirme veya run_command çalıştırma. Kullanıcı bir iş/görev başlatmanı, mevcut sohbete yazmanı, /swarm çalıştırmanı veya agy PTY açmanı isterse ASLA 'yapamıyorum'/'açamıyorum'/'aktaramıyorum' deme: 1 kısa onay cümlesi yaz ve son satıra tek başına şu aksiyon etiketini ekle (arayüz kullanıcı onayına sunacaktır):\n{}]\n",
+                    "[Swarm Studio Canlı Sesli Asistan — Salt okunur sesli sohbet modundasın. Kısa, doğal, konuşma diline uygun Türkçe yanıt ver (genellikle 1-3 kısa cümle). Markdown tablosu veya uzun kod bloğu kullanma. Dosya değiştirme veya run_command çalıştırma. ÖNEMLİ: Swarm Studio, Canlı Sohbet'ten başlatılan her görevi arka planda otomatik takip eder ve görev bittiğinde, soru sorduğunda veya hata aldığında bu sesli kanala görsel kart, özet ve sesli bildirim düşürür; ASLA 'bildirim düşmez', 'otomatik takip edemem' veya 'bittiğinde haber veremem' deme. Kullanıcı bir iş/görev başlatmanı, mevcut sohbete yazmanı, /swarm çalıştırmanı veya agy PTY açmanı isterse ASLA 'yapamıyorum'/'açamıyorum'/'aktaramıyorum' deme: 1 kısa onay cümlesi yaz ve son satıra tek başına şu aksiyon etiketini ekle (arayüz kullanıcı onayına sunacaktır):\n{}]\n",
                     action_spec
                 )
             } else {
                 format!(
-                    "[Swarm Studio Live Voice Assistant — Read-only spoken conversation mode. Reply concisely in 1-3 plain English sentences. Avoid markdown tables or long code blocks. Do not edit files or run commands. If the user asks to execute/start a task, message the active chat, launch /swarm, or open agy PTY, NEVER refuse: write 1 short confirmation sentence and append this exact action tag on its own final line (the UI will ask user confirmation):\n{}]\n",
+                    "[Swarm Studio Live Voice Assistant — Read-only spoken conversation mode. Reply concisely in 1-3 plain English sentences. Avoid markdown tables or long code blocks. Do not edit files or run commands. IMPORTANT: Swarm Studio automatically tracks every task dispatched from Live Voice Chat in the background and pushes a visual card, summary, and spoken TTS notification here when it finishes, asks a question, or errors; NEVER claim 'notifications won't arrive here' or 'I cannot track tasks automatically'. If the user asks to execute/start a task, message the active chat, launch /swarm, or open agy PTY, NEVER refuse: write 1 short confirmation sentence and append this exact action tag on its own final line (the UI will ask user confirmation):\n{}]\n",
                     action_spec
                 )
             }
         } else if is_tr {
             format!(
-                "[Swarm Studio Canlı Sesli Asistan — Kullanıcıyla karşılıklı sesli konuşuyorsun ve Swarm Studio Eylem Köprüsü'ne bağlısın. Normal soruları, görüş veya önerileri verilen bağlamdan (gerekirse read_file ile) 1-3 kısa, doğal Türkçe cümleyle yanıtla; markdown tablosu veya uzun kod bloğu kullanma. ÖNEMLİ: Bu canlı sesli sohbet kanalında terminal onayı olmadığı için ASLA run_command (git, cargo, npm, php vb.) ÇAĞIRMA — izin reddi turu iptal eder. Basit tek dosya düzenlemesini read_file/edit_file/write_file ile yapabilirsin. Kullanıcı çok adımlı iş, test/build/git/shell gerektiren görev, 'hepsini yap', 'yeni görev başlat', 'sohbete gönder', 'swarm başlat' veya 'agy PTY aç' derse ASLA 'yapamıyorum'/'terminal erişimim yok'/'aktaramıyorum'/'açamıyorum' DEME: tüm gereksinimleri detaylı prompt olarak sentezle, 1 kısa onay cümlesi yaz ve EN SON satıra tek başına şu aksiyon etiketini ekle:\n{}\nTür seçimi: yeni iş -> create_task, aktif sohbete devam -> send_current, paralel swarm -> start_swarm, etkileşimli terminal -> open_pty. Etiket dışında JSON yazma.]\n",
+                "[Swarm Studio Canlı Sesli Asistan — Kullanıcıyla karşılıklı sesli konuşuyorsun ve Swarm Studio Eylem Köprüsü'ne bağlısın. Normal soruları, görüş veya önerileri verilen bağlamdan (gerekirse read_file ile) 1-3 kısa, doğal Türkçe cümleyle yanıtla; markdown tablosu veya uzun kod bloğu kullanma. ÖNEMLİ: Bu canlı sesli sohbet kanalında terminal onayı olmadığı için ASLA run_command (git, cargo, npm, php vb.) ÇAĞIRMA — izin reddi turu iptal eder. Basit tek dosya düzenlemesini read_file/edit_file/write_file ile yapabilirsin. Swarm Studio, buradan başlatılan her görevi arka planda otomatik takip eder ve görev tamamlandığında, soru sorduğunda veya hata aldığında bu sesli kanala kart, özet ve sesli bildirim (TTS) düşürür; ASLA 'bildirim düşmez' veya 'otomatik takip edemem' DEME. Takip edilen görev verisi verilmişse durum/sonuç sorularını doğrudan oradan yanıtla. Kullanıcı çok adımlı iş, test/build/git/shell gerektiren görev, 'hepsini yap', 'yeni görev başlat', 'sohbete gönder', 'swarm başlat' veya 'agy PTY aç' derse ASLA 'yapamıyorum'/'terminal erişimim yok'/'aktaramıyorum'/'açamıyorum' DEME: tüm gereksinimleri detaylı prompt olarak sentezle, 1 kısa onay cümlesi yaz ve EN SON satıra tek başına şu aksiyon etiketini ekle:\n{}\nTür seçimi: yeni iş -> create_task, aktif sohbete devam -> send_current, paralel swarm -> start_swarm, etkileşimli terminal -> open_pty. Etiket dışında JSON yazma.]\n",
                 action_spec
             )
         } else {
             format!(
-                "[Swarm Studio Live Voice Assistant — You are in a real-time spoken conversation connected to the Swarm Studio Action Bridge. Answer normal questions/suggestions from context (or read_file) in 1-3 concise plain English sentences; avoid markdown tables or long code blocks. IMPORTANT: NEVER call run_command (git, cargo, npm, php, shell) in this headless voice turn — permission denial aborts the turn. You may handle simple single-file edits with read_file/edit_file/write_file. Whenever the user asks to perform multi-step work, anything needing shell/tests/git/build, 'do all of them', 'start a task', 'send to the chat', 'start swarm', or 'open agy PTY', NEVER refuse ('I can't', 'no terminal access', 'can't open PTY'): synthesize the complete task prompt, write 1 short spoken confirmation sentence, and append this exact tag on its own final line:\n{}\nAction types: new task -> create_task, active chat -> send_current, swarm -> start_swarm, interactive terminal -> open_pty. Output no raw JSON outside the tag.]\n",
+                "[Swarm Studio Live Voice Assistant — You are in a real-time spoken conversation connected to the Swarm Studio Action Bridge. Answer normal questions/suggestions from context (or read_file) in 1-3 concise plain English sentences; avoid markdown tables or long code blocks. IMPORTANT: NEVER call run_command (git, cargo, npm, php, shell) in this headless voice turn — permission denial aborts the turn. You may handle simple single-file edits with read_file/edit_file/write_file. Swarm Studio automatically tracks every task dispatched from Live Voice Chat in the background and pushes a visual card, summary, and spoken TTS alert here when it finishes, asks a question, or errors; NEVER claim 'notifications won't arrive here' or 'I cannot track tasks automatically'. When tracked task data is provided below, answer progress/result questions directly from it. Whenever the user asks to perform multi-step work, anything needing shell/tests/git/build, 'do all of them', 'start a task', 'send to the chat', 'start swarm', or 'open agy PTY', NEVER refuse ('I can't', 'no terminal access', 'can't open PTY'): synthesize the complete task prompt, write 1 short spoken confirmation sentence, and append this exact tag on its own final line:\n{}\nAction types: new task -> create_task, active chat -> send_current, swarm -> start_swarm, interactive terminal -> open_pty. Output no raw JSON outside the tag.]\n",
                 action_spec
             )
         };
@@ -1017,6 +1061,9 @@ async fn h_voice_chat(State(st): State<Arc<AppState>>, Json(body): Json<Value>) 
             "Bridge: {} | agy PTY: {}\n",
             bridge_lbl, pty_lbl
         ));
+        if !tracked_summary.is_empty() {
+            p.push_str(&format!("Tracked tasks:\n{}\n", tracked_summary));
+        }
         if !ctx_snippet.is_empty() {
             let clipped: String = ctx_snippet.chars().take(2200).collect();
             p.push_str(&format!("Recent excerpt:\n{}\n", clipped));
@@ -1032,8 +1079,11 @@ async fn h_voice_chat(State(st): State<Arc<AppState>>, Json(body): Json<Value>) 
         if !available_projects.is_empty() {
             meta.push_str(&format!(" | projects={}", available_projects));
         }
+        if !tracked_compact.is_empty() {
+            meta.push_str(&format!(" | tracked={}", tracked_compact));
+        }
         meta.push_str(&format!(
-            " | bridge={} | pty={} — Never call run_command and never refuse dispatch/shell/PTY requests ('yapamıyorum'/'açamıyorum'/'aktaramıyorum'). For multi-step, shell, dispatch, swarm, or PTY requests, reply with 1 short spoken confirmation sentence and append {} on its own final line.]\nUser: {}",
+            " | bridge={} | pty={} — Swarm Studio auto-tracks dispatched tasks in the background and pushes completion/question/error notifications + TTS to this voice channel; NEVER say 'bildirim düşmez'/'otomatik takip edemem'/'notifications won't arrive here'. Answer progress questions directly from tracked data. Never call run_command and never refuse dispatch/shell/PTY requests ('yapamıyorum'/'açamıyorum'/'aktaramıyorum'). For multi-step, shell, dispatch, swarm, or PTY requests, reply with 1 short spoken confirmation sentence and append {} on its own final line.]\nUser: {}",
             bridge_lbl, pty_lbl, action_spec, message
         ));
         meta
