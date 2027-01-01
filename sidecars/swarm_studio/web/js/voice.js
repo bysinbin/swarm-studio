@@ -25,6 +25,7 @@
   const LS_HANDSFREE = 'swarm-studio.voiceHandsFree';
   const LS_LIVE_MODEL = 'swarm-studio.voiceLiveModel';
   const LS_LIVE_EXEC_MODE = 'swarm-studio.voiceExecMode';
+  const LS_LIVE_CONV_ID = 'swarm-studio.voiceLiveConvId';
 
   function safeGet(k, fallback = '') {
     try {
@@ -372,7 +373,9 @@
     handsFree: safeGet(LS_HANDSFREE, '1') !== '0',
     liveModel: safeGet(LS_LIVE_MODEL, 'flash_lite') || 'flash_lite',
     liveExecMode: ['auto', 'accept-edits', 'plan'].includes(safeGet(LS_LIVE_EXEC_MODE, 'auto')) ? safeGet(LS_LIVE_EXEC_MODE, 'auto') : 'auto',
-    liveConvId: '',
+    liveConvId: safeGet(LS_LIVE_CONV_ID, '') || '',
+    liveCwd: '',
+    liveLoadingConv: false,
     liveMessages: [],
     livePhase: 'idle', // 'idle' | 'listening' | 'thinking' | 'speaking'
     liveRunId: '',
@@ -777,15 +780,222 @@
     );
   }
 
+  function setLiveConvId(cid) {
+    voiceState.liveConvId = String(cid || '').trim();
+    safeSet(LS_LIVE_CONV_ID, voiceState.liveConvId);
+  }
+
+  function getResumableVoiceSessions() {
+    const all = (SS.state?.sessions || []).filter((s) => s && s.source === 'cli' && !s.isPty && !s.trashed);
+    const voiceChats = [];
+    const otherCli = [];
+    for (const s of all) {
+      const t = String(s.title || '');
+      if (t.startsWith('🎙️') || t.startsWith('[Swarm Studio Canlı Sesli Asistan') || t.startsWith('[Swarm Studio Live Voice Assistant')) {
+        voiceChats.push(s);
+      } else {
+        otherCli.push(s);
+      }
+    }
+    voiceChats.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    otherCli.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    return { voiceChats: voiceChats.slice(0, 15), otherCli: otherCli.slice(0, 15) };
+  }
+
+  function stripVoicePromptPrefix(raw) {
+    const s = String(raw || '').trim();
+    if (
+      s.startsWith('[Swarm Studio Canlı Sesli Asistan') ||
+      s.startsWith('[Swarm Studio Live Voice Assistant')
+    ) {
+      const idx = s.toLowerCase().lastIndexOf('\nuser:');
+      if (idx >= 0) {
+        const after = s.slice(idx + 6).trim();
+        if (after) return after;
+      }
+    }
+    return s;
+  }
+
+  function stepsToLiveMessages(snap) {
+    const steps = [...(snap?.steps || [])].sort((a, b) => (a.index || 0) - (b.index || 0));
+    const msgs = [];
+    let pendingBot = null;
+    const flushBot = () => {
+      if (!pendingBot) return;
+      const hasContent = Boolean(pendingBot.text || pendingBot.diskTrace.steps.length || pendingBot.diskTrace.errors.length);
+      if (hasContent) {
+        msgs.push({ id: ++liveMsgSeq, ...pendingBot });
+      }
+      pendingBot = null;
+    };
+    const ensureBot = () => {
+      if (!pendingBot) {
+        pendingBot = {
+          role: 'assistant',
+          text: '',
+          streaming: false,
+          conversationId: snap?.sessionId || voiceState.liveConvId || '',
+          toolsUsed: [],
+          diskTrace: { steps: [], errors: [] },
+          runError: '',
+          error: false,
+        };
+      }
+      return pendingBot;
+    };
+
+    for (const st of steps) {
+      if (st.category === 'user') {
+        const clean = stripVoicePromptPrefix(st.text);
+        if (!clean) continue;
+        flushBot();
+        msgs.push({ id: ++liveMsgSeq, role: 'user', text: clean });
+      } else if (st.category === 'model') {
+        const bot = ensureBot();
+        if (st.text) {
+          bot.text = bot.text ? `${bot.text}\n${st.text}` : st.text;
+        }
+        if (Array.isArray(st.toolCalls)) {
+          for (const tc of st.toolCalls) {
+            const nm = String(tc.name || '').trim();
+            if (!nm || nm === 'update_focus' || nm === 'update_steps') continue;
+            if (!bot.toolsUsed.includes(nm)) bot.toolsUsed.push(nm);
+            const lbl = tc.summary ? `${nm} ${tc.summary}` : nm;
+            bot.diskTrace.steps.push({ name: nm, label: lbl.slice(0, 64), status: 'DONE', error: '' });
+          }
+        }
+      } else if (st.category === 'error' || st.status === 'ERROR') {
+        const bot = ensureBot();
+        const rawErr = String(st.error || st.text || '').trim();
+        const cleanErr = rawErr.split('Do not attempt to circumvent')[0].trim().slice(0, 200);
+        if (cleanErr && !bot.diskTrace.errors.includes(cleanErr)) {
+          bot.diskTrace.errors.push(cleanErr);
+        }
+        if (bot.diskTrace.steps.length) {
+          const last = bot.diskTrace.steps[bot.diskTrace.steps.length - 1];
+          if (last.status === 'DONE') {
+            last.status = 'ERROR';
+            last.error = cleanErr;
+          }
+        }
+      }
+    }
+    flushBot();
+    return msgs.slice(-30);
+  }
+
+  function refreshVoiceSessionsSelect() {
+    const sel = $('va-live-session-select');
+    if (!sel) return;
+    const { voiceChats, otherCli } = getResumableVoiceSessions();
+    const parts = [`<option value="">${isTr() ? '+ Yeni Sesli Sohbet' : '+ New Voice Chat'}</option>`];
+    const fmtOpt = (s) => {
+      const cleanTitle = String(s.title || s.id.slice(0, 8)).slice(0, 48);
+      const proj = s.projectName ? ` · ${s.projectName}` : '';
+      return `<option value="${esc(s.id)}">${esc(cleanTitle)}${esc(proj)}</option>`;
+    };
+    if (voiceChats.length) {
+      parts.push(`<optgroup label="${isTr() ? 'Önceki Sesli Sohbetler' : 'Previous Voice Chats'}">${voiceChats.map(fmtOpt).join('')}</optgroup>`);
+    }
+    if (otherCli.length) {
+      parts.push(`<optgroup label="${isTr() ? 'Diğer CLI Sohbetleri' : 'Other CLI Chats'}">${otherCli.map(fmtOpt).join('')}</optgroup>`);
+    }
+    const desired = parts.join('');
+    if (sel.innerHTML !== desired) sel.innerHTML = desired;
+    if (voiceState.liveConvId && ![...sel.options].some((o) => o.value === voiceState.liveConvId)) {
+      const opt = document.createElement('option');
+      opt.value = voiceState.liveConvId;
+      opt.textContent = isTr() ? `🎙️ Aktif Sohbet (${voiceState.liveConvId.slice(0, 8)})` : `🎙️ Active (${voiceState.liveConvId.slice(0, 8)})`;
+      sel.appendChild(opt);
+    }
+    sel.value = voiceState.liveConvId || '';
+  }
+
+  async function loadLiveConversation(convId, { openPanel = false } = {}) {
+    await interruptLiveAssistant({ userPaused: false });
+    voiceState.pendingConfirm = null;
+    voiceState.userStopped = false;
+    const targetId = String(convId || '').trim();
+    if (openPanel) {
+      voiceState.vaMode = 'live';
+      safeSet(LS_VA_MODE, 'live');
+      voiceState.open = true;
+      $('voice-assistant-panel')?.classList.remove('hidden');
+      updateControlsUi();
+    }
+    if (!targetId) {
+      setLiveConvId('');
+      voiceState.liveCwd = '';
+      voiceState.liveLoadingConv = false;
+      voiceState.liveMessages = [];
+      refreshVoiceSessionsSelect();
+      renderLiveChatLog();
+      renderLiveUiState();
+      return;
+    }
+
+    setLiveConvId(targetId);
+    voiceState.liveLoadingConv = true;
+    voiceState.liveMessages = [];
+    refreshVoiceSessionsSelect();
+    renderLiveChatLog();
+    renderLiveUiState();
+
+    try {
+      const snap = await callbacks.onLoadVoiceSession?.(targetId);
+      if (voiceState.liveConvId !== targetId) return;
+      if (!snap || snap.empty || snap.error) {
+        setLiveConvId('');
+        voiceState.liveCwd = '';
+        voiceState.liveMessages = [];
+        SS.showToast?.(isTr() ? 'Önceki sesli sohbet bulunamadı.' : 'Previous voice chat not found.', 'error');
+      } else {
+        voiceState.liveCwd = snap.workspacePath || '';
+        voiceState.liveMessages = stepsToLiveMessages(snap);
+      }
+    } catch {
+      if (voiceState.liveConvId === targetId) {
+        setLiveConvId('');
+        voiceState.liveCwd = '';
+        voiceState.liveMessages = [];
+        SS.showToast?.(isTr() ? 'Sohbet geçmişi yüklenemedi.' : 'Could not load chat history.', 'error');
+      }
+    } finally {
+      if (voiceState.liveConvId === targetId || !voiceState.liveConvId) {
+        voiceState.liveLoadingConv = false;
+        refreshVoiceSessionsSelect();
+        renderLiveChatLog();
+        renderLiveUiState();
+      }
+    }
+  }
+
   function renderLiveChatLog() {
     const log = $('va-chat-log');
     if (!log) return;
+    if (voiceState.liveLoadingConv) {
+      log.innerHTML = `<div class="va-chat-empty"><span class="va-typing-dots"><span></span><span></span><span></span></span><div style="margin-top:8px">${isTr() ? 'Önceki sesli sohbet yükleniyor…' : 'Loading previous voice chat…'}</div></div>`;
+      return;
+    }
     if (!voiceState.liveMessages.length) {
+      const { voiceChats } = getResumableVoiceSessions();
+      const quickHtml = voiceChats.length && !voiceState.liveConvId
+        ? `<div class="va-recent-resume">` +
+          `<div class="va-section-lbl">${isTr() ? 'Önceki sohbete devam et' : 'Resume previous chat'}</div>` +
+          voiceChats.slice(0, 3).map((s) => (
+            `<button type="button" class="va-resume-chip" data-va-resume-conv="${esc(s.id)}" title="${esc(s.title || '')}">` +
+            `<span class="badge mono" style="font-size:9px;padding:0 5px">${esc(s.projectName || 'General')}</span>` +
+            `<span class="va-hist-text">${esc(String(s.title || '').replace(/^🎙️\s*/, ''))}</span>` +
+            `</button>`
+          )).join('') +
+          `</div>`
+        : '';
       log.innerHTML = `<div class="va-chat-empty">${
         isTr()
-          ? '<strong>Canlı Sesli Sohbet</strong><br>Mikrofona dokun veya aşağıya yaz — asistan anlık yanıt verir, araç çalıştırır ve sesli konuşur.<br><span class="muted">İpucu: "Durum ne?", "Basit görünüm" veya "Cargo.toml dosyasını oku" diyebilirsin.</span>'
-          : '<strong>Live Voice Chat</strong><br>Tap the mic or type below for real-time two-way conversation with tool execution.<br><span class="muted">Tip: try "What is running?", "Simple view", or "Check Cargo.toml".</span>'
-      }</div>`;
+          ? '<strong>Canlı Sesli Sohbet</strong><br>Mikrofona dokun veya aşağıya yaz — asistan anlık yanıt verir, dosya okuyup düzenleyebilir ve sesli konuşur.<br><span class="muted">İpucu: "Durum ne?", "Basit görünüm" veya yukarıdan önceki bir sohbeti seçip devam et.</span>'
+          : '<strong>Live Voice Chat</strong><br>Tap the mic or type below for real-time two-way conversation.<br><span class="muted">Tip: pick a previous voice chat above to resume where you left off.</span>'
+      }${quickHtml}</div>`;
       return;
     }
     const mdRender = typeof SS.renderMarkdown === 'function' ? SS.renderMarkdown : (s) => esc(s);
@@ -1058,7 +1268,7 @@
       const startRes = await callbacks.onVoiceChatTurn({
         message: text,
         conversationId: voiceState.liveConvId || '',
-        cwd: active?.workspacePath || '',
+        cwd: voiceState.liveCwd || (voiceState.liveConvId ? '' : (active?.workspacePath || '')),
         model: voiceState.liveModel || 'flash_lite',
         mode: voiceState.liveExecMode || 'auto',
         lang: voiceState.lang,
@@ -1082,7 +1292,8 @@
           const run = poll?.run;
           if (!run) return;
           if (run.conversationId && !voiceState.liveConvId) {
-            voiceState.liveConvId = run.conversationId;
+            setLiveConvId(run.conversationId);
+            refreshVoiceSessionsSelect();
           }
           botMsg.conversationId = run.conversationId || voiceState.liveConvId || '';
           botMsg.activeTool = run.activeTool || '';
@@ -1243,6 +1454,7 @@
     if (curVal && [...sel.options].some((o) => o.value === curVal)) {
       sel.value = curVal;
     }
+    refreshVoiceSessionsSelect();
   }
 
   function renderExamples() {
@@ -1795,15 +2007,24 @@
     }
   }
 
-  function openVoicePanel({ autoListen = false } = {}) {
+  function openVoicePanel({ autoListen = false, resumeConvId = '' } = {}) {
     const panel = $('voice-assistant-panel');
     if (!panel) return;
+    if (resumeConvId) {
+      voiceState.vaMode = 'live';
+      safeSet(LS_VA_MODE, 'live');
+    }
     voiceState.open = true;
     panel.classList.remove('hidden');
     updateControlsUi();
     refreshVoiceProjects();
     renderPlanCard();
     syncTopButtons();
+    if (resumeConvId) {
+      loadLiveConversation(resumeConvId);
+    } else if (voiceState.vaMode === 'live' && voiceState.liveConvId && !voiceState.liveMessages.length && !voiceState.liveLoadingConv) {
+      loadLiveConversation(voiceState.liveConvId);
+    }
     if (autoListen) {
       startVoiceListening();
     } else if (!getSpeechCtor()) {
@@ -1881,14 +2102,11 @@
       interruptLiveAssistant({ userPaused: true });
     });
 
-    $('va-live-reset-btn')?.addEventListener('click', async () => {
-      await interruptLiveAssistant({ userPaused: false });
-      voiceState.liveConvId = '';
-      voiceState.liveMessages = [];
-      voiceState.pendingConfirm = null;
-      voiceState.userStopped = false;
-      renderLiveChatLog();
-      renderLiveUiState();
+    $('va-live-reset-btn')?.addEventListener('click', () => {
+      loadLiveConversation('');
+    });
+    $('va-live-session-select')?.addEventListener('change', (e) => {
+      loadLiveConversation(e.target.value || '');
     });
 
     const submitLiveInput = () => {
@@ -1978,6 +2196,12 @@
         parseAndRender({ fromFinalSpeech: false });
         return;
       }
+      const resumeConvBtn = e.target.closest('[data-va-resume-conv]');
+      if (resumeConvBtn) {
+        const cid = resumeConvBtn.dataset.vaResumeConv || '';
+        if (cid) loadLiveConversation(cid);
+        return;
+      }
       const resumePtyBtn = e.target.closest('[data-va-resume-pty]');
       if (resumePtyBtn) {
         const cid = resumePtyBtn.dataset.vaResumePty || '';
@@ -2028,5 +2252,7 @@
     toggleComposerDictation,
     parseVoiceCommand,
     refreshVoiceProjects,
+    refreshVoiceSessionsSelect,
+    loadLiveConversation,
   });
 })();

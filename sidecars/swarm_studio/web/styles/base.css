@@ -5314,6 +5314,44 @@ button.artifact-chip:hover { border-color: var(--ss-accent); background: var(--s
   gap: 5px;
   flex-shrink: 0;
 }
+.va-session-row {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+.va-session-select {
+  width: 100%;
+  height: 26px;
+  font-size: 11px;
+  padding: 0 8px;
+}
+.va-recent-resume {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  text-align: left;
+}
+.va-resume-chip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 5px 8px;
+  border-radius: var(--ss-radius-sm);
+  border: 1px solid var(--ss-border);
+  background: var(--ss-surface);
+  color: var(--ss-text-2);
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+}
+.va-resume-chip:hover {
+  border-color: var(--ss-accent);
+  color: var(--ss-text);
+  background: var(--ss-accent-soft);
+}
 .va-speed-select,
 .va-exec-mode-select {
   height: 24px;

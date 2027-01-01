@@ -929,6 +929,8 @@
       openUsagePopover();
     } else if (evt.type === 'openVoice') {
       openVoicePanel({ autoListen: false });
+    } else if (evt.type === 'resumeVoice') {
+      openVoicePanel({ autoListen: false, resumeConvId: evt.id });
     } else if (evt.type === 'setViewMode') {
       setViewMode(evt.mode);
     } else if (evt.type === 'deleteSession') {
@@ -2413,6 +2415,7 @@
       onVoiceChatTurn: async (payload) => apiPost('/api/voice/chat', payload),
       onPollVoiceRun: async (runId) => apiGet(`/api/agy/turn?id=${encodeURIComponent(runId)}`),
       onStopVoiceRun: async (runId) => apiPost('/api/agy/turn/stop', { id: runId }),
+      onLoadVoiceSession: async (convId) => apiGet(`/api/session?sessionId=${encodeURIComponent(convId)}&tail=80`),
       onVoiceActivitySync: (convId) => {
         fetchSessionsList();
         if (convId && state.selectedSessionId === convId) {

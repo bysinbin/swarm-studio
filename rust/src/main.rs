@@ -841,8 +841,16 @@ async fn h_btw_ask(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> 
     if question.is_empty() {
         return json_status(400, json!({ "ok": false, "error": "Question cannot be empty." }));
     }
-    let cwd = body.get("cwd").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let raw_cwd = body.get("cwd").and_then(|v| v.as_str()).unwrap_or("").trim();
     let conv_id = body.get("conversationId").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let resolved_cwd = if raw_cwd.is_empty() && !conv_id.is_empty() {
+        brain::get_cached_conv_meta(conv_id)
+            .map(|m| brain::get_cached_project(&m.project_id).workspace_path)
+            .unwrap_or_default()
+    } else {
+        raw_cwd.to_string()
+    };
+    let cwd = resolved_cwd.as_str();
     let model = body.get("model").and_then(|v| v.as_str()).unwrap_or("").trim();
     let ctx_title = body.get("contextTitle").and_then(|v| v.as_str()).unwrap_or("").trim();
     let ctx_snippet = body.get("contextSnippet").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -911,8 +919,16 @@ async fn h_voice_chat(State(st): State<Arc<AppState>>, Json(body): Json<Value>) 
     if message.is_empty() {
         return json_status(400, json!({ "ok": false, "error": "Message cannot be empty." }));
     }
-    let cwd = body.get("cwd").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let raw_cwd = body.get("cwd").and_then(|v| v.as_str()).unwrap_or("").trim();
     let conv_id = body.get("conversationId").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let resolved_cwd = if raw_cwd.is_empty() && !conv_id.is_empty() {
+        brain::get_cached_conv_meta(conv_id)
+            .map(|m| brain::get_cached_project(&m.project_id).workspace_path)
+            .unwrap_or_default()
+    } else {
+        raw_cwd.to_string()
+    };
+    let cwd = resolved_cwd.as_str();
     let raw_model = body.get("model").and_then(|v| v.as_str()).unwrap_or("").trim();
     let model = if raw_model.is_empty() { "flash_lite" } else { raw_model };
     let raw_mode = body.get("mode").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -1001,8 +1017,16 @@ async fn h_agy_turn_get(State(st): State<Arc<AppState>>, Query(q): Query<HashMap
 
 async fn h_agy_turn_start(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
     let prompt = body.get("prompt").and_then(|v| v.as_str()).unwrap_or("").trim();
-    let cwd = body.get("cwd").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let raw_cwd = body.get("cwd").and_then(|v| v.as_str()).unwrap_or("").trim();
     let conv_id = body.get("conversationId").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let resolved_cwd = if raw_cwd.is_empty() && !conv_id.is_empty() {
+        brain::get_cached_conv_meta(conv_id)
+            .map(|m| brain::get_cached_project(&m.project_id).workspace_path)
+            .unwrap_or_default()
+    } else {
+        raw_cwd.to_string()
+    };
+    let cwd = resolved_cwd.as_str();
     let model = body.get("model").and_then(|v| v.as_str()).unwrap_or("").trim();
     let raw_mode = body.get("mode").and_then(|v| v.as_str()).unwrap_or("").trim();
     let mode = if raw_mode.is_empty() { "auto" } else { raw_mode };

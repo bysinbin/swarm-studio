@@ -1055,6 +1055,9 @@
         `</div>` +
         `<div style="display:flex;align-items:center;gap:5px;flex-shrink:0">` +
         `<button type="button" class="btn-ghost sm" data-open-voice="1" title="Voice Assistant (Alt+Space)">🎙️ Voice Task</button>` +
+        (snap.source === 'cli' && !snap.isPty && !snap.trashed
+          ? `<button type="button" class="btn-ghost sm" data-resume-voice-conv="${esc(snap.sessionId)}" title="Bu sohbete Voice Assistant Canlı Sohbet'ten devam et">🎙️ Sesli Devam</button>`
+          : '') +
         (canOpen && !snap.isPty
           ? `<button type="button" class="btn-ghost sm" data-open-conv="${esc(snap.sessionId)}">${OPEN_ICON}<span>Open</span></button>`
           : '') +
@@ -1118,6 +1121,9 @@
         : '') +
       (state.runtimeInfo?.agyPty && snap.source === 'cli' && !snap.isPty && !snap.ptyId
         ? `<button type="button" class="btn-ghost sm" data-resume-pty-conv="${esc(snap.sessionId)}" data-resume-pty-cwd="${esc(snap.workspacePath || '')}" title="Resume this CLI conversation inside live agy PTY">Resume in PTY</button>`
+        : '') +
+      (snap.source === 'cli' && !snap.isPty && !snap.trashed
+        ? `<button type="button" class="btn-ghost sm" data-resume-voice-conv="${esc(snap.sessionId)}" title="Bu sohbete Voice Assistant Canlı Sohbet'ten devam et">🎙️ Sesli Devam</button>`
         : '') +
       (state.runtimeInfo?.agyPty && !snap.isPty && !snap.ptyId && snap.source !== 'cli'
         ? `<button type="button" class="btn-ghost sm" data-open-agy="${esc(snap.workspacePath || '')}" title="Open interactive agy PTY (/btw) in this project">agy PTY</button>`
@@ -1961,6 +1967,14 @@
         const openBtn = e.target.closest('[data-open-conv]');
         if (openBtn) {
           window.sidecar?.ui?.toggleConversation?.(openBtn.dataset.openConv);
+          return;
+        }
+        const hdrResumeVoiceBtn = e.target.closest('[data-resume-voice-conv]');
+        if (hdrResumeVoiceBtn) {
+          container.__ssSessAction?.({
+            type: 'resumeVoice',
+            id: hdrResumeVoiceBtn.dataset.resumeVoiceConv,
+          });
           return;
         }
         const toolChip = e.target.closest('[data-tool-chip]');
