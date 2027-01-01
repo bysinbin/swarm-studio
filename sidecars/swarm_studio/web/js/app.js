@@ -1673,6 +1673,7 @@
     const curInp = $('auth-cur-pw');
     const logoutBtn = $('auth-logout-btn');
     const revokeBtn = $('auth-revoke-all-btn');
+    const caBtn = $('auth-ca-btn');
 
     const lanOn = Boolean(status.listenLan || (status.boundHost && status.boundHost !== '127.0.0.1' && status.boundHost !== 'localhost'));
     if (netBadge) {
@@ -1691,6 +1692,7 @@
     if (curInp) curInp.required = needCur;
     if (logoutBtn) logoutBtn.classList.toggle('hidden', !Boolean(status.authenticated));
     if (revokeBtn) revokeBtn.classList.toggle('hidden', !Boolean(status.authConfigured));
+    if (caBtn) caBtn.classList.toggle('hidden', !Boolean(status.tlsEnabled && !status.tlsCustomCert));
 
     if (urlsBox) {
       const urls = Array.isArray(status.lanUrls) ? status.lanUrls : [];

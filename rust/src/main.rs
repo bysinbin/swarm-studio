@@ -8,6 +8,7 @@ mod brain;
 mod bridge_client;
 mod session_engine;
 mod swarm_engine;
+mod tls;
 mod tray;
 
 use agy_pty::{open_login_console, AgyManager};
@@ -16,6 +17,7 @@ use auth::{
     client_key_from_req, extract_cookie, is_https_request, is_strict_local_request,
     render_login_html, AuthManager, SESSION_COOKIE_NAME,
 };
+use tls::{load_or_generate_tls, IsTls, TlsState};
 use bridge_client::BridgeClient;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, Request, State};
@@ -111,6 +113,7 @@ const STANDALONE_PRELOAD: &str = r#"(() => {
 struct AppState {
     port: u16,
     auth: AuthManager,
+    tls: Option<Arc<TlsState>>,
     bound_host: Arc<std::sync::Mutex<String>>,
     host_tx: tokio::sync::watch::Sender<String>,
     web_dir: Option<PathBuf>,
@@ -119,12 +122,13 @@ struct AppState {
     bridge: BridgeClient,
 }
 
-fn compute_lan_urls(port: u16) -> Vec<String> {
+fn compute_lan_urls(port: u16, tls_enabled: bool) -> Vec<String> {
+    let scheme = if tls_enabled { "https" } else { "http" };
     local_ip_address::list_afinet_netifas()
         .unwrap_or_default()
         .into_iter()
         .filter_map(|(_, ip)| match ip {
-            std::net::IpAddr::V4(v4) if !v4.is_loopback() => Some(format!("http://{}:{}", v4, port)),
+            std::net::IpAddr::V4(v4) if !v4.is_loopback() => Some(format!("{}://{}:{}", scheme, v4, port)),
             _ => None,
         })
         .collect()
@@ -155,6 +159,9 @@ struct CliArgs {
     no_tray: bool,
     no_open: bool,
     web_dir: Option<PathBuf>,
+    tls_cert: Option<PathBuf>,
+    tls_key: Option<PathBuf>,
+    tls_hosts: Vec<String>,
 }
 
 fn parse_args() -> CliArgs {
@@ -172,6 +179,9 @@ fn parse_args() -> CliArgs {
         no_tray: false,
         no_open: false,
         web_dir: None,
+        tls_cert: None,
+        tls_key: None,
+        tls_hosts: Vec::new(),
     };
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
@@ -179,8 +189,20 @@ fn parse_args() -> CliArgs {
         match args[i].as_str() {
             "--help" | "-h" => {
                 println!("Swarm Studio (Native Rust Edition)");
-                println!("Usage: swarm-studio.exe [--port 4789] [--host 127.0.0.1] [--lan] [--token X] [--user U] [--password P] [--set-password] [--require-local-auth] [--no-tray] [--no-open] [--web-dir PATH]");
+                println!("Usage: swarm-studio.exe [--port 4789] [--host 127.0.0.1] [--lan] [--token X] [--user U] [--password P] [--set-password] [--require-local-auth] [--tls-cert CERT --tls-key KEY] [--tls-host HOST] [--no-tray] [--no-open] [--web-dir PATH]");
                 std::process::exit(0);
+            }
+            "--tls-cert" if i + 1 < args.len() => {
+                i += 1;
+                out.tls_cert = Some(PathBuf::from(&args[i]));
+            }
+            "--tls-key" if i + 1 < args.len() => {
+                i += 1;
+                out.tls_key = Some(PathBuf::from(&args[i]));
+            }
+            "--tls-host" if i + 1 < args.len() => {
+                i += 1;
+                out.tls_hosts.push(args[i].clone());
             }
             "--lan" => {
                 out.lan = true;
@@ -242,6 +264,7 @@ async fn auth_middleware(
             | "/api/auth/login"
             | "/api/auth/logout"
             | "/api/auth/status"
+            | "/api/tls/ca.crt"
             | "/favicon.svg"
             | "/manifest.webmanifest"
     ) {
@@ -296,6 +319,25 @@ async fn h_login_page(
         .unwrap()
 }
 
+async fn h_tls_ca_cert(State(st): State<Arc<AppState>>) -> Response {
+    let Some(ref tls) = st.tls else {
+        return (StatusCode::NOT_FOUND, "TLS not enabled").into_response();
+    };
+    if tls.custom_cert || tls.ca_cert_pem.is_empty() {
+        return (StatusCode::NOT_FOUND, "Custom certificate active; no generated Local CA").into_response();
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/x-x509-ca-cert")
+        .header(
+            header::CONTENT_DISPOSITION,
+            "attachment; filename=\"SwarmStudio-CA.crt\"",
+        )
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(tls.ca_cert_pem.clone()))
+        .unwrap()
+}
+
 async fn h_auth_status(
     State(st): State<Arc<AppState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -307,13 +349,16 @@ async fn h_auth_status(
     let authenticated = authed_user.is_some();
     let snap = st.auth.snapshot();
     let bound_host = st.bound_host.lock().unwrap().clone();
-    let lan_urls = compute_lan_urls(st.port);
+    let tls_enabled = st.tls.is_some();
+    let lan_urls = compute_lan_urls(st.port, tls_enabled);
     let mut payload = json!({
         "authSupported": true,
         "authConfigured": snap.auth_configured,
         "authRequired": must_auth,
         "authenticated": authenticated,
         "isLocal": is_local,
+        "tlsEnabled": tls_enabled,
+        "tlsCustomCert": st.tls.as_ref().map(|t| t.custom_cert).unwrap_or(false),
     });
     if authenticated || (is_local && !must_auth) {
         if let Some(obj) = payload.as_object_mut() {
@@ -324,6 +369,9 @@ async fn h_auth_status(
             obj.insert("port".into(), json!(st.port));
             obj.insert("lanUrls".into(), json!(lan_urls));
             obj.insert("hasToken".into(), json!(snap.has_token));
+            if let Some(ref t) = st.tls {
+                obj.insert("tlsSans".into(), json!(t.sans));
+            }
         }
     }
     Response::builder()
@@ -337,6 +385,7 @@ async fn h_auth_status(
 async fn h_auth_login(
     State(st): State<Arc<AppState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    is_tls_ext: Option<axum::Extension<IsTls>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
@@ -358,7 +407,8 @@ async fn h_auth_login(
     }
 
     let remember = body.get("remember").and_then(|v| v.as_bool()).unwrap_or(false);
-    let is_https = is_https_request(&headers);
+    let is_tls = is_tls_ext.map(|e| e.0 .0).unwrap_or(false);
+    let is_https = is_https_request(&headers, is_tls);
     let snap = st.auth.snapshot();
 
     if let Some(tok) = body.get("token").and_then(|v| v.as_str()) {
@@ -404,12 +454,14 @@ async fn h_auth_login(
 
 async fn h_auth_logout(
     State(st): State<Arc<AppState>>,
+    is_tls_ext: Option<axum::Extension<IsTls>>,
     headers: HeaderMap,
 ) -> Response {
     if let Some(cookie_val) = extract_cookie(&headers, SESSION_COOKIE_NAME) {
         st.auth.revoke_cookie(&cookie_val);
     }
-    let clear_hdr = AuthManager::clear_session_cookie(is_https_request(&headers));
+    let is_tls = is_tls_ext.map(|e| e.0 .0).unwrap_or(false);
+    let clear_hdr = AuthManager::clear_session_cookie(is_https_request(&headers, is_tls));
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
@@ -422,6 +474,7 @@ async fn h_auth_logout(
 async fn h_auth_setup(
     State(st): State<Arc<AppState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    is_tls_ext: Option<axum::Extension<IsTls>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
@@ -467,9 +520,10 @@ async fn h_auth_setup(
                     let _ = tx.send(next_host);
                 });
             }
-            let lan_urls = compute_lan_urls(st.port);
+            let lan_urls = compute_lan_urls(st.port, st.tls.is_some());
+            let is_tls = is_tls_ext.map(|e| e.0 .0).unwrap_or(false);
             let (cookie_hdr, exp) =
-                st.auth.issue_session_cookie(&saved_user, true, is_https_request(&headers));
+                st.auth.issue_session_cookie(&saved_user, true, is_https_request(&headers, is_tls));
             let mut builder = Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
@@ -524,7 +578,7 @@ async fn h_auth_settings(
                     let _ = tx.send(next_host);
                 });
             }
-            let lan_urls = compute_lan_urls(st.port);
+            let lan_urls = compute_lan_urls(st.port, st.tls.is_some());
             let payload = json!({
                 "ok": true,
                 "listenLan": snap.listen_lan,
@@ -549,6 +603,7 @@ async fn h_auth_settings(
 async fn h_auth_revoke_all(
     State(st): State<Arc<AppState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    is_tls_ext: Option<axum::Extension<IsTls>>,
     headers: HeaderMap,
 ) -> Response {
     let is_local = is_strict_local_request(peer, &headers);
@@ -559,7 +614,8 @@ async fn h_auth_revoke_all(
     }
     match st.auth.revoke_all_sessions() {
         Ok(()) => {
-            let clear_hdr = AuthManager::clear_session_cookie(is_https_request(&headers));
+            let is_tls = is_tls_ext.map(|e| e.0 .0).unwrap_or(false);
+            let clear_hdr = AuthManager::clear_session_cookie(is_https_request(&headers, is_tls));
             Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
@@ -593,7 +649,8 @@ async fn h_health(State(st): State<Arc<AppState>>) -> Json<Value> {
     let agy_bin = find_agy_binary();
     let auth_snap = st.auth.snapshot();
     let bound_host = st.bound_host.lock().unwrap().clone();
-    let lan_urls = compute_lan_urls(st.port);
+    let tls_enabled = st.tls.is_some();
+    let lan_urls = compute_lan_urls(st.port, tls_enabled);
     Json(json!({
         "ok": true,
         "engine": "rust",
@@ -613,6 +670,8 @@ async fn h_health(State(st): State<Arc<AppState>>) -> Json<Value> {
         "boundHost": bound_host,
         "port": st.port,
         "lanUrls": lan_urls,
+        "tlsEnabled": tls_enabled,
+        "tlsSans": st.tls.as_ref().map(|t| t.sans.clone()).unwrap_or_default(),
         "authSupported": true,
         "authConfigured": auth_snap.auth_configured,
         "listenLan": auth_snap.listen_lan,
@@ -994,6 +1053,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/js/voice.js", get({ let s = state.clone(); move || { let s = s.clone(); async move { text_resp("application/javascript; charset=utf-8", s.read_asset("js/voice.js", ASSET_VOICE_JS)) } } }))
         .route("/js/app.js", get({ let s = state.clone(); move || { let s = s.clone(); async move { text_resp("application/javascript; charset=utf-8", s.read_asset("js/app.js", ASSET_APP_JS)) } } }))
         .route("/login", get(h_login_page))
+        .route("/api/tls/ca.crt", get(h_tls_ca_cert))
         .route("/api/auth/status", get(h_auth_status))
         .route("/api/auth/login", post(h_auth_login))
         .route("/api/auth/logout", post(h_auth_logout))
@@ -1042,6 +1102,31 @@ fn build_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
+async fn serve_hyper_connection<S>(
+    io: S,
+    app: Router,
+    peer: SocketAddr,
+    is_tls: bool,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    use tower::ServiceExt as _;
+    let io = hyper_util::rt::TokioIo::new(io);
+    let svc = hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+        let app = app.clone();
+        async move {
+            req.extensions_mut().insert(ConnectInfo(peer));
+            req.extensions_mut().insert(IsTls(is_tls));
+            let axum_req = req.map(Body::new);
+            app.oneshot(axum_req).await
+        }
+    });
+    let _ = hyper::server::conn::http1::Builder::new()
+        .keep_alive(true)
+        .serve_connection(io, svc)
+        .await;
+}
+
 async fn run_dynamic_server(
     state: Arc<AppState>,
     mut host_rx: tokio::sync::watch::Receiver<String>,
@@ -1086,56 +1171,89 @@ async fn run_dynamic_server(
             None => panic!("Failed to bind {}:{}", current_host, state.port),
         };
         *state.bound_host.lock().unwrap() = current_host.clone();
-        println!("[swarm-studio-rs] Listening on http://{}:{}", current_host, state.port);
+        println!(
+            "[swarm-studio-rs] Listening on http{}://{}:{}",
+            if state.tls.is_some() { "(s)" } else { "" },
+            current_host,
+            state.port
+        );
 
         let app = build_router(state.clone());
-        let (shut_tx, shut_rx) = tokio::sync::oneshot::channel::<()>();
-        let srv_handle = tokio::spawn(async move {
-            let _ = axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .with_graceful_shutdown(async move {
-                let _ = shut_rx.await;
-            })
-            .await;
-        });
-
+        let tls_opt = state.tls.clone();
         let mut exit_now = false;
-        if allow_ctrl_c {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {
-                    exit_now = true;
-                }
-                changed = host_rx.changed() => {
-                    if changed.is_ok() {
-                        current_host = host_rx.borrow().clone();
-                    } else {
+
+        loop {
+            let accept_res = if allow_ctrl_c {
+                tokio::select! {
+                    r = listener.accept() => Some(r),
+                    _ = tokio::signal::ctrl_c() => {
                         exit_now = true;
+                        None
+                    }
+                    changed = host_rx.changed() => {
+                        if changed.is_ok() {
+                            current_host = host_rx.borrow().clone();
+                        } else {
+                            exit_now = true;
+                        }
+                        None
                     }
                 }
-            }
-        } else {
-            if host_rx.changed().await.is_ok() {
-                current_host = host_rx.borrow().clone();
             } else {
-                exit_now = true;
-            }
+                tokio::select! {
+                    r = listener.accept() => Some(r),
+                    changed = host_rx.changed() => {
+                        if changed.is_ok() {
+                            current_host = host_rx.borrow().clone();
+                        } else {
+                            exit_now = true;
+                        }
+                        None
+                    }
+                }
+            };
+
+            let Some(Ok((stream, peer))) = accept_res else {
+                if accept_res.is_none() {
+                    break;
+                }
+                continue;
+            };
+
+            let app_c = app.clone();
+            let tls_c = tls_opt.clone();
+            tokio::spawn(async move {
+                let _ = stream.set_nodelay(true);
+                let mut first = [0u8; 1];
+                let peek_res = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    stream.peek(&mut first),
+                )
+                .await;
+                let looks_tls = matches!(peek_res, Ok(Ok(n)) if n >= 1 && first[0] == 0x16);
+                if looks_tls {
+                    if let Some(ref tls) = tls_c {
+                        if let Ok(Ok(tls_stream)) = tokio::time::timeout(
+                            std::time::Duration::from_secs(10),
+                            tls.acceptor.accept(stream),
+                        )
+                        .await
+                        {
+                            serve_hyper_connection(tls_stream, app_c, peer, true).await;
+                        }
+                        return;
+                    }
+                }
+                serve_hyper_connection(stream, app_c, peer, false).await;
+            });
         }
 
-        let _ = shut_tx.send(());
-        let mut srv_handle = srv_handle;
-        tokio::select! {
-            _ = &mut srv_handle => {}
-            _ = tokio::time::sleep(std::time::Duration::from_millis(350)) => {
-                srv_handle.abort();
-            }
-        }
+        drop(listener);
         if exit_now {
             agy_shutdown.stop_all();
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
     }
 }
 
@@ -1188,7 +1306,25 @@ fn main() {
         println!("[swarm-studio-rs] External access bootstrap token (set a password in UI to replace): {}", bootstrap);
     }
 
-    let lan_urls = compute_lan_urls(args.port);
+    let tls_state = match load_or_generate_tls(
+        args.tls_cert.as_deref(),
+        args.tls_key.as_deref(),
+        &args.tls_hosts,
+    ) {
+        Ok(ts) => {
+            println!(
+                "[swarm-studio-rs] HTTPS/TLS ready on same port (SANs: {})",
+                ts.sans.join(", ")
+            );
+            Some(Arc::new(ts))
+        }
+        Err(e) => {
+            eprintln!("[swarm-studio-rs] TLS init failed (continuing HTTP-only): {}", e);
+            None
+        }
+    };
+
+    let lan_urls = compute_lan_urls(args.port, tls_state.is_some());
     let local_url = format!("http://127.0.0.1:{}", args.port);
     let (host_tx, host_rx) = tokio::sync::watch::channel(initial_host.clone());
 
@@ -1198,6 +1334,7 @@ fn main() {
     let state = Arc::new(AppState {
         port: args.port,
         auth,
+        tls: tls_state,
         bound_host: Arc::new(std::sync::Mutex::new(initial_host.clone())),
         host_tx,
         web_dir: args.web_dir,

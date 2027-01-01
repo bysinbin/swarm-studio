@@ -720,12 +720,13 @@
           <div id="auth-urls-note" class="muted hidden" style="font-size:11px"></div>
           <div id="auth-urls-box" class="auth-url-list hidden"></div>
           <div class="auth-tip-box">
-            <strong>Tip:</strong> For access outside your home network, use <strong>Tailscale</strong> or a <strong>Cloudflare Tunnel</strong> with HTTPS in front of port <code>4789</code>. Any request via VPN, LAN, or proxy/tunnel always requires login.
+            <strong>HTTPS &amp; Mikrofon:</strong> VPN/LAN üzerinden mikrofon ve sesli asistanı kullanmak için yukarıdaki <code>https://</code> adresini aç. İlk girişte <strong>Gelişmiş → Devam Et</strong> diyebilir veya yeşil kilit ve iPhone/Safari mikrofonu için <strong>Download CA Cert (.crt)</strong> ile sertifikayı bir kez güvenilir kök olarak yükleyebilirsin.
           </div>
         </div>
 
         <div id="auth-session-actions" class="auth-footer-bar">
           <a id="auth-test-login-btn" href="/login" class="btn-ghost sm" style="text-decoration:none">Open /login</a>
+          <a id="auth-ca-btn" href="/api/tls/ca.crt" download="SwarmStudio-CA.crt" class="btn-ghost sm hidden" style="text-decoration:none">Download CA Cert (.crt)</a>
           <span class="spacer"></span>
           <button id="auth-logout-btn" type="button" class="btn-ghost sm hidden">Sign Out</button>
           <button id="auth-revoke-all-btn" type="button" class="btn-ghost sm hidden" style="color:var(--ss-danger)">Sign Out All Devices</button>

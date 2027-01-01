@@ -527,9 +527,22 @@
     if (el) el.textContent = txt;
   }
 
+  function isInsecureRemoteHttp() {
+    const h = location.hostname;
+    return location.protocol === 'http:' && h !== '127.0.0.1' && h !== 'localhost' && h !== '::1';
+  }
+
   function renderCompatNote() {
     const note = $('va-compat-note');
     if (!note) return;
+    if (isInsecureRemoteHttp()) {
+      const targetHttps = `https://${location.host}${location.pathname}${location.search}`;
+      note.classList.remove('hidden');
+      note.innerHTML = isTr()
+        ? `Mikrofon ve sesli komut için tarayıcı <strong>HTTPS</strong> gerektirir. <a href="${esc(targetHttps)}" style="color:var(--ss-accent);font-weight:600;text-decoration:underline;margin-left:4px">HTTPS’e Geç →</a>`
+        : `Browser requires <strong>HTTPS</strong> for Microphone &amp; Voice input. <a href="${esc(targetHttps)}" style="color:var(--ss-accent);font-weight:600;text-decoration:underline;margin-left:4px">Switch to HTTPS →</a>`;
+      return;
+    }
     const supported = Boolean(getSpeechCtor());
     if (supported) {
       note.classList.add('hidden');
@@ -537,8 +550,8 @@
     }
     note.classList.remove('hidden');
     note.textContent = isTr()
-      ? 'Mikrofon API’si bu çerçevede kapalı — http://127.0.0.1:4789 üzerinden Chrome/Edge’de sesli konuşabilir veya aşağıya yazarak akıllı görev yönlendirmesini kullanabilirsin.'
-      : 'SpeechRecognition is unavailable in this frame — open http://127.0.0.1:4789 in Chrome/Edge for voice input, or type a command below.';
+      ? 'Mikrofon API’si bu çerçevede kapalı — https:// veya http://127.0.0.1:4789 üzerinden Chrome/Edge’de sesli konuşabilir veya aşağıya yazarak akıllı görev yönlendirmesini kullanabilirsin.'
+      : 'SpeechRecognition is unavailable in this frame — open HTTPS or http://127.0.0.1:4789 in Chrome/Edge for voice input, or type a command below.';
   }
 
   function refreshVoiceProjects() {
@@ -859,6 +872,17 @@
   function startVoiceListening() {
     cancelCountdown();
     stopComposerDictation();
+    if (isInsecureRemoteHttp()) {
+      renderCompatNote();
+      SS.showToast?.(
+        isTr()
+          ? `Mikrofon için HTTPS adresine geçin: https://${location.host}`
+          : `Switch to HTTPS for microphone: https://${location.host}`,
+        'error'
+      );
+      setStatusText(isTr() ? 'HTTPS gerekli' : 'HTTPS required');
+      return;
+    }
     const Ctor = getSpeechCtor();
     if (!Ctor) {
       renderCompatNote();
@@ -959,6 +983,16 @@
   function toggleComposerDictation() {
     if (voiceState.dictating) {
       stopComposerDictation();
+      return;
+    }
+    if (isInsecureRemoteHttp()) {
+      openVoicePanel({ autoListen: false });
+      SS.showToast?.(
+        isTr()
+          ? `Mikrofon için HTTPS adresine geçin: https://${location.host}`
+          : `Switch to HTTPS for microphone: https://${location.host}`,
+        'error'
+      );
       return;
     }
     const Ctor = getSpeechCtor();

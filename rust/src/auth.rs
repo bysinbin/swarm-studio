@@ -659,7 +659,10 @@ pub fn is_strict_local_request(peer: SocketAddr, headers: &HeaderMap) -> bool {
     true
 }
 
-pub fn is_https_request(headers: &HeaderMap) -> bool {
+pub fn is_https_request(headers: &HeaderMap, is_tls: bool) -> bool {
+    if is_tls {
+        return true;
+    }
     if let Some(proto) = headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
@@ -921,8 +924,28 @@ pub fn render_login_html(auth_configured: bool, token_only: bool) -> String {
       </div>
     </div>
     {body_section}
-    <div class="foot">Protected by PBKDF2-HMAC-SHA256 &amp; signed HttpOnly sessions</div>
+    <div id="https-banner" class="alert warn hidden" style="margin-top:12px">
+      You are on plain HTTP. Switch to HTTPS to enable Microphone &amp; Voice Assistant:
+      <a id="https-link" href="#" style="color:#fff;font-weight:600;text-decoration:underline;display:inline-block;margin-top:4px">Switch to HTTPS →</a>
+    </div>
+    <div class="foot">
+      Protected by PBKDF2-HMAC-SHA256 &amp; signed HttpOnly sessions<br>
+      <a href="/api/tls/ca.crt" download="SwarmStudio-CA.crt" style="color:#38bdf8;text-decoration:none;display:inline-block;margin-top:6px">Download CA Cert (.crt) for trusted HTTPS &amp; Mic</a>
+    </div>
   </main>
+  <script>
+  (function(){{
+    var h = location.hostname;
+    if (location.protocol === 'http:' && h !== '127.0.0.1' && h !== 'localhost' && h !== '::1') {{
+      var b = document.getElementById('https-banner');
+      var a = document.getElementById('https-link');
+      if (b && a) {{
+        a.href = 'https://' + location.host + location.pathname + location.search;
+        b.classList.remove('hidden');
+      }}
+    }}
+  }})();
+  </script>
 </body>
 </html>"##
     )
