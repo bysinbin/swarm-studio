@@ -24,6 +24,7 @@
   const LS_VA_MODE = 'swarm-studio.voiceMode';
   const LS_HANDSFREE = 'swarm-studio.voiceHandsFree';
   const LS_LIVE_MODEL = 'swarm-studio.voiceLiveModel';
+  const LS_LIVE_EXEC_MODE = 'swarm-studio.voiceExecMode';
 
   function safeGet(k, fallback = '') {
     try {
@@ -370,6 +371,7 @@
     vaMode: safeGet(LS_VA_MODE, 'live') === 'task' ? 'task' : 'live',
     handsFree: safeGet(LS_HANDSFREE, '1') !== '0',
     liveModel: safeGet(LS_LIVE_MODEL, 'flash_lite') || 'flash_lite',
+    liveExecMode: ['auto', 'accept-edits', 'plan'].includes(safeGet(LS_LIVE_EXEC_MODE, 'auto')) ? safeGet(LS_LIVE_EXEC_MODE, 'auto') : 'auto',
     liveConvId: '',
     liveMessages: [],
     livePhase: 'idle', // 'idle' | 'listening' | 'thinking' | 'speaking'
@@ -671,13 +673,20 @@
   function renderLiveUiState() {
     const badge = $('va-live-state');
     const stopBtn = $('va-live-stop-btn');
+    const openConvBtn = $('va-live-open-conv');
     const phase = voiceState.listening ? 'listening' : voiceState.livePhase;
+    const activeBot = [...voiceState.liveMessages].reverse().find((m) => m.role === 'assistant' && m.streaming);
     if (badge) {
       if (phase === 'listening') {
         badge.textContent = isTr() ? 'Dinliyor…' : 'Listening…';
         badge.className = 'badge mono va-live-state is-listening';
       } else if (phase === 'thinking') {
-        badge.textContent = isTr() ? 'Düşünüyor…' : 'Thinking…';
+        const elapsed = activeBot?.startedAt ? Math.max(0, Math.floor((Date.now() - activeBot.startedAt) / 1000)) : 0;
+        const toolLabel = activeBot?.diskTrace?.focus || activeBot?.diskTrace?.activeLabel || activeBot?.activeTool || '';
+        const baseLbl = toolLabel
+          ? (isTr() ? 'Çalışıyor' : 'Working')
+          : (isTr() ? 'Düşünüyor' : 'Thinking');
+        badge.textContent = elapsed > 0 ? `${baseLbl} · ${elapsed}s` : `${baseLbl}…`;
         badge.className = 'badge mono va-live-state is-thinking';
       } else if (phase === 'speaking') {
         badge.textContent = isTr() ? 'Konuşuyor' : 'Speaking';
@@ -687,11 +696,80 @@
         badge.className = 'badge mono va-live-state';
       }
     }
+    if (openConvBtn) {
+      openConvBtn.classList.toggle('hidden', !voiceState.liveConvId);
+      openConvBtn.textContent = isTr() ? 'Sohbeti Aç ↗' : 'Open Chat ↗';
+    }
     if (stopBtn) {
       const busy = phase === 'thinking' || phase === 'speaking' || phase === 'listening';
       stopBtn.classList.toggle('hidden', !busy);
     }
     syncTopButtons();
+  }
+
+  function buildActivityHtml(m) {
+    const dt = m.diskTrace || null;
+    const steps = Array.isArray(dt?.steps) && dt.steps.length
+      ? dt.steps
+      : (Array.isArray(m.toolsUsed) ? m.toolsUsed.map((name) => ({ name, label: name, status: m.streaming ? 'RUNNING' : 'DONE', error: '' })) : []);
+    const errors = [];
+    if (Array.isArray(dt?.errors)) {
+      for (const e of dt.errors) if (e && !errors.includes(e)) errors.push(e);
+    }
+    if (m.runError && !errors.includes(m.runError)) errors.push(m.runError);
+
+    const hasAnything = Boolean(m.streaming || steps.length || errors.length || dt?.checklist?.total);
+    if (!hasAnything) return '';
+
+    const dotCls = m.streaming
+      ? 'working'
+      : (errors.length || m.error ? 'err' : 'done');
+    const elapsed = m.streaming && m.startedAt
+      ? Math.max(0, Math.floor((Date.now() - m.startedAt) / 1000))
+      : (m.elapsedSec > 0 ? Math.round(m.elapsedSec) : 0);
+    const headerLabel = m.streaming
+      ? (dt?.focus || dt?.activeLabel || m.activeTool || (isTr() ? 'İşleniyor…' : 'Working…'))
+      : (errors.length ? (isTr() ? 'Araç hatası oluştu' : 'Tool error') : (isTr() ? `${steps.length || 0} adım tamamlandı` : `${steps.length || 0} steps done`));
+    const convId = m.conversationId || voiceState.liveConvId || '';
+
+    const watchBtn = convId
+      ? `<button type="button" class="va-watch-link" data-va-watch-conv="${esc(convId)}" title="${isTr() ? 'Workspace\'te canlı izle' : 'Watch live in Workspace'}">${isTr() ? 'İzle ↗' : 'Watch ↗'}</button>`
+      : '';
+
+    const chipsHtml = steps.length
+      ? `<div class="va-tool-chips">` + steps.map((st) => {
+          const s = String(st.status || '').toUpperCase();
+          const isErr = s === 'ERROR' || s === 'CANCELED';
+          const isRun = s === 'RUNNING';
+          const cls = isErr ? 'is-err' : (isRun ? 'is-running' : 'is-done');
+          const ico = isErr ? '✕' : (isRun ? '⏳' : '✓');
+          const title = st.error ? `${st.label}: ${st.error}` : st.label;
+          return `<span class="va-tool-chip ${cls}" title="${esc(title)}"><span class="va-chip-ico">${ico}</span><span class="va-chip-lbl">${esc(st.label || st.name)}</span></span>`;
+        }).join('') + `</div>`
+      : '';
+
+    const cl = dt?.checklist;
+    const clHtml = cl && cl.total > 0
+      ? `<div class="va-checklist-mini">${cl.done}/${cl.total}${cl.currentTitle ? ` · ${esc(cl.currentTitle)}` : ''}</div>`
+      : '';
+
+    const errHtml = errors.length
+      ? `<div class="va-tool-error">${errors.slice(0, 3).map((e) => `<div>${esc(e)}</div>`).join('')}</div>`
+      : '';
+
+    return (
+      `<div class="va-activity-box">` +
+      `<div class="va-activity-head">` +
+      `<span class="state-dot ${dotCls}"></span>` +
+      `<span class="va-activity-lbl">${esc(headerLabel)}</span>` +
+      (elapsed > 0 ? `<span class="va-activity-time mono">${elapsed}s</span>` : '') +
+      watchBtn +
+      `</div>` +
+      clHtml +
+      chipsHtml +
+      errHtml +
+      `</div>`
+    );
   }
 
   function renderLiveChatLog() {
@@ -700,8 +778,8 @@
     if (!voiceState.liveMessages.length) {
       log.innerHTML = `<div class="va-chat-empty">${
         isTr()
-          ? '<strong>Canlı Sesli Sohbet</strong><br>Mikrofona dokun veya aşağıya yaz — asistan anlık yanıt verir ve sesli konuşur.<br><span class="muted">İpucu: "Durum ne?", "Basit görünüm" veya "ERP projesinde yeni görev aç: …" diyebilirsin.</span>'
-          : '<strong>Live Voice Chat</strong><br>Tap the mic or type below for real-time two-way conversation.<br><span class="muted">Tip: try "What is running?", "Simple view", or "Add task in ERP: …".</span>'
+          ? '<strong>Canlı Sesli Sohbet</strong><br>Mikrofona dokun veya aşağıya yaz — asistan anlık yanıt verir, araç çalıştırır ve sesli konuşur.<br><span class="muted">İpucu: "Durum ne?", "Basit görünüm" veya "Cargo.toml dosyasını oku" diyebilirsin.</span>'
+          : '<strong>Live Voice Chat</strong><br>Tap the mic or type below for real-time two-way conversation with tool execution.<br><span class="muted">Tip: try "What is running?", "Simple view", or "Check Cargo.toml".</span>'
       }</div>`;
       return;
     }
@@ -710,6 +788,9 @@
       if (m.confirmPlan) {
         const p = m.confirmPlan;
         const done = Boolean(m.resolved);
+        const watchBtn = done && m.conversationId
+          ? `<button type="button" class="btn-ghost sm" style="height:22px;padding:0 8px;font-size:10.5px;margin-top:4px;align-self:flex-start" data-va-watch-conv="${esc(m.conversationId)}">${isTr() ? "Workspace'te İzle ↗" : 'Watch in Workspace ↗'}</button>`
+          : '';
         return (
           `<div class="va-bubble is-assistant">` +
           `<div class="va-bubble-text">${esc(m.text)}</div>` +
@@ -720,7 +801,7 @@
           `</div>` +
           `<div class="va-confirm-prompt">${esc(p.prompt)}</div>` +
           (done
-            ? `<div class="muted" style="font-size:10.5px">${esc(m.resolvedLabel || '')}</div>`
+            ? `<div class="muted" style="font-size:10.5px">${esc(m.resolvedLabel || '')}</div>${watchBtn}`
             : `<div class="va-confirm-actions">` +
               `<button type="button" class="send-btn" style="height:24px;padding:0 10px;font-size:11px" data-va-confirm-msg="${m.id}">${isTr() ? 'Başlat' : 'Start'}</button>` +
               `<button type="button" class="btn-ghost sm" style="height:24px;font-size:11px" data-va-cancel-msg="${m.id}">${isTr() ? 'İptal' : 'Cancel'}</button>` +
@@ -730,10 +811,13 @@
         );
       }
       const cls = m.role === 'user' ? 'is-user' : (m.error ? 'is-assistant is-error' : 'is-assistant');
+      const activityHtml = m.role === 'assistant' ? buildActivityHtml(m) : '';
       const body = m.role === 'user'
         ? esc(m.text)
-        : (m.text ? mdRender(m.text) : `<span class="va-typing-dots"><span></span><span></span><span></span></span>`);
-      return `<div class="va-bubble ${cls}"><div class="va-bubble-text">${body}</div></div>`;
+        : (m.text
+            ? mdRender(m.text)
+            : (m.streaming ? `<span class="va-typing-dots"><span></span><span></span><span></span></span>` : ''));
+      return `<div class="va-bubble ${cls}">${activityHtml}${body ? `<div class="va-bubble-text">${body}</div>` : ''}</div>`;
     }).join('');
     log.scrollTop = log.scrollHeight;
   }
@@ -807,8 +891,10 @@
         };
         voiceState.history = [rec, ...voiceState.history.filter((x) => !rec.conversationId || x.conversationId !== rec.conversationId)].slice(0, 5);
         saveHistory(voiceState.history);
+        msg.conversationId = res.conversationId || '';
         msg.resolvedLabel = isTr() ? `✓ ${plan.projectName} projesinde başlatıldı` : `✓ Started in ${plan.projectName}`;
         renderLiveChatLog();
+        callbacks.onVoiceActivitySync?.(res.conversationId || '');
         enqueueAndFinish(isTr() ? `${plan.projectName} projesinde görevi başlattım.` : `Started the task in ${plan.projectName}.`);
       } else {
         msg.resolvedLabel = res?.error || (isTr() ? 'Başlatılamadı.' : 'Failed to start.');
@@ -937,11 +1023,23 @@
       return;
     }
 
-    const botMsg = appendLiveMsg({ role: 'assistant', text: '', streaming: true });
+    const botMsg = appendLiveMsg({
+      role: 'assistant',
+      text: '',
+      streaming: true,
+      startedAt: Date.now(),
+      elapsedSec: 0,
+      conversationId: voiceState.liveConvId || '',
+      activeTool: '',
+      toolsUsed: [],
+      diskTrace: null,
+      runError: '',
+    });
     voiceState.livePhase = 'thinking';
     liveRunDone = false;
     spokenOffset = 0;
     const myGen = ++ttsSessionGen;
+    let lastSyncAt = 0;
     renderLiveUiState();
 
     try {
@@ -952,6 +1050,7 @@
         conversationId: voiceState.liveConvId || '',
         cwd: active?.workspacePath || '',
         model: voiceState.liveModel || 'flash_lite',
+        mode: voiceState.liveExecMode || 'auto',
         lang: voiceState.lang,
         projectName: active?.projectName || '',
         contextTitle: active?.title || '',
@@ -975,10 +1074,22 @@
           if (run.conversationId && !voiceState.liveConvId) {
             voiceState.liveConvId = run.conversationId;
           }
+          botMsg.conversationId = run.conversationId || voiceState.liveConvId || '';
+          botMsg.activeTool = run.activeTool || '';
+          botMsg.toolsUsed = Array.isArray(run.toolsUsed) ? run.toolsUsed : [];
+          botMsg.diskTrace = run.diskTrace || null;
+          botMsg.runError = run.error || '';
+          botMsg.elapsedSec = run.durationSec || Math.max(0, (Date.now() - botMsg.startedAt) / 1000);
+
+          const nowTs = Date.now();
+          if (botMsg.conversationId && nowTs - lastSyncAt >= 2000) {
+            lastSyncAt = nowTs;
+            callbacks.onVoiceActivitySync?.(botMsg.conversationId);
+          }
+
           const fullText = String(run.text || '');
           if (fullText) {
             botMsg.text = fullText;
-            renderLiveChatLog();
             const unsp = fullText.slice(spokenOffset);
             const { sentences, consumed } = extractCompletedSentences(unsp);
             if (sentences.length) {
@@ -986,14 +1097,52 @@
               for (const s of sentences) enqueueTts(s, myGen);
             }
           }
+          renderLiveChatLog();
+          renderLiveUiState();
+
           if (run.done) {
             stopLivePolling();
             voiceState.liveRunId = '';
             botMsg.streaming = false;
+            botMsg.elapsedSec = run.durationSec || botMsg.elapsedSec;
             liveRunDone = true;
-            if (!fullText && run.error) {
+            if (botMsg.conversationId) callbacks.onVoiceActivitySync?.(botMsg.conversationId);
+
+            if (!fullText.trim()) {
+              const diskErrs = Array.isArray(botMsg.diskTrace?.errors) ? botMsg.diskTrace.errors : [];
+              const firstErr = run.error || diskErrs[0] || '';
+              const didTools = Boolean(botMsg.diskTrace?.steps?.length || botMsg.toolsUsed.length);
+              if (firstErr) {
+                botMsg.error = true;
+                botMsg.text = isTr()
+                  ? `İşlem tamamlanamadı: ${firstErr}`
+                  : `Action failed: ${firstErr}`;
+                renderLiveChatLog();
+                enqueueTts(
+                  isTr()
+                    ? 'Bir araç hatası nedeniyle işlem tamamlanamadı. Detayı sohbet balonunda görebilirsin.'
+                    : 'A tool error prevented completion. Check the chat bubble for details.',
+                  myGen
+                );
+                if (!voiceState.tts || !window.speechSynthesis) {
+                  voiceState.livePhase = 'idle';
+                  renderLiveUiState();
+                }
+                return;
+              }
+              if (didTools) {
+                botMsg.text = isTr() ? '✓ İşlem tamamlandı.' : '✓ Completed.';
+                renderLiveChatLog();
+                enqueueTts(isTr() ? 'İşlem tamamlandı.' : 'Completed.', myGen);
+                if (!voiceState.tts || !window.speechSynthesis) {
+                  voiceState.livePhase = 'idle';
+                  renderLiveUiState();
+                  scheduleHandsFreeRelisten(600);
+                }
+                return;
+              }
               botMsg.error = true;
-              botMsg.text = run.error;
+              botMsg.text = isTr() ? 'Asistan metin yanıtı döndürmedi.' : 'No text response returned.';
               renderLiveChatLog();
               voiceState.livePhase = 'idle';
               renderLiveUiState();
@@ -1001,6 +1150,7 @@
             }
             const tail = fullText.slice(spokenOffset).trim();
             spokenOffset = fullText.length;
+            renderLiveChatLog();
             if (tail && voiceState.tts && window.speechSynthesis) {
               enqueueTts(tail, myGen);
             } else if (!ttsSpeaking && !ttsQueue.length) {
@@ -1154,6 +1304,10 @@
     const speedSel = $('va-speed-select');
     if (speedSel && speedSel.value !== voiceState.liveModel) {
       speedSel.value = voiceState.liveModel;
+    }
+    const modeSel = $('va-exec-mode-select');
+    if (modeSel && modeSel.value !== voiceState.liveExecMode) {
+      modeSel.value = voiceState.liveExecMode;
     }
     const liveInp = $('va-live-input');
     if (liveInp) {
@@ -1693,6 +1847,16 @@
       voiceState.liveModel = e.target.value || 'flash_lite';
       safeSet(LS_LIVE_MODEL, voiceState.liveModel);
     });
+    $('va-exec-mode-select')?.addEventListener('change', (e) => {
+      const val = e.target.value;
+      voiceState.liveExecMode = ['auto', 'accept-edits', 'plan'].includes(val) ? val : 'auto';
+      safeSet(LS_LIVE_EXEC_MODE, voiceState.liveExecMode);
+    });
+    $('va-live-open-conv')?.addEventListener('click', () => {
+      if (voiceState.liveConvId) {
+        callbacks.onSelectSession?.(voiceState.liveConvId);
+      }
+    });
 
     $('va-live-stop-btn')?.addEventListener('click', () => {
       interruptLiveAssistant({ userPaused: true });
@@ -1793,6 +1957,14 @@
         const ta = $('va-transcript');
         if (ta) ta.value = txt;
         parseAndRender({ fromFinalSpeech: false });
+        return;
+      }
+      const watchBtn = e.target.closest('[data-va-watch-conv]');
+      if (watchBtn) {
+        const cid = watchBtn.dataset.vaWatchConv || '';
+        if (cid) {
+          callbacks.onSelectSession?.(cid);
+        }
         return;
       }
       const histBtn = e.target.closest('[data-va-open-conv]');

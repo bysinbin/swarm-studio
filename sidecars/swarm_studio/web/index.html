@@ -343,8 +343,14 @@
               <option value="flash">Dengeli (Flash)</option>
               <option value="pro">Derin (Pro)</option>
             </select>
+            <select id="va-exec-mode-select" class="sess-project-select va-exec-mode-select" aria-label="Voice execution mode">
+              <option value="auto">Otonom (İş Yap)</option>
+              <option value="accept-edits">Dosya Düzenle</option>
+              <option value="plan">Salt Okunur</option>
+            </select>
             <span id="va-live-state" class="badge mono va-live-state">Hazır</span>
             <span class="spacer"></span>
+            <button id="va-live-open-conv" type="button" class="btn-ghost sm hidden va-open-conv-btn" title="Bu sesli sohbeti Workspace'te canlı izle">Sohbeti Aç ↗</button>
             <button id="va-live-stop-btn" type="button" class="btn-ghost sm hidden" style="height:22px;padding:0 7px;font-size:10px;color:var(--ss-danger)">Durdur</button>
             <button id="va-live-reset-btn" type="button" class="btn-ghost sm" style="height:22px;padding:0 7px;font-size:10px" title="Yeni sesli sohbet başlat">Yeni</button>
           </div>

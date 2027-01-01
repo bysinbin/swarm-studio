@@ -2284,6 +2284,12 @@
       onVoiceChatTurn: async (payload) => apiPost('/api/voice/chat', payload),
       onPollVoiceRun: async (runId) => apiGet(`/api/agy/turn?id=${encodeURIComponent(runId)}`),
       onStopVoiceRun: async (runId) => apiPost('/api/agy/turn/stop', { id: runId }),
+      onVoiceActivitySync: (convId) => {
+        fetchSessionsList();
+        if (convId && state.selectedSessionId === convId) {
+          fetchSession(true);
+        }
+      },
       onGetStatusSummary: (lang) => {
         const tr = lang === 'tr-TR';
         const running = state.sessionsRunningCount || 0;

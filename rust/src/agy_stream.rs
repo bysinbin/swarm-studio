@@ -39,12 +39,15 @@ pub struct StreamRun {
     pub question: String,
     pub cwd: String,
     pub model: String,
+    pub mode: String,
     pub conversation_id: String,
     pub text: String,
     pub thinking: String,
     pub active_step_type: String,
     pub active_tool: String,
+    pub last_activity: String,
     pub tools_used: Vec<String>,
+    pub tool_events: Vec<Value>,
     pub usage: Value,
     pub running: bool,
     pub done: bool,
@@ -63,12 +66,15 @@ impl StreamRun {
             "question": self.question,
             "cwd": self.cwd,
             "model": self.model,
+            "mode": self.mode,
             "conversationId": self.conversation_id,
             "text": self.text,
             "thinking": self.thinking,
             "activeStepType": self.active_step_type,
             "activeTool": self.active_tool,
+            "lastActivity": self.last_activity,
             "toolsUsed": self.tools_used,
+            "toolEvents": self.tool_events,
             "usage": self.usage,
             "running": self.running,
             "done": self.done,
@@ -180,12 +186,15 @@ impl AgyStreamManager {
             question: display_prompt.trim().to_string(),
             cwd: cwd_clean.to_string(),
             model: norm_model,
+            mode: if matches!(mode, "plan" | "accept-edits" | "auto") { mode.to_string() } else { String::new() },
             conversation_id: if is_valid_id(conv_id) { conv_id.to_string() } else { String::new() },
             text: String::new(),
             thinking: String::new(),
             active_step_type: "starting".into(),
             active_tool: String::new(),
+            last_activity: String::new(),
             tools_used: Vec::new(),
+            tool_events: Vec::new(),
             usage: Value::Null,
             running: true,
             done: false,
@@ -389,12 +398,30 @@ fn apply_stream_event(run_ref: &Arc<Mutex<StreamRun>>, ev: &Value) {
                 }
                 if let Some(th) = su.get("thinking_delta").and_then(|v| v.as_str()) {
                     push_capped(&mut g.thinking, th);
+                    if g.active_tool.is_empty() && g.last_activity.is_empty() {
+                        g.last_activity = "Thinking…".into();
+                    }
                 }
                 if let Some(tool) = su.get("tool_name").or_else(|| su.get("tool")).and_then(|v| v.as_str()) {
                     if !tool.is_empty() {
                         g.active_tool = tool.to_string();
+                        g.last_activity = format!("Running {}", tool);
                         if !g.tools_used.iter().any(|t| t == tool) && g.tools_used.len() < 16 {
                             g.tools_used.push(tool.to_string());
+                        }
+                        let is_dup = g
+                            .tool_events
+                            .last()
+                            .and_then(|v| v.get("tool"))
+                            .and_then(|v| v.as_str())
+                            == Some(tool);
+                        if !is_dup && g.tool_events.len() < 24 {
+                            let ts = g.updated_at;
+                            g.tool_events.push(json!({
+                                "ts": ts,
+                                "kind": "tool",
+                                "tool": tool,
+                            }));
                         }
                     }
                 }
@@ -405,7 +432,16 @@ fn apply_stream_event(run_ref: &Arc<Mutex<StreamRun>>, ev: &Value) {
                 }
                 if let Some(err) = su.get("error").and_then(|v| v.as_str()) {
                     if !err.is_empty() {
-                        g.error = err.chars().take(600).collect();
+                        let clipped: String = err.chars().take(600).collect();
+                        g.error = clipped.clone();
+                        if g.tool_events.len() < 24 {
+                            let ts = g.updated_at;
+                            g.tool_events.push(json!({
+                                "ts": ts,
+                                "kind": "error",
+                                "detail": clipped,
+                            }));
+                        }
                     }
                 }
             }

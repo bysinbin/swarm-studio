@@ -899,6 +899,13 @@ async fn h_voice_chat(State(st): State<Arc<AppState>>, Json(body): Json<Value>) 
     let conv_id = body.get("conversationId").and_then(|v| v.as_str()).unwrap_or("").trim();
     let raw_model = body.get("model").and_then(|v| v.as_str()).unwrap_or("").trim();
     let model = if raw_model.is_empty() { "flash_lite" } else { raw_model };
+    let raw_mode = body.get("mode").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let mode = if matches!(raw_mode, "auto" | "accept-edits" | "plan") {
+        raw_mode
+    } else {
+        "auto"
+    };
+    let effort = if model == "flash_lite" { "low" } else { "medium" };
     let lang = body.get("lang").and_then(|v| v.as_str()).unwrap_or("tr-TR").trim();
     let ctx_title = body.get("contextTitle").and_then(|v| v.as_str()).unwrap_or("").trim();
     let ctx_snippet = body.get("contextSnippet").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -906,13 +913,23 @@ async fn h_voice_chat(State(st): State<Arc<AppState>>, Json(body): Json<Value>) 
 
     let prompt_for_agy = if conv_id.is_empty() {
         let is_tr = lang.to_ascii_lowercase().starts_with("tr");
-        let mut p = if is_tr {
+        let mut p = if mode == "plan" {
+            if is_tr {
+                String::from(
+                    "[Swarm Studio Canlı Sesli Asistan — Salt okunur sesli sohbet modundasın. Kısa, doğal, konuşma diline uygun Türkçe yanıt ver (genellikle 1-3 kısa cümle). Markdown tablosu, uzun kod bloğu veya gereksiz sembol kullanma. Dosya değiştirme veya komut çalıştırma.]\n",
+                )
+            } else {
+                String::from(
+                    "[Swarm Studio Live Voice Assistant — You are in read-only spoken conversation mode. Reply concisely and naturally in plain English (usually 1-3 short sentences). Avoid markdown tables, long code blocks, or heavy formatting. Do not modify files or run commands.]\n",
+                )
+            }
+        } else if is_tr {
             String::from(
-                "[Swarm Studio Canlı Sesli Asistan — Kullanıcıyla karşılıklı sesli konuşuyorsun. Kısa, doğal, konuşma diline uygun Türkçe yanıt ver (genellikle 1-3 kısa cümle). Markdown tablosu, uzun kod bloğu veya gereksiz sembol kullanma. Dosya değiştirme veya komut çalıştırma istenmedikçe salt yanıt ver.]\n",
+                "[Swarm Studio Canlı Sesli Asistan — Kullanıcıyla karşılıklı sesli konuşuyorsun. Normal soruları 1-3 kısa, doğal Türkçe cümleyle yanıtla (markdown tablosu veya uzun kod bloğu kullanma). Kullanıcı bir şeyi incelemeni, düzeltmeni, oluşturmanı veya çalıştırmanı istediğinde HEMEN gerekli araçları (read_file, edit_file, write_file, run_command) çalıştır — ASLA 'Hemen başlıyorum' deyip araç çağırmadan durma! İşlemi tamamlayıp ne yaptığını (varsa hatayı da) 1-3 kısa cümleyle özetle.]\n",
             )
         } else {
             String::from(
-                "[Swarm Studio Live Voice Assistant — You are in a real-time spoken conversation. Reply concisely and naturally in plain English (usually 1-3 short sentences). Avoid markdown tables, long code blocks, or heavy formatting. Do not modify files unless explicitly asked.]\n",
+                "[Swarm Studio Live Voice Assistant — You are in a real-time spoken conversation. Answer normal questions in 1-3 short, natural plain English sentences (no markdown tables or long code blocks). When the user asks to inspect, fix, create, or run a task, IMMEDIATELY execute the necessary tools (read_file, edit_file, write_file, run_command) — NEVER say 'I will start right away' and stop without calling tools! Complete the work and summarize what was done (and any errors) in 1-3 concise spoken sentences.]\n",
             )
         };
         if !proj_name.is_empty() {
@@ -933,7 +950,7 @@ async fn h_voice_chat(State(st): State<Arc<AppState>>, Json(body): Json<Value>) 
 
     let (code, val) = st
         .streams
-        .start_turn("voice", &prompt_for_agy, message, cwd, conv_id, model, "", "low", true);
+        .start_turn("voice", &prompt_for_agy, message, cwd, conv_id, model, mode, effort, true);
     json_status(code, val)
 }
 
@@ -943,7 +960,26 @@ async fn h_agy_turn_get(State(st): State<Arc<AppState>>, Query(q): Query<HashMap
         let kind = q.get("kind").map(|s| s.trim()).unwrap_or("");
         return Json(st.streams.list_runs(kind)).into_response();
     }
-    let (code, val) = st.streams.get_run(id);
+    let (code, mut val) = st.streams.get_run(id);
+    if code == 200 {
+        let cid = val
+            .get("run")
+            .and_then(|r| r.get("conversationId"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let started_at = val
+            .get("run")
+            .and_then(|r| r.get("startedAt"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        if !cid.is_empty() {
+            let trace = session_engine::summarize_turn_disk_steps(&cid, started_at);
+            if let Some(run_obj) = val.get_mut("run").and_then(|r| r.as_object_mut()) {
+                run_obj.insert("diskTrace".into(), trace);
+            }
+        }
+    }
     json_status(code, val)
 }
 
@@ -952,7 +988,8 @@ async fn h_agy_turn_start(State(st): State<Arc<AppState>>, Json(body): Json<Valu
     let cwd = body.get("cwd").and_then(|v| v.as_str()).unwrap_or("").trim();
     let conv_id = body.get("conversationId").and_then(|v| v.as_str()).unwrap_or("").trim();
     let model = body.get("model").and_then(|v| v.as_str()).unwrap_or("").trim();
-    let mode = body.get("mode").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let raw_mode = body.get("mode").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let mode = if raw_mode.is_empty() { "auto" } else { raw_mode };
     let effort = body.get("effort").and_then(|v| v.as_str()).unwrap_or("").trim();
     let attachments: Vec<String> = body
         .get("attachments")

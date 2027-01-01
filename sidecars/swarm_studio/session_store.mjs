@@ -827,10 +827,30 @@ function locateConversationAppData(convId) {
 function stripUserRequestWrapper(raw) {
   const text = String(raw || '');
   const m = USER_REQ_RE.exec(text);
-  if (m && m[1]) return m[1].trim();
-  const metaIdx = text.indexOf('<ADDITIONAL_METADATA>');
-  const cleaned = metaIdx >= 0 ? text.slice(0, metaIdx) : text;
-  return cleaned.trim();
+  let cleaned;
+  if (m && m[1]) {
+    cleaned = m[1].trim();
+  } else {
+    const metaIdx = text.indexOf('<ADDITIONAL_METADATA>');
+    cleaned = (metaIdx >= 0 ? text.slice(0, metaIdx) : text).trim();
+  }
+  if (
+    cleaned.startsWith('[Swarm Studio Canlı Sesli Asistan') ||
+    cleaned.startsWith('[Swarm Studio Live Voice Assistant')
+  ) {
+    const idx = cleaned.toLowerCase().lastIndexOf('\nuser:');
+    if (idx >= 0) {
+      const after = cleaned.slice(idx + 6).trim();
+      if (after) cleaned = `🎙️ ${after}`;
+    }
+  } else if (cleaned.startsWith('[Parallel /btw side question')) {
+    const idx = cleaned.toLowerCase().lastIndexOf('\nquestion:');
+    if (idx >= 0) {
+      const after = cleaned.slice(idx + 10).trim();
+      if (after) cleaned = `/btw ${after}`;
+    }
+  }
+  return cleaned;
 }
 
 function readSessionHead(appData, convId, st) {

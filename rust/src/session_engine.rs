@@ -334,16 +334,210 @@ fn clip_text(s: &str, cap: usize) -> String {
 
 fn strip_user_request_wrapper(raw: &str) -> String {
     static RE: OnceLock<Regex> = OnceLock::new();
-    if let Some(cap) = RE
+    let mut cleaned = if let Some(cap) = RE
         .get_or_init(|| Regex::new(r"(?is)<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>").unwrap())
         .captures(raw)
     {
-        return cap[1].trim().to_string();
+        cap[1].trim().to_string()
+    } else if let Some(idx) = raw.find("<ADDITIONAL_METADATA>") {
+        raw[..idx].trim().to_string()
+    } else {
+        raw.trim().to_string()
+    };
+
+    if cleaned.starts_with("[Swarm Studio Canlı Sesli Asistan")
+        || cleaned.starts_with("[Swarm Studio Live Voice Assistant")
+    {
+        let lower = cleaned.to_ascii_lowercase();
+        if let Some(pos) = lower.rfind("\nuser:") {
+            let after = cleaned[pos + 6..].trim();
+            if !after.is_empty() {
+                cleaned = format!("🎙️ {}", after);
+            }
+        }
+    } else if cleaned.starts_with("[Parallel /btw side question") {
+        let lower = cleaned.to_ascii_lowercase();
+        if let Some(pos) = lower.rfind("\nquestion:") {
+            let after = cleaned[pos + 10..].trim();
+            if !after.is_empty() {
+                cleaned = format!("/btw {}", after);
+            }
+        }
     }
-    if let Some(idx) = raw.find("<ADDITIONAL_METADATA>") {
-        return raw[..idx].trim().to_string();
+
+    cleaned
+}
+
+pub fn summarize_turn_disk_steps(conv_id: &str, since_ms: i64) -> Value {
+    if !is_valid_id(conv_id) {
+        return Value::Null;
     }
-    raw.trim().to_string()
+    let Some((_app_data, tr_path)) = locate_conv_app_data(conv_id) else {
+        return Value::Null;
+    };
+    let st = stat_of(&tr_path);
+    if st.size <= 0 {
+        return Value::Null;
+    }
+    let size_u = st.size as u64;
+    let (lines, _partial) = crate::brain::read_tail_lines(&tr_path, size_u, 64 * 1024);
+    let mut parsed_steps: Vec<Value> = Vec::with_capacity(lines.len());
+    for line in &lines {
+        if let Ok(v) = serde_json::from_str::<Value>(line) {
+            parsed_steps.push(v);
+        }
+    }
+    if parsed_steps.is_empty() {
+        return Value::Null;
+    }
+
+    // Isolate the current turn starting right after the last USER_INPUT (fallback: timestamp >= since_ms - 3000)
+    let start_idx = if let Some(last_u) = parsed_steps
+        .iter()
+        .rposition(|s| s.get("type").and_then(|v| v.as_str()) == Some("USER_INPUT"))
+    {
+        last_u + 1
+    } else if since_ms > 0 {
+        parsed_steps
+            .iter()
+            .position(|s| {
+                let ts = s
+                    .get("created_at")
+                    .and_then(|v| v.as_str())
+                    .map(parse_rfc3339_ms)
+                    .unwrap_or(0);
+                ts >= since_ms - 3000
+            })
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    let turn_slice = &parsed_steps[start_idx..];
+    let total_turn_steps = turn_slice.len();
+    let mut tool_items: Vec<Value> = Vec::new();
+    let mut pending_indices: Vec<usize> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut focus = String::new();
+    let mut thinking_title = String::new();
+    let mut checklist: Value = Value::Null;
+
+    let mut push_err = |msg: String| {
+        let trimmed = one_line(&msg, 220);
+        if trimmed.is_empty() {
+            return;
+        }
+        if !errors.iter().any(|e| e == &trimmed) && errors.len() < 5 {
+            errors.push(trimmed);
+        }
+    };
+
+    for step in turn_slice {
+        if is_ui_only_system_message(step) {
+            continue;
+        }
+        let typ = step.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let status = step.get("status").and_then(|v| v.as_str()).unwrap_or("DONE");
+        let step_err = step
+            .get("error")
+            .and_then(|v| v.as_str())
+            .map(|s| one_line(s, 220))
+            .unwrap_or_default();
+
+        match typ {
+            "PLANNER_RESPONSE" => {
+                pending_indices.clear();
+                if let Some(th) = step.get("thinking").and_then(|v| v.as_str()) {
+                    let h = thinking_heading(th);
+                    if !h.is_empty() {
+                        thinking_title = h;
+                    }
+                }
+                if let Some(calls) = step.get("tool_calls").and_then(|v| v.as_array()) {
+                    for tc in calls {
+                        let name = tc.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+                        if name.is_empty() {
+                            continue;
+                        }
+                        if name == "update_focus" {
+                            let f = value_str(tc.get("args").and_then(|a| a.get("focus")));
+                            if !f.is_empty() {
+                                focus = one_line(&f, 100);
+                            }
+                            continue;
+                        }
+                        if name == "update_steps" {
+                            let items = parse_checklist_steps(tc.get("args").and_then(|a| a.get("steps")));
+                            if let Some(sum) = summarize_checklist(&items) {
+                                checklist = json!({
+                                    "done": sum.done,
+                                    "total": sum.total,
+                                    "currentTitle": sum.current_title,
+                                });
+                            }
+                            continue;
+                        }
+                        let label = describe_tool_call(tc);
+                        let idx = tool_items.len();
+                        tool_items.push(json!({
+                            "name": name,
+                            "label": if label.is_empty() { name.to_string() } else { label },
+                            "status": "RUNNING",
+                            "error": "",
+                        }));
+                        pending_indices.push(idx);
+                    }
+                }
+            }
+            "GENERIC" => {
+                if let Some(idx) = pending_indices.first().copied() {
+                    pending_indices.remove(0);
+                    if let Some(obj) = tool_items.get_mut(idx).and_then(|v| v.as_object_mut()) {
+                        obj.insert("status".into(), json!(status));
+                        if !step_err.is_empty() {
+                            obj.insert("error".into(), json!(step_err));
+                        }
+                    }
+                }
+                if status == "ERROR" && !step_err.is_empty() {
+                    push_err(step_err);
+                }
+            }
+            "ERROR_MESSAGE" => {
+                if !step_err.is_empty() {
+                    push_err(step_err);
+                } else if let Some(c) = step.get("content").and_then(|v| v.as_str()) {
+                    push_err(c.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let active_label = tool_items
+        .iter()
+        .rev()
+        .find(|t| t.get("status").and_then(|v| v.as_str()) == Some("RUNNING"))
+        .or_else(|| tool_items.last())
+        .and_then(|t| t.get("label").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .to_string();
+
+    let kept_steps: Vec<Value> = if tool_items.len() > 10 {
+        tool_items[tool_items.len() - 10..].to_vec()
+    } else {
+        tool_items
+    };
+
+    json!({
+        "steps": kept_steps,
+        "errors": errors,
+        "activeLabel": active_label,
+        "focus": focus,
+        "checklist": checklist,
+        "thinkingTitle": thinking_title,
+        "totalTurnSteps": total_turn_steps,
+    })
 }
 
 fn resolve_session_status(tr: Option<&TranscriptSummary>, now: i64) -> &'static str {
@@ -2179,6 +2373,12 @@ pub async fn send_session_message(
         let ws_cwd = get_cached_conv_meta(conv_id)
             .map(|m| get_cached_project(&m.project_id).workspace_path)
             .unwrap_or_default();
+        let req_mode = payload.get("mode").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let mode = if matches!(req_mode, "plan" | "accept-edits" | "auto") {
+            req_mode
+        } else {
+            "auto"
+        };
         let (code, val) = streams.start_turn(
             "chat",
             &full_msg,
@@ -2186,7 +2386,7 @@ pub async fn send_session_message(
             &ws_cwd,
             conv_id,
             model,
-            "",
+            mode,
             "",
             false,
         );
@@ -2277,4 +2477,21 @@ async fn ls_post_raw(addr: &str, token: &str, method: &str, json_body: &str) -> 
     let text = String::from_utf8_lossy(&resp);
     let body = text.split("\r\n\r\n").nth(1).unwrap_or("{}");
     serde_json::from_str::<Value>(body).map_err(|e| format!("Invalid LS JSON: {}", e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_user_request_wrapper_cleans_voice_and_btw_prompts() {
+        let tr = "[Swarm Studio Canlı Sesli Asistan — Kullanıcıyla karşılıklı sesli konuşuyorsun.]\nActive project: ERP\n\nUser: api.php dosyasını incele";
+        assert_eq!(strip_user_request_wrapper(tr), "🎙️ api.php dosyasını incele");
+
+        let en = "<USER_REQUEST>\n[Swarm Studio Live Voice Assistant — You are in a real-time spoken conversation.]\n\nUser: check Cargo.toml\n</USER_REQUEST>";
+        assert_eq!(strip_user_request_wrapper(en), "🎙️ check Cargo.toml");
+
+        let btw = "[Parallel /btw side question — answer concisely]\nContext conversation: Main\n\nQuestion: what port is used?";
+        assert_eq!(strip_user_request_wrapper(btw), "/btw what port is used?");
+    }
 }
